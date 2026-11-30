@@ -32,6 +32,7 @@ import {
   selectBackend,
 } from "../../plugins/oc-sandbox/lib"
 import sandboxPlugin from "../../plugins/oc-sandbox/index"
+import { writeSandboxRecord } from "../../plugins/shared/sandbox-state"
 
 const FRONT_MATTER = `
 apps:
@@ -550,6 +551,49 @@ describe("bootstrap wiring through the plugin (no Docker)", () => {
     const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
     expect(res.content.startsWith("BLOCKED")).toBe(true)
     expect([...values.keys()].some((key) => key.startsWith("evidence/"))).toBe(false)
+  })
+
+  it("sandbox_reap reports no recorded sandboxes without touching Docker", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n" })
+    const { tools } = await setupSandbox(wt)
+    const res = await tools.get("reap").execute({}, { sessionID: "s1" })
+    expect(res.content).toContain("no recorded sandboxes")
+  })
+
+  it("sandbox_reap keeps the sandbox of a worktree that still exists", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n" })
+    writeSandboxRecord(wt, "7", { id: "s7-abc123", backend: "docker", worktree: wt, createdAt: 1 })
+    const { tools } = await setupSandbox(wt)
+    const res = await tools.get("reap").execute({}, { sessionID: "s1" })
+    expect(res.content).toContain("7: kept")
+    expect(res.content).toContain(wt)
+  })
+
+  it("resumes a pending sysbox record instead of switching backends", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n", "AGENTS.md": `---\n${FRONT_MATTER.trim()}\n---\n` })
+    writeSandboxRecord(wt, "local", { id: "s11-abc123", backend: "sysbox", worktree: wt, createdAt: 1 })
+    const { tools } = await setupSandbox(wt)
+    const savedURL = process.env.OC_SANDBOX_URL
+    const savedToken = process.env.OC_SANDBOX_TOKEN
+    delete process.env.OC_SANDBOX_URL
+    delete process.env.OC_SANDBOX_TOKEN
+    try {
+      const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
+      expect(res.content.startsWith("BLOCKED")).toBe(true)
+      expect(res.content).toContain("sysbox box is still recorded")
+    } finally {
+      if (savedURL !== undefined) process.env.OC_SANDBOX_URL = savedURL
+      if (savedToken !== undefined) process.env.OC_SANDBOX_TOKEN = savedToken
+    }
+  })
+
+  it("refuses a pending record that belongs to another worktree", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n", "AGENTS.md": `---\n${FRONT_MATTER.trim()}\n---\n` })
+    writeSandboxRecord(wt, "local", { id: "s11-abc123", backend: "docker", worktree: "/some/other/worktree", createdAt: 1 })
+    const { tools } = await setupSandbox(wt)
+    const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
+    expect(res.content.startsWith("BLOCKED")).toBe(true)
+    expect(res.content).toContain("belongs to /some/other/worktree")
   })
 
   it("sandbox_test on an unknown service is an actionable BLOCKED, recording nothing", async () => {

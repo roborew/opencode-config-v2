@@ -14,7 +14,8 @@ import {
   removalGuard,
   slugify,
 } from "./lib"
-import { sandboxId } from "../oc-sandbox/lib"
+import { destroySandbox, explicitTeardownBackend, sandboxId, sidecarFromEnv } from "../oc-sandbox/lib"
+import { readSandboxRecord, removeSandboxRecord } from "../shared/sandbox-state"
 import { listSlices, readSlice, removeSlice, updateSlice } from "../shared/slice-store"
 
 /**
@@ -219,17 +220,42 @@ export default Plugin.define({
 
     const activeSlices = async (): Promise<SliceRecord[]> => listSlices<SliceRecord>(canonical)
 
-    const teardownSandbox = (record: SliceRecord) => {
-      // same teardown sandbox_down would do: the oc-sandbox project for this slice, volumes included
-      try {
-        const id = sandboxId(String(record.issue), record.directory)
-        const composeFile = join(record.directory, "compose.yml")
-        if (existsSync(composeFile)) {
-          sh(`docker compose -p ${id} -f ${JSON.stringify(composeFile)} down -v --remove-orphans`, record.directory, 5 * 60_000)
-        }
-      } catch (error) {
-        console.error("[oc-worktree] sandbox teardown failed (continuing):", error)
-      }
+    /**
+     * Tear down the sandbox before a worktree is removed. This deliberately uses
+     * the same backend-aware path as sandbox_down: a raw `docker compose down`
+     * misses sysbox boxes (they live behind the sidecar), and skipping when
+     * compose.yml is gone orphans every container. A failure is thrown so the
+     * caller keeps the worktree and can retry, instead of losing the handle.
+     */
+    const teardownSandbox = async (record: SliceRecord): Promise<string> => {
+      const sliceKey = String(record.issue)
+      const mirrored = readSandboxRecord(canonical, sliceKey)
+      const sidecar = sidecarFromEnv()
+      const explicit = explicitTeardownBackend()
+      const state = mirrored
+        ? { id: mirrored.id, backend: mirrored.backend }
+        : explicit
+          ? { id: sandboxId(sliceKey, record.directory), backend: explicit }
+          : (() => {
+            // No mirrored record and no explicit backend: a sandbox created before
+            // records were mirrored. Never infer sysbox from sidecar credentials —
+            // `auto` can create a docker sandbox while those credentials are still
+            // set, and a sidecar 404 would then hide its containers. The previous
+            // finish tore down the legacy docker project only when compose.yml
+            // existed; keep that, since `compose down` is a no-op without a project.
+            if (!existsSync(join(record.directory, "compose.yml"))) return undefined
+            return { id: sandboxId(sliceKey, record.directory), backend: "docker" as const }
+          })()
+      if (!state) return "no sandbox recorded"
+
+      const outcome = await destroySandbox(state, {
+        cwd: existsSync(record.directory) ? record.directory : canonical,
+        composeFile: "compose.yml",
+        sidecar,
+      })
+      if (!outcome.ok) throw new Error(outcome.detail)
+      removeSandboxRecord(canonical, sliceKey)
+      return outcome.detail
     }
 
     await ctx.tool.transform((editor: any) => {
@@ -803,9 +829,11 @@ export default Plugin.define({
             console.error(`[oc-worktree] BLOCKED notify failed for slice #${input.issue}:`, error?.message ?? error)
             return { content: `slice #${input.issue} marked BLOCKED and ${commentNote}, but coordinator notification failed: ${error?.message ?? error}. The durable slice record retains the blocker.` }
           }
-          return { content: question
-            ? `slice #${input.issue} is BLOCKED pending the coordinator's answer; the question was recorded, ${commentNote}, and reported to the central build session. Go idle — the answer arrives through slice_resume in this same session.`
-            : `slice #${input.issue} marked BLOCKED, ${commentNote}, and reported to the central build session; go idle` }
+          return {
+            content: question
+              ? `slice #${input.issue} is BLOCKED pending the coordinator's answer; the question was recorded, ${commentNote}, and reported to the central build session. Go idle — the answer arrives through slice_resume in this same session.`
+              : `slice #${input.issue} marked BLOCKED, ${commentNote}, and reported to the central build session; go idle`
+          }
         },
       )
 
@@ -897,8 +925,13 @@ export default Plugin.define({
           if (!record) return { content: `refused: no slice record for #${input.issue}` }
           if (record.cleanupComplete) {
             try {
+              await teardownSandbox(record)
+            } catch (error: any) {
+              return { content: `refused: the worktree is removed but its sandbox could not be torn down — ${error?.message ?? error}; retry slice_finish (or sandbox_reap) so no containers are left behind` }
+            }
+            try {
               removeSlice(canonical, input.issue)
-              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed` }
+              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed and the sandbox is gone` }
             } catch (error: any) {
               return { content: `refused: worktree is removed but the slice record could not be cleaned: ${error?.message ?? error}; retry slice_finish` }
             }
@@ -927,7 +960,15 @@ export default Plugin.define({
           const guard = removalGuard(worktreeRoot, record.directory)
           if (!guard.ok) return { content: `refused: ${guard.refused}` }
 
-          await teardownSandbox(record)
+          try {
+            await teardownSandbox(record)
+          } catch (error: any) {
+            return {
+              content:
+                `refused: sandbox teardown failed — ${error?.message ?? error}. ` +
+                `The worktree is kept so the sandbox can be retried: run sandbox_down in the slice, then slice_finish.`,
+            }
+          }
 
           try {
             await ctx.worktree.remove({ projectID, directory: record.directory, force: false })

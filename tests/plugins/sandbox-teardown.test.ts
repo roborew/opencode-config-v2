@@ -1,12 +1,12 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import {
   buildProjectReapPlan,
   destroySandbox,
+  explicitTeardownBackend,
   sidecarFromEnv,
-  teardownBackendFromEnv,
 } from "../../plugins/oc-sandbox/lib"
 import {
   listSandboxRecords,
@@ -56,15 +56,16 @@ function runner(replies: {
   return { run: run as any, calls }
 }
 
-describe("teardownBackendFromEnv", () => {
-  it("honours an explicit override", () => {
-    expect(teardownBackendFromEnv({ OC_SANDBOX_BACKEND: "docker" })).toBe("docker")
-    expect(teardownBackendFromEnv({ OC_SANDBOX_BACKEND: "sysbox" })).toBe("sysbox")
+describe("explicitTeardownBackend", () => {
+  it("honours only an explicit override", () => {
+    expect(explicitTeardownBackend({ OC_SANDBOX_BACKEND: "docker" })).toBe("docker")
+    expect(explicitTeardownBackend({ OC_SANDBOX_BACKEND: "sysbox" })).toBe("sysbox")
+    expect(explicitTeardownBackend({ OC_SANDBOX_BACKEND: "auto" })).toBeUndefined()
+    expect(explicitTeardownBackend({})).toBeUndefined()
   })
 
-  it("falls back to the sidecar when it is configured, else docker", () => {
-    expect(teardownBackendFromEnv({ OC_SANDBOX_URL: "http://x", OC_SANDBOX_TOKEN: "t" })).toBe("sysbox")
-    expect(teardownBackendFromEnv({})).toBe("docker")
+  it("never infers a backend from sidecar credentials", () => {
+    expect(explicitTeardownBackend({ OC_SANDBOX_URL: "http://x", OC_SANDBOX_TOKEN: "t" })).toBeUndefined()
   })
 
   it("reads the sidecar credentials from the environment", () => {
@@ -83,7 +84,7 @@ describe("buildProjectReapPlan", () => {
     expect(plan.listContainers).toEqual(["docker", "ps", "-aq", "--filter", filter])
     expect(plan.listVolumes).toEqual(["docker", "volume", "ls", "-q", "--filter", filter])
     expect(plan.listNetworks).toEqual(["docker", "network", "ls", "-q", "--filter", filter])
-    expect(plan.removeContainers(["a", "b"])).toEqual(["docker", "rm", "-f", "a", "b"])
+    expect(plan.removeContainers(["a", "b"])).toEqual(["docker", "rm", "-f", "-v", "a", "b"])
     expect(plan.removeVolumes(["v"])).toEqual(["docker", "volume", "rm", "v"])
     expect(plan.removeNetworks(["n"])).toEqual(["docker", "network", "rm", "n"])
   })
@@ -135,17 +136,34 @@ describe("destroySandbox — sysbox", () => {
 })
 
 describe("destroySandbox — docker", () => {
-  it("removes the Compose project with its volumes", async () => {
+  it("removes the Compose project with its volumes and still sweeps by label", async () => {
     const { run, calls } = runner({ down: ok() })
     const outcome = await destroySandbox(
       { id: "s7-abc123", backend: "docker" },
       { cwd: tmp(), composeFile: "compose.yml", deps: { runLocal: run } },
     )
     expect(outcome.ok).toBe(true)
-    expect(calls).toHaveLength(1)
+    // down + the three label lookups (no removals when nothing is left)
+    expect(calls).toHaveLength(4)
     expect(calls[0]).toContain("down")
     expect(calls[0]).toContain("--remove-orphans")
     expect(calls[0]).toContain("-v")
+    expect(calls.map((c) => c.join(" "))).toContain(
+      "docker ps -aq --filter label=com.docker.compose.project=s7-abc123",
+    )
+  })
+
+  it("fails when compose down succeeds but the leftover sweep fails", async () => {
+    const { run } = runner({ down: ok(), volumes: failed("volume ls failed") })
+    const outcome = await destroySandbox(
+      { id: "s7-abc123", backend: "docker" },
+      { cwd: tmp(), composeFile: "compose.yml", deps: { runLocal: run } },
+    )
+    expect(outcome.ok).toBe(false)
+    if (!outcome.ok) {
+      expect(outcome.detail).toContain("was removed but leftover cleanup failed")
+      expect(outcome.detail).toContain("docker volume ls failed")
+    }
   })
 
   it("reaps by project label when compose down cannot run (e.g. the worktree is gone)", async () => {
@@ -163,7 +181,7 @@ describe("destroySandbox — docker", () => {
     if (outcome.ok) expect(outcome.detail).toContain("removed 2 container(s), 1 volume(s), 1 network(s)")
     const lines = calls.map((c) => c.join(" "))
     expect(lines.some((l) => l.startsWith("docker ps -aq --filter label=com.docker.compose.project=s7-abc123"))).toBe(true)
-    expect(lines).toContain("docker rm -f c1 c2")
+    expect(lines).toContain("docker rm -f -v c1 c2")
     expect(lines).toContain("docker volume rm v1")
     expect(lines).toContain("docker network rm n1")
   })
@@ -222,5 +240,29 @@ describe("cross-plugin sandbox records", () => {
     const canonical = tmp()
     writeSandboxRecord(canonical, "8", { id: "s8-def456", backend: "sysbox", worktree: "/w", createdAt: 2 })
     expect(JSON.stringify(readSandboxRecord(canonical, "8"))).not.toContain("token")
+  })
+
+  it("rejects a record that parses to null instead of treating it as absent", () => {
+    const canonical = tmp()
+    const dir = join(canonical, ".git", "opencode", "sandboxes")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "7.json"), "null")
+    expect(() => readSandboxRecord(canonical, "7")).toThrow(/invalid sandbox record/)
+  })
+
+  it("rejects a partially shaped record", () => {
+    const canonical = tmp()
+    const dir = join(canonical, ".git", "opencode", "sandboxes")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "7.json"), JSON.stringify({ id: "s7-abc123", backend: "docker" }))
+    expect(() => readSandboxRecord(canonical, "7")).toThrow(/invalid sandbox record/)
+  })
+
+  it("isolates invalid records when listing, without returning them", () => {
+    const canonical = tmp()
+    writeSandboxRecord(canonical, "8", { id: "s8-def456", backend: "docker", worktree: "/w", createdAt: 2 })
+    const dir = join(canonical, ".git", "opencode", "sandboxes")
+    writeFileSync(join(dir, "9.json"), JSON.stringify(["not", "a", "record"]))
+    expect(listSandboxRecords(canonical).map((r) => r.sliceKey)).toEqual(["8"])
   })
 })

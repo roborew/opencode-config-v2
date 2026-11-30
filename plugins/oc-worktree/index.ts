@@ -14,7 +14,7 @@ import {
   removalGuard,
   slugify,
 } from "./lib"
-import { destroySandbox, sandboxId, sidecarFromEnv, teardownBackendFromEnv } from "../oc-sandbox/lib"
+import { destroySandbox, explicitTeardownBackend, sandboxId, sidecarFromEnv } from "../oc-sandbox/lib"
 import { readSandboxRecord, removeSandboxRecord } from "../shared/sandbox-state"
 import { listSlices, readSlice, removeSlice, updateSlice } from "../shared/slice-store"
 
@@ -231,17 +231,21 @@ export default Plugin.define({
       const sliceKey = String(record.issue)
       const mirrored = readSandboxRecord(canonical, sliceKey)
       const sidecar = sidecarFromEnv()
-      const override = (process.env.OC_SANDBOX_BACKEND ?? "").trim()
+      const explicit = explicitTeardownBackend()
       const state = mirrored
         ? { id: mirrored.id, backend: mirrored.backend }
-        : (() => {
-          // No mirrored record: either no sandbox was created (nothing to do), or
-          // it predates mirroring. Only guess when a backend is explicit (an
-          // explicit sysbox or docker, or sidecar credentials), so a normal Mac
-          // finish never spawns Docker for a sandbox that never existed.
-          if ((override === "" || override === "auto") && !sidecar) return undefined
-          return { id: sandboxId(sliceKey, record.directory), backend: teardownBackendFromEnv() }
-        })()
+        : explicit
+          ? { id: sandboxId(sliceKey, record.directory), backend: explicit }
+          : (() => {
+            // No mirrored record and no explicit backend: a sandbox created before
+            // records were mirrored. Never infer sysbox from sidecar credentials —
+            // `auto` can create a docker sandbox while those credentials are still
+            // set, and a sidecar 404 would then hide its containers. The previous
+            // finish tore down the legacy docker project only when compose.yml
+            // existed; keep that, since `compose down` is a no-op without a project.
+            if (!existsSync(join(record.directory, "compose.yml"))) return undefined
+            return { id: sandboxId(sliceKey, record.directory), backend: "docker" as const }
+          })()
       if (!state) return "no sandbox recorded"
 
       const outcome = await destroySandbox(state, {

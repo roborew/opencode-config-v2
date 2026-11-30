@@ -110,10 +110,21 @@ by the phase table, permissions or command templates.
   [README › Environment](../README.md#environment).
 - Leaks older than the sandbox records (removed before this mechanism existed):
   `docker compose ls` / `docker ps -a` show `s<N>-<hash>` projects and
-  containers; remove one with `docker compose -p <id> down -v --remove-orphans`
-  or `docker rm -f $(docker ps -aq --filter label=com.docker.compose.project=<id>)`.
-  On the server the same sweep belongs in `opencode-server`'s
-  `scripts/setup.sh preflight`, since the OpenCode container has no socket.
+  containers. When the old worktree or `compose.yml` is gone, Compose cannot
+  use that configuration, so clean up by project label instead — containers
+  with their anonymous volumes first, then that project's named volumes and
+  networks:
+
+  ```sh
+  docker rm -f -v $(docker ps -aq --filter label=com.docker.compose.project=<id>)
+  docker volume rm $(docker volume ls -q --filter label=com.docker.compose.project=<id>)
+  docker network rm $(docker network ls -q --filter label=com.docker.compose.project=<id>)
+  ```
+
+  Every operation is scoped to the selected project ID. On the server the same
+  sweep belongs in `opencode-server`'s `scripts/setup.sh preflight`, since the
+  OpenCode container has no socket; set `OC_SANDBOX_BACKEND=sysbox` there so a
+  pre-record sysbox box can also be torn down through the sidecar.
 
 ## Troubleshooting
 

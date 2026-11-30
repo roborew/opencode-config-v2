@@ -91,16 +91,19 @@ export function sidecarFromEnv(env: Record<string, string | undefined> = process
 }
 
 /**
- * The backend a sandbox was most likely created with, when its recorded state
- * is missing (a sandbox created before records were mirrored). Deliberately
- * does no network probing: teardown must work when a backend is degraded.
+ * The backend explicitly configured for teardown, if any.
+ *
+ * When a sandbox has no mirrored record, do not infer its backend from the
+ * sidecar credentials: `auto` can create a docker sandbox while the sidecar
+ * variables are still set (the health check failed), and guessing sysbox would
+ * then hide its containers behind a 404. Only an explicit override is trusted;
+ * anything else falls back to the configuration-independent Docker cleanup.
  */
-export function teardownBackendFromEnv(
+export function explicitTeardownBackend(
   env: Record<string, string | undefined> = process.env,
-): Backend {
+): Backend | undefined {
   const override = (env.OC_SANDBOX_BACKEND ?? "").trim()
-  if (override === "docker" || override === "sysbox") return override
-  return sidecarFromEnv(env) ? "sysbox" : "docker"
+  return override === "docker" || override === "sysbox" ? override : undefined
 }
 
 // ---------------------------------------------------------------- identity
@@ -269,7 +272,7 @@ export function buildProjectReapPlan(id: string) {
     listContainers: ["docker", "ps", "-aq", "--filter", filter],
     listVolumes: ["docker", "volume", "ls", "-q", "--filter", filter],
     listNetworks: ["docker", "network", "ls", "-q", "--filter", filter],
-    removeContainers: (ids: string[]) => ["docker", "rm", "-f", ...ids],
+    removeContainers: (ids: string[]) => ["docker", "rm", "-f", "-v", ...ids],
     removeVolumes: (names: string[]) => ["docker", "volume", "rm", ...names],
     removeNetworks: (names: string[]) => ["docker", "network", "rm", ...names],
   }
@@ -432,20 +435,28 @@ export async function destroySandbox(
   }
 
   const down = await runLocal(buildDownArgv({ composeFile: opts.composeFile ?? "compose.yml" }, state.id), opts.cwd, timeoutMs)
-  if (down.exitCode === 0) return { ok: true, detail: `Compose project ${state.id} removed with its volumes` }
-
+  // Always sweep by project label, even after a successful `compose down`.
+  // `down -v` only removes volumes the config it ran with declares; a worktree
+  // whose compose.yml is gone (or different) can leave named volumes behind,
+  // and `--remove-orphans` does not cover them. The label identifies everything
+  // the project ever created.
   const reap = await reapByProjectLabel(state.id, opts.cwd, timeoutMs, runLocal)
-  if (reap.ok) {
+  if (!reap.ok) {
     return {
-      ok: true,
-      detail: `Compose down failed (${failureTail(down.output, down.exitCode)}); ${reap.detail}`,
+      ok: false,
+      detail:
+        down.exitCode === 0
+          ? `Compose project ${state.id} was removed but leftover cleanup failed: ${reap.detail}`
+          : `Compose down failed (${failureTail(down.output, down.exitCode)}); ` +
+          `project-label reap failed: ${reap.detail}`,
     }
   }
+  if (down.exitCode === 0) {
+    return { ok: true, detail: `Compose project ${state.id} removed with its volumes; ${reap.detail}` }
+  }
   return {
-    ok: false,
-    detail:
-      `Compose down failed (${failureTail(down.output, down.exitCode)}); ` +
-      `project-label reap failed: ${reap.detail}`,
+    ok: true,
+    detail: `Compose down failed (${failureTail(down.output, down.exitCode)}); ${reap.detail}`,
   }
 }
 

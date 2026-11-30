@@ -27,6 +27,7 @@ import {
   sidecarFromEnv,
 } from "./lib"
 import {
+  type SandboxRecord,
   listSandboxRecords,
   readSandboxRecord,
   removeSandboxRecord,
@@ -249,31 +250,55 @@ export default Plugin.define({
       if (mountpoints) return { ok: false, blocked: mountpoints, reason: "mountpoint-preflight" }
       const state: SandboxState = { id, backend: choice.backend, sidecar: choice.sidecar, createdAt: Date.now() }
 
-      if (choice.backend === "sysbox" && choice.sidecar) {
-        const res = await fetch(`${choice.sidecar.url.replace(/\/$/, "")}/v1/sandboxes`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${choice.sidecar.token}`, "content-type": "application/json" },
-          body: JSON.stringify({ id, worktree }),
-        })
-        if (!res.ok)
-          return { ok: false, blocked: `sidecar refused to create sandbox ${id} (${res.status})`, reason: "sidecar-failed" }
-      }
-
-      const warm = buildWarmArgv(contract, id)
-      const secrets = envSecrets(worktree)
-      const build = await runArgv(state, warm.build, worktree, 30 * 60_000)
-      if (build.exitCode !== 0)
-        return { ok: false, blocked: `compose build failed:\n${redactTail(build.output, 50, secrets)}`, reason: "compose-build-failed" }
-      const up = await runArgv(state, warm.up, worktree, 10 * 60_000)
-      if (up.exitCode !== 0)
-        return { ok: false, blocked: `sandbox warm-up failed:\n${redactTail(up.output, 50, secrets)}`, reason: "warmup-failed" }
-      await ctx.storage.set(stateKey, state)
+      // Record before the first resource-creating call. If the box is created but
+      // the build or warm-up then fails, the containers are real: without this
+      // record, sandbox_down finds nothing and sandbox_reap (which visits only
+      // recorded sandboxes) cannot remove them either. The reusable warm state
+      // below stays conditional on success, so a partial start is never reused.
       writeSandboxRecord(canonical, sliceKey, {
         id: state.id,
         backend: state.backend,
         worktree,
         createdAt: state.createdAt,
       })
+
+      if (choice.backend === "sysbox" && choice.sidecar) {
+        const res = await fetch(`${choice.sidecar.url.replace(/\/$/, "")}/v1/sandboxes`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${choice.sidecar.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ id, worktree }),
+        })
+        if (!res.ok && res.status !== 409) {
+          // The sidecar refused to create the box, so nothing exists to tear down;
+          // dropping the record keeps slice_finish from being blocked on a box
+          // that was never created. A 409 means a previous partial start already
+          // created it, so keep the record and continue with the warm-up.
+          removeSandboxRecord(canonical, sliceKey)
+          return { ok: false, blocked: `sidecar refused to create sandbox ${id} (${res.status})`, reason: "sidecar-failed" }
+        }
+      }
+
+      const warm = buildWarmArgv(contract, id)
+      const secrets = envSecrets(worktree)
+      const build = await runArgv(state, warm.build, worktree, 30 * 60_000)
+      if (build.exitCode !== 0)
+        return {
+          ok: false,
+          blocked:
+            `compose build failed:\n${redactTail(build.output, 50, secrets)}\n` +
+            "The sandbox record is kept: run sandbox_down to remove a partial stack before retrying.",
+          reason: "compose-build-failed",
+        }
+      const up = await runArgv(state, warm.up, worktree, 10 * 60_000)
+      if (up.exitCode !== 0)
+        return {
+          ok: false,
+          blocked:
+            `sandbox warm-up failed:\n${redactTail(up.output, 50, secrets)}\n` +
+            "The sandbox record is kept: run sandbox_down to remove a partial stack before retrying.",
+          reason: "warmup-failed",
+        }
+      await ctx.storage.set(stateKey, state)
       return { ok: true, state }
     }
 
@@ -281,7 +306,15 @@ export default Plugin.define({
       const sliceKey = sliceKeyOf(worktree)
       const stateKey = `sandboxes/${sliceKey}`
       const state = (await ctx.storage.get(stateKey)) as SandboxState | undefined
-      const mirrored = readSandboxRecord(canonical, sliceKey)
+      // Only consult the shared record when there is no live state. A corrupt
+      // record then fails closed instead of looking like an absent sandbox, while
+      // a valid stored state can still finish teardown.
+      let mirrored: SandboxRecord | undefined
+      try {
+        mirrored = state ? undefined : readSandboxRecord(canonical, sliceKey)
+      } catch (error: any) {
+        return `sandbox down FAILED: ${error?.message ?? error}`
+      }
       if (!state && !mirrored) return "sandbox down: nothing to tear down"
 
       const record = state ?? {

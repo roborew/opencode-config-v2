@@ -26,15 +26,43 @@ export interface SandboxRecord {
 const storeDir = (canonical: string) => join(canonical, ".git", "opencode", "sandboxes")
 const recordPath = (canonical: string, sliceKey: string) => join(storeDir(canonical), `${sliceKey}.json`)
 
+/**
+ * A record must be a non-array object with the exact teardown fields. JSON that
+ * parses to `null` (or to a partial object) would otherwise look like an absent
+ * record and silently bypass teardown, or crash a reap on `record.worktree`.
+ */
+function isSandboxRecord(value: unknown): value is SandboxRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.id === "string" &&
+    record.id.length > 0 &&
+    (record.backend === "docker" || record.backend === "sysbox") &&
+    typeof record.worktree === "string" &&
+    record.worktree.length > 0 &&
+    typeof record.createdAt === "number" &&
+    Number.isFinite(record.createdAt)
+  )
+}
+
 export function readSandboxRecord(canonical: string, sliceKey: string): SandboxRecord | undefined {
+  let parsed: unknown
   try {
-    return JSON.parse(readFileSync(recordPath(canonical, sliceKey), "utf8")) as SandboxRecord
+    parsed = JSON.parse(readFileSync(recordPath(canonical, sliceKey), "utf8"))
   } catch (error: any) {
     // Only a missing record is absence. Anything else must surface so a caller
     // can retry instead of silently believing no sandbox exists.
     if (error?.code === "ENOENT") return undefined
     throw error
   }
+  if (!isSandboxRecord(parsed)) {
+    // Reject rather than return an absence-like value: a corrupt record must
+    // block a worktree removal, never let it proceed past the teardown.
+    throw new Error(
+      `invalid sandbox record ${recordPath(canonical, sliceKey)}: expected {id, backend, worktree, createdAt}`,
+    )
+  }
+  return parsed
 }
 
 export function writeSandboxRecord(canonical: string, sliceKey: string, record: SandboxRecord): void {
@@ -60,10 +88,14 @@ export function listSandboxRecords(canonical: string): { sliceKey: string; recor
   for (const file of readdirSync(dir)) {
     if (!file.endsWith(".json")) continue
     try {
-      out.push({
-        sliceKey: file.slice(0, -".json".length),
-        record: JSON.parse(readFileSync(join(dir, file), "utf8")) as SandboxRecord,
-      })
+      const record: unknown = JSON.parse(readFileSync(join(dir, file), "utf8"))
+      // Isolate invalid records from the rest of the reap: report them and keep
+      // going, but never return them as a live sandbox.
+      if (!isSandboxRecord(record)) {
+        console.error(`[sandbox-state] ignoring invalid record ${join(dir, file)}`)
+        continue
+      }
+      out.push({ sliceKey: file.slice(0, -".json".length), record })
     } catch {
       // A half-written temp file or corrupt record is not a sandbox we can name;
       // skip it rather than fail the whole reap.

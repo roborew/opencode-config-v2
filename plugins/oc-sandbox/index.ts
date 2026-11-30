@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { execSync, spawn } from "node:child_process"
+import { execSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import {
@@ -10,9 +10,9 @@ import {
   type Sidecar,
   assessContract,
   bootstrapEvidence,
-  buildDownArgv,
   buildTestArgv,
   buildWarmArgv,
+  destroySandbox,
   envSecrets,
   isBootstrapReason,
   parseTestContract,
@@ -21,13 +21,21 @@ import {
   readFrontMatter,
   redactTail,
   redgreenCheck,
+  runLocalArgv,
   sandboxId,
   selectBackend,
+  sidecarFromEnv,
 } from "./lib"
+import {
+  listSandboxRecords,
+  readSandboxRecord,
+  removeSandboxRecord,
+  writeSandboxRecord,
+} from "../shared/sandbox-state"
 
 /**
  * oc-sandbox — namespace "sandbox": sandbox_up, sandbox_test, sandbox_check,
- * sandbox_gate, redgreen_check, sandbox_down (blueprint §7.2). Every run is
+ * sandbox_gate, redgreen_check, sandbox_down, sandbox_reap (blueprint §7.2). Every run is
  * fully isolated in Docker, built from the repo's own Dockerfiles and its single
  * compose.yml, with a per-slice project name and no published ports. Test
  * evidence is recorded against the commit SHA and read back by redgreen_check;
@@ -63,29 +71,18 @@ async function runArgv(
     const json = (await res.json()) as { exit_code: number; stdout_tail: string; stderr_tail: string }
     return { exitCode: json.exit_code, output: `${json.stdout_tail}\n${json.stderr_tail}` }
   }
-  return await new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ["ignore", "pipe", "pipe"] })
-    let out = ""
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs)
-    child.stdout.on("data", (d) => (out += d))
-    child.stderr.on("data", (d) => (out += d))
-    child.on("error", (e) => {
-      clearTimeout(timer)
-      reject(e)
-    })
-    child.on("close", (code) => {
-      clearTimeout(timer)
-      resolve({ exitCode: code ?? 1, output: out })
-    })
-  })
+  return await runLocalArgv(argv, cwd, timeoutMs)
 }
 
 export default Plugin.define({
   id: "oc-sandbox",
   async setup(ctx) {
     console.log(
-      `[oc-sandbox] active (registry location: ${ctx.location.directory}; tools: sandbox_up, sandbox_test, sandbox_check, sandbox_gate, redgreen_check, sandbox_down)`,
+      `[oc-sandbox] active (registry location: ${ctx.location.directory}; tools: sandbox_up, sandbox_test, sandbox_check, sandbox_gate, redgreen_check, sandbox_down, sandbox_reap)`,
     )
+
+    /** The canonical checkout: the shared git dir where cross-plugin sandbox records live. */
+    const canonical: string = ctx.location.project?.canonical ?? ctx.location.directory
 
     /** The session's own working directory — a slice worktree for slice sessions. */
     const sessionDir = async (sessionID?: string): Promise<string> => {
@@ -234,7 +231,17 @@ export default Plugin.define({
           reason: "malformed-front-matter",
         }
       }
-      if (existing) return { ok: true, state: existing }
+      if (existing) {
+        // Re-publish the cross-plugin record so slice_finish can always find the
+        // sandbox it must tear down before removing this worktree.
+        writeSandboxRecord(canonical, sliceKey, {
+          id: existing.id,
+          backend: existing.backend,
+          worktree,
+          createdAt: existing.createdAt,
+        })
+        return { ok: true, state: existing }
+      }
       const contract = parseTestContract(frontMatter)
       const choice = await selectBackend(ctx.options as Record<string, string | undefined>, process.env)
       if ("blocked" in choice) return { ok: false, blocked: choice.blocked, reason: "backend-unavailable" }
@@ -261,6 +268,12 @@ export default Plugin.define({
       if (up.exitCode !== 0)
         return { ok: false, blocked: `sandbox warm-up failed:\n${redactTail(up.output, 50, secrets)}`, reason: "warmup-failed" }
       await ctx.storage.set(stateKey, state)
+      writeSandboxRecord(canonical, sliceKey, {
+        id: state.id,
+        backend: state.backend,
+        worktree,
+        createdAt: state.createdAt,
+      })
       return { ok: true, state }
     }
 
@@ -268,19 +281,25 @@ export default Plugin.define({
       const sliceKey = sliceKeyOf(worktree)
       const stateKey = `sandboxes/${sliceKey}`
       const state = (await ctx.storage.get(stateKey)) as SandboxState | undefined
-      if (!state) return "sandbox down: nothing to tear down"
-      try {
-        await runArgv(state, buildDownArgv(parseTestContract(readFrontMatter(worktree)), state.id), worktree, 5 * 60_000)
-      } finally {
-        if (state.backend === "sysbox" && state.sidecar) {
-          await fetch(`${state.sidecar.url.replace(/\/$/, "")}/v1/sandboxes/${state.id}`, {
-            method: "DELETE",
-            headers: { authorization: `Bearer ${state.sidecar.token}` },
-          }).catch(() => { })
-        }
-        await ctx.storage.remove(stateKey)
+      const mirrored = readSandboxRecord(canonical, sliceKey)
+      if (!state && !mirrored) return "sandbox down: nothing to tear down"
+
+      const record = state ?? {
+        id: mirrored!.id,
+        backend: mirrored!.backend,
       }
-      return `sandbox down: ${state.id} (volumes removed)`
+      const outcome = await destroySandbox(record, {
+        cwd: worktree,
+        composeFile: parseTestContract(readFrontMatter(worktree)).composeFile,
+        sidecar: state?.sidecar ?? sidecarFromEnv(),
+      })
+      // Fail closed: keep the state so the caller can retry. Reporting a failed
+      // teardown as success is how containers become orphaned.
+      if (!outcome.ok) return `sandbox down FAILED: ${outcome.detail}`
+
+      await ctx.storage.remove(stateKey)
+      removeSandboxRecord(canonical, sliceKey)
+      return `sandbox down: ${record.id} (${outcome.detail})`
     }
 
     await ctx.tool.transform((editor) => {
@@ -552,11 +571,41 @@ export default Plugin.define({
 
       tool(
         "down",
-        "Tear down the slice's sandbox: the Compose project with its volumes, and the sysbox box if any.",
+        "Tear down the slice's sandbox: the Compose project with its volumes, and the sysbox box if any. Reports failure instead of silently leaving the stack behind.",
         { slice: { type: "string" } },
         async (_input, context) => {
           const wt = await sessionDir(context.sessionID)
           return { content: await tearDown(wt) }
+        },
+      )
+
+      tool(
+        "reap",
+        "Remove sandboxes whose worktree no longer exists — the containers and sysbox boxes left behind when a worktree was removed before sandbox_down. Safe any time; only touches sandboxes recorded for this repo.",
+        {},
+        async () => {
+          const records = listSandboxRecords(canonical)
+          if (!records.length) return { content: "sandbox_reap: no recorded sandboxes" }
+          const lines: string[] = []
+          for (const { sliceKey, record } of records) {
+            if (existsSync(record.worktree)) {
+              lines.push(`  ${sliceKey}: kept (worktree ${record.worktree} still exists)`)
+              continue
+            }
+            const outcome = await destroySandbox(record, {
+              cwd: canonical,
+              composeFile: "compose.yml",
+              sidecar: sidecarFromEnv(),
+            })
+            if (!outcome.ok) {
+              lines.push(`  ${sliceKey}: FAILED — ${outcome.detail}`)
+              continue
+            }
+            await ctx.storage.remove(`sandboxes/${sliceKey}`)
+            removeSandboxRecord(canonical, sliceKey)
+            lines.push(`  ${sliceKey}: reaped ${record.id} (${outcome.detail})`)
+          }
+          return { content: `sandbox_reap:\n${lines.join("\n")}` }
         },
       )
     })

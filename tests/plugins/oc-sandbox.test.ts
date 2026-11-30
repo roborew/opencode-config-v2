@@ -32,6 +32,7 @@ import {
   selectBackend,
 } from "../../plugins/oc-sandbox/lib"
 import sandboxPlugin from "../../plugins/oc-sandbox/index"
+import { writeSandboxRecord } from "../../plugins/shared/sandbox-state"
 
 const FRONT_MATTER = `
 apps:
@@ -550,6 +551,22 @@ describe("bootstrap wiring through the plugin (no Docker)", () => {
     const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
     expect(res.content.startsWith("BLOCKED")).toBe(true)
     expect([...values.keys()].some((key) => key.startsWith("evidence/"))).toBe(false)
+  })
+
+  it("sandbox_reap reports no recorded sandboxes without touching Docker", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n" })
+    const { tools } = await setupSandbox(wt)
+    const res = await tools.get("reap").execute({}, { sessionID: "s1" })
+    expect(res.content).toContain("no recorded sandboxes")
+  })
+
+  it("sandbox_reap keeps the sandbox of a worktree that still exists", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n" })
+    writeSandboxRecord(wt, "7", { id: "s7-abc123", backend: "docker", worktree: wt, createdAt: 1 })
+    const { tools } = await setupSandbox(wt)
+    const res = await tools.get("reap").execute({}, { sessionID: "s1" })
+    expect(res.content).toContain("7: kept")
+    expect(res.content).toContain(wt)
   })
 
   it("sandbox_test on an unknown service is an actionable BLOCKED, recording nothing", async () => {

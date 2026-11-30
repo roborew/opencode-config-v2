@@ -46,8 +46,10 @@ One slice = one issue = one worktree off `origin/main` on branch
   and are never forced. When the merge changes an in-review branch, the worker is
   woken to verify and push it, and READY stays deferred until the push lands.
 - `slice_finish({ issue })` — only after the PR is merged. Refuses dirty or
-  unpushed worktrees; removes the worktree and branch behind the device/inode
-  guard.
+  unpushed worktrees; tears the sandbox down first and refuses (keeping the
+  worktree) if teardown fails; removes the worktree and branch behind the
+  device/inode guard. Run `sandbox_reap` if a worktree was removed before its
+  sandbox was torn down.
 
 ## Rules
 

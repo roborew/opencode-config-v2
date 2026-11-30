@@ -1,6 +1,6 @@
 ---
 name: oc-sandbox
-description: Isolated test and static-check runs for a slice — sandbox_up to warm, sandbox_test for RED/GREEN runs with evidence, sandbox_check for lint/typecheck during the coding loop, sandbox_gate before the PR, redgreen_check to verify test-first discipline, sandbox_down to clean up. Every run goes through these tools; never raw docker.
+description: Isolated test and static-check runs for a slice — sandbox_up to warm, sandbox_test for RED/GREEN runs with evidence, sandbox_check for lint/typecheck during the coding loop, sandbox_gate before the PR, redgreen_check to verify test-first discipline, sandbox_down and sandbox_reap to clean up. Every run goes through these tools; never raw docker.
 ---
 
 # oc-sandbox — the verification box
@@ -31,7 +31,10 @@ it.
 5. `redgreen_check({ slice })`: verifies each behaviour-changing commit has a
    preceding failing test-only commit. Declared generated files count as
    neither.
-6. `sandbox_down({ slice })` when the slice ends.
+6. `sandbox_down({ slice })` when the slice ends. If a worktree was removed
+   before teardown (or the stack was left behind), `sandbox_reap()` removes the
+   sandboxes whose worktree no longer exists. A failed teardown is reported, not
+   swallowed; never remove a worktree while its containers are still running.
 
 Static checks never create RED/GREEN evidence. A lint or typecheck pass is
 not a test pass, and `sandbox_test` never accepts a static-check service.

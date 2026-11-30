@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { execSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import {
   type Backend,
   type CommitInfo,
@@ -177,7 +177,6 @@ export default Plugin.define({
       worktree: string,
     ): Promise<{ ok: true; state: SandboxState } | { ok: false; blocked: string; reason: EnsureReason }> => {
       const sliceKey = sliceKeyOf(worktree)
-      const id = sandboxId(sliceKey, worktree)
       const stateKey = `sandboxes/${sliceKey}`
       const existing = (await ctx.storage.get(stateKey)) as SandboxState | undefined
 
@@ -244,7 +243,49 @@ export default Plugin.define({
         return { ok: true, state: existing }
       }
       const contract = parseTestContract(frontMatter)
-      const choice = await selectBackend(ctx.options as Record<string, string | undefined>, process.env)
+
+      // A pending cleanup record — a failed start, or a live sandbox whose warm
+      // state was lost — fixes both the backend and the id. Re-selecting the
+      // backend could now choose Docker (the sidecar health check failed) and
+      // overwrite the only handle to a sysbox box. Resume the recorded identity;
+      // refuse if it belongs to a different worktree.
+      let pending: ReturnType<typeof readSandboxRecord>
+      try {
+        pending = readSandboxRecord(canonical, sliceKey)
+      } catch (error: any) {
+        return {
+          ok: false,
+          blocked:
+            `the recorded sandbox state is unreadable — ${error?.message ?? error}; ` +
+            "fix or remove .git/opencode/sandboxes, or run sandbox_down, before starting",
+          reason: "backend-unavailable",
+        }
+      }
+      if (pending && resolve(pending.worktree) !== resolve(worktree)) {
+        return {
+          ok: false,
+          blocked:
+            `a recorded ${pending.backend} sandbox ${pending.id} belongs to ${pending.worktree}; ` +
+            "run sandbox_down or sandbox_reap before starting this worktree",
+          reason: "backend-unavailable",
+        }
+      }
+
+      const id = pending ? pending.id : sandboxId(sliceKey, worktree)
+      const choice = pending
+        ? pending.backend === "sysbox"
+          ? (() => {
+            const sidecar = sidecarFromEnv()
+            if (!sidecar)
+              return {
+                blocked:
+                  `the slice's ${pending.id} sysbox box is still recorded but OC_SANDBOX_URL/OC_SANDBOX_TOKEN are unavailable; ` +
+                  "restore them, or run sandbox_down/sandbox_reap, before starting",
+              }
+            return { backend: "sysbox" as const, sidecar }
+          })()
+          : { backend: "docker" as const }
+        : await selectBackend(ctx.options as Record<string, string | undefined>, process.env)
       if ("blocked" in choice) return { ok: false, blocked: choice.blocked, reason: "backend-unavailable" }
       const mountpoints = await mountpointPreflight(worktree, contract, id, choice.backend)
       if (mountpoints) return { ok: false, blocked: mountpoints, reason: "mountpoint-preflight" }

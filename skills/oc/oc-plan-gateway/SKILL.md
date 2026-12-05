@@ -27,7 +27,8 @@ Before drafting the spec, run the **quick project health check** — read-only, 
 1. Confirm the app repo has a closed `AGENTS.md` front-matter block whose `apps:` entries match the repo's real components and scoped skills.
 2. Confirm the test contract is usable: one root `compose.yml`, `test`/`full` profiles, declared commands and services, and `test_globs` that match the repo's test paths.
 3. Confirm `test.checks` declares the repo's real lint/typecheck services, derived from the repo's actual tooling and Compose services; do not invent checks the stack does not have.
-4. Record any missing or stale instruction as an explicit remediation item in the spec. Remediation goes through the normal spec → slice approval flow, or through `repo-setup` when Robin explicitly asks for a repo upgrade. Plan never edits the app repo directly.
+4. If the front matter declares `review.reviewers`, check it as `repo-setup`'s health check describes (valid block, labels, reviewers actually installed). A repo without the block needs none.
+5. Record any missing or stale instruction as an explicit remediation item in the spec. Remediation goes through the normal spec → slice approval flow, or through `repo-setup` when Robin explicitly asks for a repo upgrade. Plan never edits the app repo directly.
 
 Then:
 

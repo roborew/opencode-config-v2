@@ -19,7 +19,7 @@ One slice = one issue = one worktree off `origin/main` on branch
   `status:in-progress`. If a slice record already exists, returns that active
   slice instead of creating a duplicate worker.
 - `slice_status()` — every active slice as `{issue, branch, sessionID, state,
-  prURL?}` with state `building | in-review | ready | blocked`, including a
+  prURL?}` with state `building | in-review | claude-review | ready | blocked`, including a
   BLOCKED slice's retained reason and question. Also re-asserts the
   `question` deny on legacy worker sessions.
 - `slice_message({ issue, text })` — from the central build session, sends

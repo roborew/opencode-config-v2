@@ -23,10 +23,10 @@ The shared versioned readiness record is the contract between local enforcement 
 
 - current-head `ci-ok`;
 - zero unresolved threads across completely paginated readiness data;
-- completed intended current-head reviewers declared by repository facts, including pending-request and `SKIPPED` semantics;
+- every reviewer declared in `review.reviewers` repository facts has reviewed at least once (a PR review by an allowed author, on any head) or timed out; a reviewer check that reports `skipped` on a later head is not a signal (ADR 0018);
 - no old/stale approval, incomplete snapshot or negative local outcome.
 
-An unintended reviewer skip is not readiness. Bot `APPROVED` is never Robin's human approval. READY includes the SHA and is emitted at most once per stable head; a new head rearms it. Legacy watches without current-head/local evidence enter fail-closed reconciliation and emit no new READY until reconciled; historical READY is neither duplicated nor rewritten.
+A reviewer timeout is named in the READY comment, never silent. Bot `APPROVED` is never Robin's human approval. READY includes the SHA and is emitted at most once per stable head; a new head rearms it. Legacy watches without current-head/local evidence enter fail-closed reconciliation and emit no new READY until reconciled; historical READY is neither duplicated nor rewritten.
 
 There is no target of zero legitimate Kilo/CodeRabbit comments and no suppression of reviewer feedback. Success is measured by preventable defect classes being caught locally and by absence of stale/duplicate readiness.
 
@@ -70,7 +70,7 @@ tests/plugins/                            # recorded GitHub timelines and guard 
 ## Code Style
 
 - Readiness is a pure predicate over a complete current-head remote snapshot and validated shared local evidence.
-- Reviewer identity/check mapping comes from repository facts; shared flow does not hardcode project-specific checks.
+- Reviewer identity (`review.reviewers`: kind and allowed authors) comes from repository facts; shared flow does not hardcode project-specific checks.
 - Evidence contains SHA, tool/outcome and artifact links, bounded and redacted.
 - Review categories remain distinct: Critical fix/re-review, Required fix/justified defer, Optional conscious decision, Nit optional.
 
@@ -91,7 +91,7 @@ tests/plugins/                            # recorded GitHub timelines and guard 
 - **Always:** rerun local gates/review after changes and bind outcomes to the exact head.
 - **Always:** preserve independent CI/reviewer/human gates and existing review-cap escape.
 - **Always:** paginate every readiness-relevant collection; incomplete data is not READY.
-- **Ask first:** before changing reviewer policy or interpreting a new `SKIPPED` semantic.
+- **Ask first:** before changing reviewer policy or adding a reviewer `kind`.
 - **Never:** merge, deploy, suppress findings, answer-away Critical findings, weaken checks or print secrets.
 - **Never:** add app-specific generated paths, typecheck commands or reviewer rules to shared config.
 
@@ -107,7 +107,7 @@ tests/plugins/                            # recorded GitHub timelines and guard 
 
 ## Open Questions
 
-1. Robin to confirm repository-declared intended reviewers, with Kilo and CodeRabbit required only where enabled and unexplained skips treated as not ready.
+1. Robin to confirm which reviewers each repository declares under `review.reviewers`; Kilo and CodeRabbit are listed only where installed.
 
 ## Sources
 

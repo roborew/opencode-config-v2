@@ -17,6 +17,9 @@
 - **Flag:** a temporary toggle that keeps incomplete behaviour dark on `main`. Each one has a `flag-removal` slice.
 - **Gate:** a check a slice must pass. Local gates: `sandbox_gate` passes, `redgreen_check` is OK, and the persona review is done. Remote gates: all PR review threads are resolved, regardless of which tool created them, and Actions is green. Human gate: the user merges.
 - **PR monitor:** the zero-token wait loop after a PR opens. It wakes the slice session when something changes, notifies the central session on READY/BLOCKED/MERGED, and stays armed after READY until the PR merges or closes.
+- **Review gates:** optional, per repo, in `AGENTS.md` `review.reviewers` (ADR 0018). No block means none. A `threads` reviewer (CodeRabbit and the like) must have submitted a PR review before READY, or time out. A `claude-contract` reviewer adds the Claude stage.
+- **Claude stage:** after threads are resolved and `ci-ok` passed, one Claude review, one response from the worker, one verification, then the human. Format: `docs/plan/claude-review-contract.md`.
+- **claude-review:** the slice state and `status:claude-review` label (on the issue and the PR) while the monitor waits for Claude. PR labels `claude:skip` bypasses the stage; `claude:rereview` asks for one more full review.
 - **Round:** one wake → fix → push cycle of the PR monitor. At most 5.
 - **BLOCKED:** a slice that stopped and needs a human or a spec change. The reason is posted on its issue.
 - **Persona:** an addy reviewer subagent (`code-reviewer`, `security-auditor`). Personas never call other personas.

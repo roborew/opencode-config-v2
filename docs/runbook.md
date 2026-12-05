@@ -59,6 +59,35 @@ between worktrees.
    has merged, then starts newly unblocked slices and reports `slice_status`. If
    cleanup is refused, the dirty worktree and edits are retained and reported.
 
+## Optional PR reviewer gates
+
+Off by default. A repo opts in through `AGENTS.md` front matter (ask
+`repo-setup`, or copy the commented example in `templates/repo/AGENTS.md`):
+
+- `kind: threads` — READY waits until that reviewer has submitted a PR review
+  on any head (comments and check runs don't count). `request` is posted once
+  after `request_after_minutes`; after `timeout_hours` READY goes ahead and
+  says the reviewer did not review.
+- `kind: claude-contract` — once threads are resolved and `ci-ok` is green the
+  slice shows `status:claude-review`. A "changes needed" review wakes the
+  worker (one round); after its response Claude verifies, and the PR is READY
+  whatever the result. With nothing from Claude for `timeout_hours`, READY says
+  so. It needs the Claude scheduled task, which lives outside this config and
+  polls hourly. `authors` must include the account opencode posts as.
+
+Create the labels once per repo: `status:claude-review`, `claude:skip`,
+`claude:rereview`.
+
+- **Skip Claude** on a PR: add `claude:skip` (Dependabot, docs-only).
+- **Re-run Claude:** add `claude:rereview`. If the PR already carries it, remove
+  it and add it again; only the newest addition counts. Later commits never
+  restart the stage by themselves.
+- **Nothing happening:** `prmon_status` says what the monitor is waiting for and
+  reports an invalid `review:` block (which disables all gates).
+
+Waiting costs nothing: no model calls and no worker wakes. Default delays are
+the `oc-pr-monitor` options in `opencode.jsonc`.
+
 ## BLOCKED slices
 
 A slice that can't converge (3 failed attempts on the same criterion, merge

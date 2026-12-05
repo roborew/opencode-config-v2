@@ -75,6 +75,7 @@ type WatchRecord = {
   requested?: string[]
   reviewedBy?: string[]
   claudeSince?: number
+  claudePhase?: "review" | "verify"
   claudeClosedAt?: number
   claudeNote?: string
   claudeWokenFor?: string
@@ -94,11 +95,20 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
       state
       createdAt
       reviews(last:100){nodes{state author{__typename login}}}
-      comments(last:100){nodes{createdAt body author{__typename login}}}
+      comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
       labels(first:50){nodes{name}}
       labelEvents:timelineItems(itemTypes:[LABELED_EVENT],last:50){nodes{... on LabeledEvent{createdAt label{name}}}}
       reviewThreads(first:100){nodes{id isResolved comments(last:1){nodes{body}}}}
       statusCheckRollup{state contexts(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name conclusion}... on StatusContext{context state}}}}
+    }
+  }
+}`
+
+const COMMENTS_QUERY = `
+query($owner:String!,$name:String!,$number:Int!,$before:String!){
+  repository(owner:$owner,name:$name){
+    pullRequest(number:$number){
+      comments(last:100,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
     }
   }
 }`
@@ -140,15 +150,16 @@ export default Plugin.define({
 
     console.log(`[oc-pr-monitor] active (interval ${intervalMs}ms, maxRounds ${maxRounds})`)
 
-    const fetchPage = async (watch: WatchRecord, cursor?: string): Promise<PRSnapshot | undefined> => {
+    const fetchPage = async (watch: WatchRecord, cursor?: string, query = PR_QUERY, before?: string): Promise<PRSnapshot | undefined> => {
       const args = [
         "api", "graphql",
-        "-f", `query=${PR_QUERY}`,
+        "-f", `query=${query}`,
         "-f", `owner=${watch.owner}`,
         "-f", `name=${watch.name}`,
         "-F", `number=${watch.pr}`,
       ]
       if (cursor) args.push("-f", `cursor=${cursor}`)
+      if (before) args.push("-f", `before=${before}`)
       try {
         const { stdout } = await execFileAsync("gh", args, {
           cwd: watch.repoDir,
@@ -190,7 +201,20 @@ export default Plugin.define({
         pages++
       }
       if (page?.hasNextPage) complete = false
-      return { snapshot: { ...first, checks }, complete }
+      // The Claude stage must see its whole exchange, however long the PR's
+      // conversation grows.
+      let comments = first.comments ?? []
+      let before = reviewConfig(watch).claude ? first.commentCursor : undefined
+      for (let older = 0; before; older++) {
+        const next: PRSnapshot | undefined = older < 50 ? await fetchPage(watch, undefined, COMMENTS_QUERY, before) : undefined
+        if (!next) {
+          complete = false
+          break
+        }
+        comments = [...(next.comments ?? []), ...comments]
+        before = next.commentCursor === before ? undefined : next.commentCursor
+      }
+      return { snapshot: { ...first, checks, comments }, complete }
     }
 
     const gh = (args: string, cwd: string) => sh(`gh ${args}`, cwd)
@@ -472,7 +496,7 @@ export default Plugin.define({
           reviewer: config.claude,
           pr: watch.pr,
           now,
-          memory: { since: watch.claudeSince, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor },
+          memory: { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor },
           log: (message) => console.warn(`[oc-pr-monitor] PR #${watch.pr}: ${message}`),
         })
         if (claude.reopened) {
@@ -493,9 +517,12 @@ export default Plugin.define({
             return
           }
           if (!isCurrent(watch)) return
-          watch.claudeSince = now
         }
-        watch.claudeSince ??= now
+        // A re-watch keeps the running deadline; a new phase starts its own.
+        if (watch.claudeSince === undefined || watch.claudePhase !== claude.phase) {
+          watch.claudeSince = now
+          watch.claudePhase = claude.phase
+        }
         setPRLabel(watch, true)
         if (wasReady) {
           resetReady(watch)
@@ -514,7 +541,7 @@ export default Plugin.define({
             await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview brought new Claude items, now with the worker.`)
           }
         }
-        const key = claude.review.key
+        const key = claude.key
         if (watch.claudeWakePending !== key) {
           watch.round += 1
           watch.claudeWakePending = key
@@ -524,7 +551,7 @@ export default Plugin.define({
           return
         }
         try {
-          await ctx.session.prompt({ sessionID: watch.sessionID, text: claudeWakeText(watch.slice, watch.pr, claude.review, watch.round), delivery: "queue" })
+          await ctx.session.prompt({ sessionID: watch.sessionID, text: claudeWakeText(watch.slice, watch.pr, claude.review, watch.round, claude.problems), delivery: "queue" })
           watch.claudeWokenFor = key
           watch.claudeWakePending = undefined
           watch.pendingWake = undefined
@@ -756,8 +783,8 @@ export default Plugin.define({
           const previous = liveWatches.get(input.slice)
           const stored = (await ctx.storage.get(`watches/${input.slice}`)) as WatchRecord | undefined
           if (stored?.pr === input.pr) {
-            const { startedAt, requested, reviewedBy, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled } = stored
-            Object.assign(watch, { startedAt, requested, reviewedBy, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled })
+            const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled } = stored
+            Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled })
           }
           try {
             await save(watch, true)

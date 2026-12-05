@@ -143,7 +143,23 @@ describe("review config", () => {
     expect(config.claude).toMatchObject({ authors: ["roborew"] })
   })
 
+  it("does not silently drop compact flow entries", () => {
+    const config = parseReviewConfig('review: {"reviewers":{"bot":{"kind":"threads","authors":["a"]}}}')
+    expect(config.errors).toEqual([])
+    expect(config.threads.map((r) => r.name)).toEqual(["bot"])
+    for (const broken of ['review:\n  reviewers:{bot: {}}', "review: { reviewers }"]) {
+      expect(parseReviewConfig(broken).errors.length).toBeGreaterThan(0)
+    }
+  })
+
+  it("keeps a reviewer named __proto__", () => {
+    const config = parseReviewConfig("review:\n  reviewers:\n    __proto__: { kind: threads, authors: [a] }")
+    expect(config.threads.map((r) => r.name)).toEqual(["__proto__"])
+  })
+
   it.each([
+    ["a map as an author", "    bot: { kind: threads, authors: [{}] }"],
+    ["an empty author", '    bot: { kind: threads, authors: [a, ""] }'],
     ["unknown kind", "    bot: { kind: checks, authors: [a] }"],
     ["empty authors", "    bot: { kind: threads, authors: [] }"],
     ["missing authors", "    bot: { kind: threads }"],
@@ -249,6 +265,10 @@ describe("contract comments", () => {
     expect(parseClaudeComment({ ...good, body: good.body.replace(marker, `<!-- claude-adversarial-review sha=${HEAD} -->`) }, authors, 12)).toBeUndefined()
   })
 
+  it("rejects an all-verified result that has open items", () => {
+    expect(parseClaudeComment(verifyComment(3, "all-verified", ["not-addressed"]), authors, 12)).toMatchObject({ kind: "invalid" })
+  })
+
   it.each([
     ["an unknown verdict", reviewJson("maybe")],
     ["clear with required items", reviewJson("clear")],
@@ -332,6 +352,47 @@ describe("Claude gate table", () => {
   })
 })
 
+describe("response coverage", () => {
+  const items = [item("C1", "required"), item("C2", "recommended"), item("C3", "human")]
+  const answer = (entries: unknown[]): PRComment => ({
+    author: "roborew",
+    createdAt: at(2),
+    body: body(
+      { schema: "claude-review/v1", kind: "response", review_sha: HEAD, head_sha: FIXED, items: entries },
+      `claude-review v1 kind=response review_sha=${HEAD} head=${FIXED}`,
+    ),
+  })
+  const gate = (response: PRComment, memory = {}) =>
+    claudeGate({ snapshot: snap({ comments: [reviewComment(1, undefined, items), response] }), reviewer: claude, pr: 12, now: T0 + 3 * HOUR, memory })
+  const c1 = { id: "C1", status: "fixed", commits: ["9f1e2ab"] }
+  const c2 = { id: "C2", status: "declined", reason: "not worth it" }
+
+  it("waits for verification once every actionable item is answered with evidence", () => {
+    expect(gate(answer([c1, c2]))).toMatchObject({ action: "wait", phase: "verify" })
+    expect(gate(answer([{ id: "C1", status: "deferred", issue: 140, reason: "r" }, c2]))).toMatchObject({ action: "wait" })
+  })
+
+  it.each([
+    ["a missing item", [c1]],
+    ["fixed without commits", [{ id: "C1", status: "fixed" }, c2]],
+    ["a declined required item", [{ id: "C1", status: "declined", reason: "no" }, c2]],
+    ["declined without a reason", [c1, { id: "C2", status: "declined" }]],
+    ["deferred without an issue", [{ id: "C1", status: "deferred", reason: "r" }, c2]],
+  ])("asks the worker once to correct a response with %s", (_label, entries) => {
+    const first = gate(answer(entries))
+    expect(first).toMatchObject({ action: "wake" })
+    if (first.action !== "wake") return
+    expect(first.problems?.length).toBeGreaterThan(0)
+    expect(gate(answer(entries), { wokenFor: first.key })).toEqual({ action: "hold" })
+    expect(claudeWakeText(7, 12, first.review, 2, first.problems)).toContain("--edit-last")
+  })
+
+  it("also asks when the response JSON does not parse", () => {
+    const good = answer([c1, c2])
+    expect(gate({ ...good, body: good.body.replace('"schema"', "schema") })).toMatchObject({ action: "wake" })
+  })
+})
+
 describe("claudeWakeText", () => {
   const review: ClaudeReview = {
     kind: "review",
@@ -354,6 +415,8 @@ describe("claudeWakeText", () => {
     expect(text).not.toContain("Title C4")
     expect(text).not.toContain("Title C2")
     expect(text).toContain("apps/api/tests/test_entitlements.py:12")
+    expect(text).not.toContain("second response for the same review_sha")
+    expect(text).toContain("claude:rereview")
     for (const field of ["Problem C1", "Fix C1", "Done C1", "round 2", "gh pr comment 12", `review_sha=${HEAD}`, "Never merge", "deferred", "issue"]) {
       expect(text).toContain(field)
     }
@@ -372,13 +435,18 @@ describe("READY comment", () => {
 describe("repo-setup, labels, templates and worker skill", () => {
   const setup = readFileSync("skills/oc/repo-setup/SKILL.md", "utf8")
 
+  it("the runbook removes claude:skip before a re-run, and the readiness spec splits by kind", () => {
+    expect(readFileSync("docs/runbook.md", "utf8")).toMatch(/remove `claude:skip`/i)
+    expect(readFileSync("docs/plan/spec-delivery-readiness.md", "utf8")).toContain("`kind: claude-contract` reviewer")
+  })
+
   it("repo-setup asks which reviewers are used and writes only on approval", () => {
     const section = setup.split("## PR reviewers")[1]?.split("\n## ")[0] ?? ""
     expect(section).toMatch(/ask which PR reviewers/i)
     expect(section).toMatch(/none \(the default\)/i)
     expect(section).toMatch(/only (add|propose).*confirm/i)
     expect(section).toMatch(/approv/i)
-    for (const word of ["CodeRabbit", "claude-contract", "@coderabbitai review", "login", "status:claude-review", "claude:skip", "claude:rereview", "scheduled task"]) {
+    for (const word of ["CodeRabbit", "Kilo", "kilo-code-bot[bot]", "claude-contract", "@coderabbitai review", "login", "status:claude-review", "claude:skip", "claude:rereview", "scheduled task"]) {
       expect(section).toContain(word)
     }
   })
@@ -404,7 +472,10 @@ describe("repo-setup, labels, templates and worker skill", () => {
     const example = front.slice(front.indexOf("# review:")).split("\n").filter((l) => l.startsWith("#")).map((l) => l.slice(2)).join("\n")
     const config = parseReviewConfig(example)
     expect(config.errors).toEqual([])
-    expect(config.threads).toHaveLength(1)
+    expect(config.threads.map((r) => [r.name, r.authors])).toEqual([
+      ["coderabbit", ["coderabbitai[bot]"]],
+      ["kilo", ["kilo-code-bot[bot]"]],
+    ])
     expect(config.claude).toBeDefined()
   })
 

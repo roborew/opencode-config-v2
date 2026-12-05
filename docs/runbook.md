@@ -68,6 +68,9 @@ Off by default. A repo opts in through `AGENTS.md` front matter (ask
   on any head (comments and check runs don't count). `request` is posted once
   after `request_after_minutes`; after `timeout_hours` READY goes ahead and
   says the reviewer did not review.
+  Kilo (`kilo-code-bot[bot]`) is set up the same way, with one limit: on a
+  clean PR it often posts only a summary comment, so the gate waits out its
+  timeout.
 - `kind: claude-contract` — once threads are resolved and `ci-ok` is green the
   slice shows `status:claude-review`. A "changes needed" review wakes the
   worker (one round); after its response Claude verifies, and the PR is READY
@@ -79,7 +82,8 @@ Create the labels once per repo: `status:claude-review`, `claude:skip`,
 `claude:rereview`.
 
 - **Skip Claude** on a PR: add `claude:skip` (Dependabot, docs-only).
-- **Re-run Claude:** add `claude:rereview`. If the PR already carries it, remove
+- **Re-run Claude:** first remove `claude:skip` if the PR has it (skip wins),
+  then add `claude:rereview`. If the PR already carries it, remove
   it and add it again; only the newest addition counts. Later commits never
   restart the stage by themselves.
 - **Nothing happening:** `prmon_status` says what the monitor is waiting for and

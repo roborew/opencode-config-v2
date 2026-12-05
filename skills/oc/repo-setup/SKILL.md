@@ -58,14 +58,17 @@ also uses at the start of Define:
 ## PR reviewers (optional)
 
 When creating or upgrading `AGENTS.md`, ask which PR reviewers the repo uses.
-Offer: none (the default), CodeRabbit, the Claude review stage, and another bot
-(ask for its login).
+Offer: none (the default), CodeRabbit, Kilo, the Claude review stage, and
+another bot (ask for its login).
 Only propose entries for reviewers the user confirms are installed. Show the
 `review.reviewers` block first and apply it only on approval. With none, write no `review:` block.
 
 - **CodeRabbit:** `kind: threads`, `authors: ["coderabbitai[bot]"]`. Ask whether
   automatic reviews run when a PR opens; if they don't, set
   `request: "@coderabbitai review"`.
+- **Kilo:** `kind: threads`, `authors: ["kilo-code-bot[bot]"]`. Say that Kilo
+  often posts only a summary comment, not a PR review, when it finds nothing;
+  READY then waits for the timeout and says Kilo did not review.
 - **Another bot:** `kind: threads` with its login in `authors` (apps end in
   `[bot]`).
 - **Claude review stage:** `kind: claude-contract`, with `authors` listing the

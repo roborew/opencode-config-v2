@@ -34,7 +34,12 @@ review's `required` and `recommended` items:
 3. Do not act on `human` or `fyi` items.
 4. When all are handled and pushed, post exactly ONE response comment with
    `gh pr comment <pr> --body-file <file>`, then go idle. Never edit Claude's
-   comment or post a second response for the same `review_sha`.
+   comment or post a second response to the same review. A `claude:rereview`
+   brings a new review, even for the same SHA, with its own response.
+
+A response that misses an item or its evidence wakes you once more: correct
+that same comment (`gh pr comment <pr> --edit-last`, after checking it is your
+response).
 
 The response format (full schema: `docs/plan/claude-review-contract.md` in the
 config repo). The JSON is authoritative; check that it parses before posting,

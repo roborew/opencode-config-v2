@@ -23,7 +23,8 @@ The shared versioned readiness record is the contract between local enforcement 
 
 - current-head `ci-ok`;
 - zero unresolved threads across completely paginated readiness data;
-- every reviewer declared in `review.reviewers` repository facts has reviewed at least once (a PR review by an allowed author, on any head) or timed out; a reviewer check that reports `skipped` on a later head is not a signal (ADR 0018);
+- every `kind: threads` reviewer declared in `review.reviewers` repository facts has submitted a PR review by an allowed author, on any head, or timed out; a reviewer check that reports `skipped` on a later head is not a signal (ADR 0018);
+- a `kind: claude-contract` reviewer, when declared, has let the PR through the Claude stage: a clear verdict, a verification, a timeout or `claude:skip` (ADR 0018);
 - no old/stale approval, incomplete snapshot or negative local outcome.
 
 A reviewer timeout is named in the READY comment, never silent. Bot `APPROVED` is never Robin's human approval. READY includes the SHA and is emitted at most once per stable head; a new head rearms it. Legacy watches without current-head/local evidence enter fail-closed reconciliation and emit no new READY until reconciled; historical READY is neither duplicated nor rewritten.

@@ -25,6 +25,10 @@ test_globs: ["tests/**", "e2e/**", "src/**/*.test.*"]
 #       request: "@coderabbitai review"   # optional: posted once if no review yet
 #       request_after_minutes: 15
 #       timeout_hours: 1                  # carry on without it after this
+#     kilo:
+#       kind: threads
+#       authors: ["kilo-code-bot[bot]"]
+#       timeout_hours: 1
 #     claude:
 #       kind: claude-contract             # findings arrive as a v1 contract comment
 #       authors: [your-github-login]      # GitHub logins whose v1 comments are trusted

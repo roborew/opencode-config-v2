@@ -81,15 +81,22 @@ function splitFlow(inner: string): string[] {
 const unquote = (text: string): string => text.replace(/^(["'])(.*)\1$/s, "$2")
 
 const KEY = /^("[^"]*"|'[^']*'|[^:{}\[\]]+?):(?:\s+(.*))?$/
+// Inside { } a space after the colon is not required (compact, JSON-like form).
+const FLOW_KEY = /^("[^"]*"|'[^']*'|[^:{}\[\]"']+?)\s*:\s*(.*)$/s
+
+// Prototype-free, so a name such as __proto__ stays an ordinary entry. A line or
+// entry that cannot be read is kept with a null value, to be reported.
+const emptyMap = (): Record<string, unknown> => Object.create(null)
 
 function scalar(text: string): unknown {
   const value = text.trim()
   if (value.startsWith("[") && value.endsWith("]")) return splitFlow(value.slice(1, -1)).map(scalar)
   if (value.startsWith("{") && value.endsWith("}")) {
-    const map: Record<string, unknown> = {}
+    const map = emptyMap()
     for (const part of splitFlow(value.slice(1, -1))) {
-      const match = part.match(KEY)
+      const match = part.match(FLOW_KEY)
       if (match) map[unquote(match[1]!.trim())] = scalar(match[2] ?? "")
+      else map[part] = null
     }
     return map
   }
@@ -129,11 +136,15 @@ function block(lines: Line[], from: number, parent: number): { value: unknown; n
     while (lines[i] && lines[i]!.indent === indent && isItem(lines[i]!)) list.push(scalar(lines[i++]!.text.slice(1)))
     return { value: list, next: i }
   }
-  const map: Record<string, unknown> = {}
+  const map = emptyMap()
   while (lines[i] && lines[i]!.indent >= indent) {
-    const match = lines[i]!.indent === indent ? lines[i]!.text.match(KEY) : undefined
-    i++
-    if (!match) continue
+    const line = lines[i++]!
+    if (line.indent !== indent) continue
+    const match = line.text.match(KEY)
+    if (!match) {
+      map[line.text] = null
+      continue
+    }
     const key = unquote(match[1]!.trim())
     if (match[2]?.trim()) map[key] = scalar(match[2])
     else {
@@ -153,7 +164,7 @@ function reviewValue(frontMatter: string): unknown {
     .filter((line) => line.trim() !== "")
     .map((line) => ({ indent: line.length - line.trimStart().length, text: line.trim() }))
   const lines = joinFlows(physical)
-  const start = lines.findIndex((line) => line.indent === 0 && /^review:(\s|$)/.test(line.text))
+  const start = lines.findIndex((line) => line.indent === 0 && line.text.startsWith("review:"))
   if (start === -1) return undefined
   const inline = lines[start]!.text.slice("review:".length).trim()
   if (inline) return scalar(inline)
@@ -196,8 +207,11 @@ export function parseReviewConfig(frontMatter: string, defaults: ReviewDefaults 
       errors.push(`${where}: must be a map`)
       continue
     }
-    const authors = Array.isArray(entry.authors) ? entry.authors.map(String).filter(Boolean) : []
-    if (authors.length === 0) errors.push(`${where}: authors must be a non-empty list`)
+    const unread = Object.keys(entry).filter((key) => entry[key] === null)
+    if (unread.length) errors.push(`${where}: could not read ${unread.join(", ")}`)
+    const listed = Array.isArray(entry.authors) ? entry.authors : []
+    const authors = listed.filter((a): a is string => typeof a === "string" && a.trim() !== "")
+    if (authors.length === 0 || authors.length !== listed.length) errors.push(`${where}: authors must be a non-empty list of logins`)
     const positive = (key: string, fallback: number): number => {
       if (entry[key] === undefined) return fallback
       const value = Number(entry[key])

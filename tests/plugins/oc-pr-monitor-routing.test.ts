@@ -618,7 +618,7 @@ describe("PR monitor coordinator lifecycle", () => {
     ].join("\n")
     const MINUTE = 60_000
 
-    type PR = { conclusion?: string; reviews?: any[]; comments?: any[]; labels?: string[]; labelEvents?: any[]; threads?: any[] }
+    type PR = { conclusion?: string; reviews?: any[]; comments?: any[]; labels?: string[]; labelEvents?: any[]; threads?: any[]; older?: any[] }
 
     const start = async (agents: string | undefined, maxRounds = 5) => {
       vi.setSystemTime(new Date("2026-12-05T10:00:00Z"))
@@ -633,7 +633,7 @@ describe("PR monitor coordinator lifecycle", () => {
               reviewThreads: { nodes: pr.threads ?? [] },
               statusCheckRollup: { contexts: { nodes: [{ name: "ci-ok", conclusion: pr.conclusion ?? "SUCCESS" }, { name: "CodeRabbit", conclusion: "SKIPPED" }] } },
               reviews: { nodes: pr.reviews ?? [] },
-              comments: { nodes: pr.comments ?? [] },
+              comments: { pageInfo: { hasPreviousPage: Boolean(pr.older), startCursor: "c1" }, nodes: pr.comments ?? [] },
               labels: { nodes: (pr.labels ?? []).map((name) => ({ name })) },
               labelEvents: { nodes: pr.labelEvents ?? [] },
             },
@@ -647,7 +647,10 @@ describe("PR monitor coordinator lifecycle", () => {
       const posted: string[][] = []
       mocks.execFile.mockImplementation((_file: string, args: string[], _opts: any, callback: any) => {
         if (args[0] === "pr") posted.push(args)
-        callback(null, Buffer.from(args[0] === "pr" ? "" : JSON.stringify(response())), Buffer.from(""))
+        const body = args.some((a) => a.startsWith("before="))
+          ? { data: { repository: { pullRequest: { comments: { pageInfo: { hasPreviousPage: false }, nodes: pr.older ?? [] } } } } }
+          : response()
+        callback(null, Buffer.from(args[0] === "pr" ? "" : JSON.stringify(body)), Buffer.from(""))
       })
       const commands: string[] = []
       mocks.execSync.mockImplementation((command: string) => {
@@ -779,6 +782,29 @@ describe("PR monitor coordinator lifecycle", () => {
       await m.watch()
       await m.tick(1)
       expect(m.state()).toBe("ready")
+    })
+
+    it("keeps the Claude deadline when the same PR is watched again", async () => {
+      const m = await start(reviewers)
+      m.pr.reviews = [botReview]
+      await m.tick()
+      expect(m.state()).toBe("claude-review")
+      await m.tick(120)
+      await m.watch()
+      await m.tick(1)
+      expect(m.state()).toBe("claude-review")
+      await m.tick(60)
+      expect(m.state()).toBe("ready")
+    })
+
+    it("finds a review that has fallen out of the latest 100 comments", async () => {
+      const m = await start(reviewers)
+      m.pr.reviews = [botReview]
+      m.pr.older = [review()]
+      m.pr.comments = [reply(), verify()]
+      await m.tick()
+      expect(m.state()).toBe("ready")
+      expect(m.readyComments()).toEqual([expect.stringContaining("Claude verification: all verified")])
     })
 
     it("counts the Claude wake against the round cap", async () => {

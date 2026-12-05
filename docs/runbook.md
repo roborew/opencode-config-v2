@@ -129,14 +129,38 @@ by the phase table, permissions or command templates.
 ## Cleanup
 
 - Merged slices: `slice_finish` refuses dirty or unpushed worktrees, tears down
-  the sandbox (volumes included), removes the worktree and branch. Nothing is
+  the sandbox (volumes included) through the same backend-aware path as
+  `sandbox_down`, and only then removes the worktree and branch. If teardown
+  fails it refuses and keeps the worktree, so a recorded stack is never
+  orphaned. With no record, no `OC_SANDBOX_BACKEND` override and no reachable
+  Docker daemon there is nothing to check against: it finishes and says so (use
+  the label cleanup below if that slice may have left containers). Nothing is
   removed without the PR being merged first.
+- Orphaned sandboxes (a worktree removed before teardown): run `sandbox_reap`
+  from any slice session in that repo. It reads the records under the canonical
+  `.git/opencode/sandboxes/` and removes only sandboxes whose worktree is gone,
+  using the Compose project label when `compose.yml` is unavailable.
 - Stray worktrees: `git worktree list` in the app repo, `git worktree prune`
   after manual removals. Worktrees live under `$OPENCODE_WORKTREES_DIR`
   (`~/.opencode-worktrees` when it is unset or empty) — see
   [README › Environment](../README.md#environment).
-- Stray sandboxes: `docker compose ls` shows `s<N>-<hash>` projects;
-  `docker compose -p <id> down -v --remove-orphans` cleans one up.
+- Leaks older than the sandbox records (removed before this mechanism existed):
+  `docker compose ls` / `docker ps -a` show `s<N>-<hash>` projects and
+  containers. When the old worktree or `compose.yml` is gone, Compose cannot
+  use that configuration, so clean up by project label instead — containers
+  with their anonymous volumes first, then that project's named volumes and
+  networks:
+
+  ```sh
+  docker rm -f -v $(docker ps -aq --filter label=com.docker.compose.project=<id>)
+  docker volume rm $(docker volume ls -q --filter label=com.docker.compose.project=<id>)
+  docker network rm $(docker network ls -q --filter label=com.docker.compose.project=<id>)
+  ```
+
+  Every operation is scoped to the selected project ID. On the server the same
+  sweep belongs in `opencode-server`'s `scripts/setup.sh preflight`, since the
+  OpenCode container has no socket; set `OC_SANDBOX_BACKEND=sysbox` there so a
+  pre-record sysbox box can also be torn down through the sidecar.
 
 ## Troubleshooting
 

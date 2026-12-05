@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
-import { execSync, spawn } from "node:child_process"
+import { execSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import {
   type Backend,
   type CommitInfo,
@@ -10,9 +10,9 @@ import {
   type Sidecar,
   assessContract,
   bootstrapEvidence,
-  buildDownArgv,
   buildTestArgv,
   buildWarmArgv,
+  destroySandbox,
   envSecrets,
   isBootstrapReason,
   parseTestContract,
@@ -21,13 +21,22 @@ import {
   readFrontMatter,
   redactTail,
   redgreenCheck,
+  runLocalArgv,
   sandboxId,
   selectBackend,
+  sidecarFromEnv,
 } from "./lib"
+import {
+  type SandboxRecord,
+  listSandboxRecords,
+  readSandboxRecord,
+  removeSandboxRecord,
+  writeSandboxRecord,
+} from "../shared/sandbox-state"
 
 /**
  * oc-sandbox — namespace "sandbox": sandbox_up, sandbox_test, sandbox_check,
- * sandbox_gate, redgreen_check, sandbox_down (blueprint §7.2). Every run is
+ * sandbox_gate, redgreen_check, sandbox_down, sandbox_reap (blueprint §7.2). Every run is
  * fully isolated in Docker, built from the repo's own Dockerfiles and its single
  * compose.yml, with a per-slice project name and no published ports. Test
  * evidence is recorded against the commit SHA and read back by redgreen_check;
@@ -63,29 +72,18 @@ async function runArgv(
     const json = (await res.json()) as { exit_code: number; stdout_tail: string; stderr_tail: string }
     return { exitCode: json.exit_code, output: `${json.stdout_tail}\n${json.stderr_tail}` }
   }
-  return await new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ["ignore", "pipe", "pipe"] })
-    let out = ""
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs)
-    child.stdout.on("data", (d) => (out += d))
-    child.stderr.on("data", (d) => (out += d))
-    child.on("error", (e) => {
-      clearTimeout(timer)
-      reject(e)
-    })
-    child.on("close", (code) => {
-      clearTimeout(timer)
-      resolve({ exitCode: code ?? 1, output: out })
-    })
-  })
+  return await runLocalArgv(argv, cwd, timeoutMs)
 }
 
 export default Plugin.define({
   id: "oc-sandbox",
   async setup(ctx) {
     console.log(
-      `[oc-sandbox] active (registry location: ${ctx.location.directory}; tools: sandbox_up, sandbox_test, sandbox_check, sandbox_gate, redgreen_check, sandbox_down)`,
+      `[oc-sandbox] active (registry location: ${ctx.location.directory}; tools: sandbox_up, sandbox_test, sandbox_check, sandbox_gate, redgreen_check, sandbox_down, sandbox_reap)`,
     )
+
+    /** The canonical checkout: the shared git dir where cross-plugin sandbox records live. */
+    const canonical: string = ctx.location.project?.canonical ?? ctx.location.directory
 
     /** The session's own working directory — a slice worktree for slice sessions. */
     const sessionDir = async (sessionID?: string): Promise<string> => {
@@ -179,7 +177,6 @@ export default Plugin.define({
       worktree: string,
     ): Promise<{ ok: true; state: SandboxState } | { ok: false; blocked: string; reason: EnsureReason }> => {
       const sliceKey = sliceKeyOf(worktree)
-      const id = sandboxId(sliceKey, worktree)
       const stateKey = `sandboxes/${sliceKey}`
       const existing = (await ctx.storage.get(stateKey)) as SandboxState | undefined
 
@@ -234,13 +231,77 @@ export default Plugin.define({
           reason: "malformed-front-matter",
         }
       }
-      if (existing) return { ok: true, state: existing }
+      if (existing) {
+        // Re-publish the cross-plugin record so slice_finish can always find the
+        // sandbox it must tear down before removing this worktree.
+        writeSandboxRecord(canonical, sliceKey, {
+          id: existing.id,
+          backend: existing.backend,
+          worktree,
+          createdAt: existing.createdAt,
+        })
+        return { ok: true, state: existing }
+      }
       const contract = parseTestContract(frontMatter)
-      const choice = await selectBackend(ctx.options as Record<string, string | undefined>, process.env)
+
+      // A pending cleanup record — a failed start, or a live sandbox whose warm
+      // state was lost — fixes both the backend and the id. Re-selecting the
+      // backend could now choose Docker (the sidecar health check failed) and
+      // overwrite the only handle to a sysbox box. Resume the recorded identity;
+      // refuse if it belongs to a different worktree.
+      let pending: ReturnType<typeof readSandboxRecord>
+      try {
+        pending = readSandboxRecord(canonical, sliceKey)
+      } catch (error: any) {
+        return {
+          ok: false,
+          blocked:
+            `the recorded sandbox state is unreadable — ${error?.message ?? error}; ` +
+            "fix or remove .git/opencode/sandboxes, or run sandbox_down, before starting",
+          reason: "backend-unavailable",
+        }
+      }
+      if (pending && resolve(pending.worktree) !== resolve(worktree)) {
+        return {
+          ok: false,
+          blocked:
+            `a recorded ${pending.backend} sandbox ${pending.id} belongs to ${pending.worktree}; ` +
+            "run sandbox_down or sandbox_reap before starting this worktree",
+          reason: "backend-unavailable",
+        }
+      }
+
+      const id = pending ? pending.id : sandboxId(sliceKey, worktree)
+      const choice = pending
+        ? pending.backend === "sysbox"
+          ? (() => {
+            const sidecar = sidecarFromEnv(process.env, ctx.options as Record<string, string | undefined>)
+            if (!sidecar)
+              return {
+                blocked:
+                  `the slice's ${pending.id} sysbox box is still recorded but OC_SANDBOX_URL/OC_SANDBOX_TOKEN are unavailable; ` +
+                  "restore them, or run sandbox_down/sandbox_reap, before starting",
+              }
+            return { backend: "sysbox" as const, sidecar }
+          })()
+          : { backend: "docker" as const }
+        : await selectBackend(ctx.options as Record<string, string | undefined>, process.env)
       if ("blocked" in choice) return { ok: false, blocked: choice.blocked, reason: "backend-unavailable" }
       const mountpoints = await mountpointPreflight(worktree, contract, id, choice.backend)
       if (mountpoints) return { ok: false, blocked: mountpoints, reason: "mountpoint-preflight" }
       const state: SandboxState = { id, backend: choice.backend, sidecar: choice.sidecar, createdAt: Date.now() }
+
+      // Record before the first resource-creating call. If the box is created but
+      // the build or warm-up then fails, the containers are real: without this
+      // record, sandbox_down finds nothing and sandbox_reap (which visits only
+      // recorded sandboxes) cannot remove them either. The reusable warm state
+      // below stays conditional on success, so a partial start is never reused.
+      writeSandboxRecord(canonical, sliceKey, {
+        id: state.id,
+        backend: state.backend,
+        worktree,
+        createdAt: state.createdAt,
+      })
 
       if (choice.backend === "sysbox" && choice.sidecar) {
         const res = await fetch(`${choice.sidecar.url.replace(/\/$/, "")}/v1/sandboxes`, {
@@ -248,18 +309,37 @@ export default Plugin.define({
           headers: { authorization: `Bearer ${choice.sidecar.token}`, "content-type": "application/json" },
           body: JSON.stringify({ id, worktree }),
         })
-        if (!res.ok)
+        if (!res.ok && res.status !== 409) {
+          // A refused first create leaves nothing to tear down, so dropping the
+          // record keeps slice_finish from being blocked on a box that was never
+          // created. On a retry (`pending`) the record may be the only handle to
+          // an existing box, so it stays whatever the refusal says. A 409 means a
+          // previous partial start already created it: continue with the warm-up.
+          if (!pending) removeSandboxRecord(canonical, sliceKey)
           return { ok: false, blocked: `sidecar refused to create sandbox ${id} (${res.status})`, reason: "sidecar-failed" }
+        }
       }
 
       const warm = buildWarmArgv(contract, id)
       const secrets = envSecrets(worktree)
       const build = await runArgv(state, warm.build, worktree, 30 * 60_000)
       if (build.exitCode !== 0)
-        return { ok: false, blocked: `compose build failed:\n${redactTail(build.output, 50, secrets)}`, reason: "compose-build-failed" }
+        return {
+          ok: false,
+          blocked:
+            `compose build failed:\n${redactTail(build.output, 50, secrets)}\n` +
+            "The sandbox record is kept: run sandbox_down to remove a partial stack before retrying.",
+          reason: "compose-build-failed",
+        }
       const up = await runArgv(state, warm.up, worktree, 10 * 60_000)
       if (up.exitCode !== 0)
-        return { ok: false, blocked: `sandbox warm-up failed:\n${redactTail(up.output, 50, secrets)}`, reason: "warmup-failed" }
+        return {
+          ok: false,
+          blocked:
+            `sandbox warm-up failed:\n${redactTail(up.output, 50, secrets)}\n` +
+            "The sandbox record is kept: run sandbox_down to remove a partial stack before retrying.",
+          reason: "warmup-failed",
+        }
       await ctx.storage.set(stateKey, state)
       return { ok: true, state }
     }
@@ -268,19 +348,33 @@ export default Plugin.define({
       const sliceKey = sliceKeyOf(worktree)
       const stateKey = `sandboxes/${sliceKey}`
       const state = (await ctx.storage.get(stateKey)) as SandboxState | undefined
-      if (!state) return "sandbox down: nothing to tear down"
+      // Only consult the shared record when there is no live state. A corrupt
+      // record then fails closed instead of looking like an absent sandbox, while
+      // a valid stored state can still finish teardown.
+      let mirrored: SandboxRecord | undefined
       try {
-        await runArgv(state, buildDownArgv(parseTestContract(readFrontMatter(worktree)), state.id), worktree, 5 * 60_000)
-      } finally {
-        if (state.backend === "sysbox" && state.sidecar) {
-          await fetch(`${state.sidecar.url.replace(/\/$/, "")}/v1/sandboxes/${state.id}`, {
-            method: "DELETE",
-            headers: { authorization: `Bearer ${state.sidecar.token}` },
-          }).catch(() => { })
-        }
-        await ctx.storage.remove(stateKey)
+        mirrored = state ? undefined : readSandboxRecord(canonical, sliceKey)
+      } catch (error: any) {
+        return `sandbox down FAILED: ${error?.message ?? error}`
       }
-      return `sandbox down: ${state.id} (volumes removed)`
+      if (!state && !mirrored) return "sandbox down: nothing to tear down"
+
+      const record = state ?? {
+        id: mirrored!.id,
+        backend: mirrored!.backend,
+      }
+      const outcome = await destroySandbox(record, {
+        cwd: worktree,
+        composeFile: parseTestContract(readFrontMatter(worktree)).composeFile,
+        sidecar: state?.sidecar ?? sidecarFromEnv(process.env, ctx.options as Record<string, string | undefined>),
+      })
+      // Fail closed: keep the state so the caller can retry. Reporting a failed
+      // teardown as success is how containers become orphaned.
+      if (!outcome.ok) return `sandbox down FAILED: ${outcome.detail}`
+
+      await ctx.storage.remove(stateKey)
+      removeSandboxRecord(canonical, sliceKey)
+      return `sandbox down: ${record.id} (${outcome.detail})`
     }
 
     await ctx.tool.transform((editor) => {
@@ -552,11 +646,41 @@ export default Plugin.define({
 
       tool(
         "down",
-        "Tear down the slice's sandbox: the Compose project with its volumes, and the sysbox box if any.",
+        "Tear down the slice's sandbox: the Compose project with its volumes, and the sysbox box if any. Reports failure instead of silently leaving the stack behind.",
         { slice: { type: "string" } },
         async (_input, context) => {
           const wt = await sessionDir(context.sessionID)
           return { content: await tearDown(wt) }
+        },
+      )
+
+      tool(
+        "reap",
+        "Remove sandboxes whose worktree no longer exists — the containers and sysbox boxes left behind when a worktree was removed before sandbox_down. Safe any time; only touches sandboxes recorded for this repo.",
+        {},
+        async () => {
+          const records = listSandboxRecords(canonical)
+          if (!records.length) return { content: "sandbox_reap: no recorded sandboxes" }
+          const lines: string[] = []
+          for (const { sliceKey, record } of records) {
+            if (existsSync(record.worktree)) {
+              lines.push(`  ${sliceKey}: kept (worktree ${record.worktree} still exists)`)
+              continue
+            }
+            const outcome = await destroySandbox(record, {
+              cwd: canonical,
+              composeFile: "compose.yml",
+              sidecar: sidecarFromEnv(process.env, ctx.options as Record<string, string | undefined>),
+            })
+            if (!outcome.ok) {
+              lines.push(`  ${sliceKey}: FAILED — ${outcome.detail}`)
+              continue
+            }
+            await ctx.storage.remove(`sandboxes/${sliceKey}`)
+            removeSandboxRecord(canonical, sliceKey)
+            lines.push(`  ${sliceKey}: reaped ${record.id} (${outcome.detail})`)
+          }
+          return { content: `sandbox_reap:\n${lines.join("\n")}` }
         },
       )
     })

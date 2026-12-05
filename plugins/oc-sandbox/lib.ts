@@ -77,6 +77,51 @@ export async function selectBackend(
   return { blocked: "no sandbox backend: the sidecar is unreachable and there is no local Docker daemon" }
 }
 
+/**
+ * The configured sidecar credentials, with the same precedence as
+ * `selectBackend`: plugin options first, then the environment.
+ *
+ * oc-worktree has no oc-sandbox options, so its teardown reads the environment
+ * only. The server sets these variables (blueprint §11).
+ */
+export function sidecarFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  opts: { sidecarUrl?: string; sidecarToken?: string } = {},
+): Sidecar | undefined {
+  const url = opts.sidecarUrl || env.OC_SANDBOX_URL
+  const token = opts.sidecarToken || env.OC_SANDBOX_TOKEN
+  return url && token ? { url, token } : undefined
+}
+
+/** Whether a local Docker daemon answers; the CLI alone is not enough. */
+export function localDockerReachable(): boolean {
+  try {
+    const version = execSync("docker info --format {{.ServerVersion}}", {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 10_000,
+    })
+    return String(version).trim() !== ""
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The backend explicitly configured for teardown, if any.
+ *
+ * When a sandbox has no mirrored record, do not infer its backend from the
+ * sidecar credentials: `auto` can create a docker sandbox while the sidecar
+ * variables are still set (the health check failed), and guessing sysbox would
+ * then hide its containers behind a 404. Only an explicit override is trusted;
+ * anything else falls back to the configuration-independent Docker cleanup.
+ */
+export function explicitTeardownBackend(
+  env: Record<string, string | undefined> = process.env,
+): Backend | undefined {
+  const override = (env.OC_SANDBOX_BACKEND ?? "").trim()
+  return override === "docker" || override === "sysbox" ? override : undefined
+}
+
 // ---------------------------------------------------------------- identity
 
 /**
@@ -232,8 +277,203 @@ export function buildWarmArgv(contract: TestContract, id: string): { build: stri
 }
 
 /** The argv to tear the slice's Compose project down with its volumes. */
-export function buildDownArgv(contract: TestContract, id: string): string[] {
+export function buildDownArgv(contract: Pick<TestContract, "composeFile">, id: string): string[] {
   return ["docker", "compose", "-p", id, "-f", contract.composeFile, "down", "-v", "--remove-orphans"]
+}
+
+/** The Docker object filters/removals for a Compose project, used when `compose down` cannot run. */
+export function buildProjectReapPlan(id: string) {
+  const filter = `label=com.docker.compose.project=${id}`
+  return {
+    listContainers: ["docker", "ps", "-aq", "--filter", filter],
+    listVolumes: ["docker", "volume", "ls", "-q", "--filter", filter],
+    listNetworks: ["docker", "network", "ls", "-q", "--filter", filter],
+    removeContainers: (ids: string[]) => ["docker", "rm", "-f", "-v", ...ids],
+    removeVolumes: (names: string[]) => ["docker", "volume", "rm", ...names],
+    removeNetworks: (names: string[]) => ["docker", "network", "rm", ...names],
+  }
+}
+
+/** Runs argv as a local child process (the docker backend, and label reaps). */
+export async function runLocalArgv(
+  argv: string[],
+  cwd: string,
+  timeoutMs = 15 * 60_000,
+): Promise<{ exitCode: number; output: string }> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ["ignore", "pipe", "pipe"] })
+    let out = ""
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs)
+    child.stdout.on("data", (d) => (out += d))
+    child.stderr.on("data", (d) => (out += d))
+    child.on("error", (e) => {
+      clearTimeout(timer)
+      reject(e)
+    })
+    child.on("close", (code) => {
+      clearTimeout(timer)
+      resolve({ exitCode: code ?? 1, output: out })
+    })
+  })
+}
+
+/** DELETE /v1/sandboxes/:id through the sidecar. 404 means the box is already gone. */
+export async function deleteSidecarSandbox(
+  sidecar: Sidecar,
+  id: string,
+  timeoutMs = 30_000,
+): Promise<{ ok: boolean; status?: number; detail?: string }> {
+  try {
+    const res = await fetch(`${sidecar.url.replace(/\/$/, "")}/v1/sandboxes/${id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${sidecar.token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    return res.ok ? { ok: true, status: res.status } : { ok: false, status: res.status, detail: (await res.text()).slice(0, 500) }
+  } catch (error: any) {
+    return { ok: false, detail: error?.message ?? String(error) }
+  }
+}
+
+export interface TeardownState {
+  id: string
+  backend: Backend
+}
+
+export type TeardownOutcome = { ok: true; detail: string } | { ok: false; detail: string }
+
+export type TeardownDeps = {
+  runLocal?: typeof runLocalArgv
+  deleteSidecar?: typeof deleteSidecarSandbox
+}
+
+const outputLines = (out: string): string[] =>
+  out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+const failureTail = (out: string, exitCode: number): string => {
+  const tail = out.trim().slice(-300)
+  return tail || `exit ${exitCode}`
+}
+
+/**
+ * Removes a Compose project by its project label. This is the fallback when
+ * `compose down` cannot run — most importantly when the worktree (and with it
+ * compose.yml) is already gone, which is exactly when orphans are created.
+ */
+async function reapByProjectLabel(
+  id: string,
+  cwd: string,
+  timeoutMs: number,
+  runLocal: NonNullable<TeardownDeps["runLocal"]>,
+): Promise<TeardownOutcome> {
+  const plan = buildProjectReapPlan(id)
+  const containers = await runLocal(plan.listContainers, cwd, timeoutMs)
+  if (containers.exitCode !== 0)
+    return { ok: false, detail: `docker ps failed (${failureTail(containers.output, containers.exitCode)})` }
+  const volumes = await runLocal(plan.listVolumes, cwd, timeoutMs)
+  if (volumes.exitCode !== 0)
+    return { ok: false, detail: `docker volume ls failed (${failureTail(volumes.output, volumes.exitCode)})` }
+  const networks = await runLocal(plan.listNetworks, cwd, timeoutMs)
+  if (networks.exitCode !== 0)
+    return { ok: false, detail: `docker network ls failed (${failureTail(networks.output, networks.exitCode)})` }
+
+  const ids = outputLines(containers.output)
+  const vols = outputLines(volumes.output)
+  const nets = outputLines(networks.output)
+  if (ids.length) {
+    const removed = await runLocal(plan.removeContainers(ids), cwd, timeoutMs)
+    if (removed.exitCode !== 0)
+      return { ok: false, detail: `docker rm failed (${failureTail(removed.output, removed.exitCode)})` }
+  }
+  if (vols.length) {
+    const removed = await runLocal(plan.removeVolumes(vols), cwd, timeoutMs)
+    if (removed.exitCode !== 0)
+      return { ok: false, detail: `docker volume rm failed (${failureTail(removed.output, removed.exitCode)})` }
+  }
+  if (nets.length) {
+    const removed = await runLocal(plan.removeNetworks(nets), cwd, timeoutMs)
+    if (removed.exitCode !== 0)
+      return { ok: false, detail: `docker network rm failed (${failureTail(removed.output, removed.exitCode)})` }
+  }
+  return {
+    ok: true,
+    detail: `removed ${ids.length} container(s), ${vols.length} volume(s), ${nets.length} network(s) by project label`,
+  }
+}
+
+/**
+ * Tear down one sandbox with the same semantics for every caller: `sandbox_down`,
+ * `slice_finish` before it removes a worktree, and `sandbox_reap` for a worktree
+ * that is already gone. The result is never swallowed — a caller that removes a
+ * worktree must refuse when teardown fails, or the stack becomes orphaned.
+ *
+ * A missing `compose.yml` no longer skips teardown: the project label identifies
+ * everything the project created, so a fallback reap still removes it.
+ */
+export async function destroySandbox(
+  state: TeardownState,
+  opts: {
+    /** A directory that exists; the worktree when it still does, else the canonical checkout. */
+    cwd: string
+    composeFile?: string
+    sidecar?: Sidecar
+    timeoutMs?: number
+    deps?: TeardownDeps
+  },
+): Promise<TeardownOutcome> {
+  const timeoutMs = opts.timeoutMs ?? 5 * 60_000
+  const runLocal = opts.deps?.runLocal ?? runLocalArgv
+  const removeBox = opts.deps?.deleteSidecar ?? deleteSidecarSandbox
+
+  if (state.backend === "sysbox") {
+    if (!opts.sidecar) {
+      return {
+        ok: false,
+        detail:
+          `sysbox sandbox ${state.id} needs OC_SANDBOX_URL and OC_SANDBOX_TOKEN to destroy its box ` +
+          "(set them and retry; the worktree is kept until teardown succeeds)",
+      }
+    }
+    const res = await removeBox(opts.sidecar, state.id)
+    if (res.ok || res.status === 404) {
+      return { ok: true, detail: `sidecar box ${state.id} ${res.status === 404 ? "already gone" : "destroyed"}` }
+    }
+    return {
+      ok: false,
+      detail:
+        `sidecar DELETE /v1/sandboxes/${state.id} failed` +
+        (res.status ? ` (${res.status})` : "") +
+        (res.detail ? `: ${res.detail}` : ""),
+    }
+  }
+
+  const down = await runLocal(buildDownArgv({ composeFile: opts.composeFile ?? "compose.yml" }, state.id), opts.cwd, timeoutMs)
+  // Always sweep by project label, even after a successful `compose down`.
+  // `down -v` only removes volumes the config it ran with declares; a worktree
+  // whose compose.yml is gone (or different) can leave named volumes behind,
+  // and `--remove-orphans` does not cover them. The label identifies everything
+  // the project ever created.
+  const reap = await reapByProjectLabel(state.id, opts.cwd, timeoutMs, runLocal)
+  if (!reap.ok) {
+    return {
+      ok: false,
+      detail:
+        down.exitCode === 0
+          ? `Compose project ${state.id} was removed but leftover cleanup failed: ${reap.detail}`
+          : `Compose down failed (${failureTail(down.output, down.exitCode)}); ` +
+          `project-label reap failed: ${reap.detail}`,
+    }
+  }
+  if (down.exitCode === 0) {
+    return { ok: true, detail: `Compose project ${state.id} removed with its volumes; ${reap.detail}` }
+  }
+  return {
+    ok: true,
+    detail: `Compose down failed (${failureTail(down.output, down.exitCode)}); ${reap.detail}`,
+  }
 }
 
 // ---------------------------------------------------------------- evidence

@@ -24,8 +24,8 @@ spec PR has been read back.
 ## Creating slice issues (after breakdown approval)
 
 Approval evidence is read-only to agents. Before creating anything, verify the
-PRD contains Robin's current
-`BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — Robin` comment with the
+PRD contains the user's current
+`BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>` comment with the
 correct digest and spec revision. GitHub's `created_at` on that comment is the
 authoritative timestamp; the record carries no typed timestamp. Accept any
 owner-authored comment containing the keyword and matching digest. Agents may

@@ -30,7 +30,7 @@ const fullConfig = `review:
       timeout_hours: 1                  # carry on without it after this
     claude:
       kind: claude-contract             # findings arrive as a v1 contract comment
-      authors: [roborew]                # GitHub logins whose v1 comments are trusted
+      authors: [owner-login]                # GitHub logins whose v1 comments are trusted
       timeout_hours: 3`
 
 const item = (id: string, severity: string, extra: Record<string, unknown> = {}) => ({
@@ -59,12 +59,12 @@ const reviewJson = (verdict = "changes-needed", items = [item("C1", "required")]
   verdict,
   items,
 })
-const reviewComment = (hours = 1, verdict?: string, items?: any[], author = "roborew"): PRComment => ({
+const reviewComment = (hours = 1, verdict?: string, items?: any[], author = "owner-login"): PRComment => ({
   author,
   createdAt: at(hours),
   body: body(reviewJson(verdict, items), `claude-review v1 kind=review sha=${HEAD}`),
 })
-const responseComment = (hours = 2, author = "roborew"): PRComment => ({
+const responseComment = (hours = 2, author = "owner-login"): PRComment => ({
   author,
   createdAt: at(hours),
   body: body(
@@ -79,7 +79,7 @@ const responseComment = (hours = 2, author = "roborew"): PRComment => ({
   ),
 })
 const verifyComment = (hours = 3, result = "all-verified", checks = ["verified"]): PRComment => ({
-  author: "roborew",
+  author: "owner-login",
   createdAt: at(hours),
   body: body(
     {
@@ -121,26 +121,26 @@ describe("review config", () => {
     expect(config.threads).toEqual([
       { name: "coderabbit", kind: "threads", authors: ["coderabbitai[bot]"], request: "@coderabbitai review", requestAfterMinutes: 15, timeoutHours: 1 },
     ])
-    expect(config.claude).toEqual({ name: "claude", kind: "claude-contract", authors: ["roborew"], timeoutHours: 3 })
+    expect(config.claude).toEqual({ name: "claude", kind: "claude-contract", authors: ["owner-login"], timeoutHours: 3 })
   })
 
   it("applies plugin-option defaults and accepts flow and block-list forms", () => {
     const config = parseReviewConfig(
-      frontMatter('review:\n  reviewers:\n    kilo: { kind: threads, authors: ["kilo-code[bot]"] }\n    claude:\n      kind: claude-contract\n      authors:\n        - roborew\ntest_globs: ["tests/**"]'),
+      frontMatter('review:\n  reviewers:\n    kilo: { kind: threads, authors: ["kilo-code[bot]"] }\n    claude:\n      kind: claude-contract\n      authors:\n        - owner-login\ntest_globs: ["tests/**"]'),
       { requestAfterMinutes: 5, threadsTimeoutHours: 2, claudeTimeoutHours: 6 },
     )
     expect(config.errors).toEqual([])
     expect(config.threads[0]).toMatchObject({ requestAfterMinutes: 5, timeoutHours: 2 })
-    expect(config.claude).toMatchObject({ authors: ["roborew"], timeoutHours: 6 })
+    expect(config.claude).toMatchObject({ authors: ["owner-login"], timeoutHours: 6 })
   })
 
   it("accepts a flow map wrapped over several lines, as formatters write it", () => {
     const config = parseReviewConfig(
-      frontMatter('review:\n  reviewers:\n    coderabbit:\n      {\n        kind: threads,\n        authors: ["coderabbitai[bot]"],\n        request: "@coderabbitai review",\n      }\n    claude: { kind: claude-contract,\n      authors: [roborew] }'),
+      frontMatter('review:\n  reviewers:\n    coderabbit:\n      {\n        kind: threads,\n        authors: ["coderabbitai[bot]"],\n        request: "@coderabbitai review",\n      }\n    claude: { kind: claude-contract,\n      authors: [owner-login] }'),
     )
     expect(config.errors).toEqual([])
     expect(config.threads[0]).toMatchObject({ name: "coderabbit", request: "@coderabbitai review" })
-    expect(config.claude).toMatchObject({ authors: ["roborew"] })
+    expect(config.claude).toMatchObject({ authors: ["owner-login"] })
   })
 
   it("does not silently drop compact flow entries", () => {
@@ -190,7 +190,7 @@ describe("GraphQL fields", () => {
             state: "OPEN",
             createdAt: at(0),
             reviews: { nodes: [{ state: "COMMENTED", author: { __typename: "Bot", login: "coderabbitai" } }] },
-            comments: { nodes: [{ createdAt: at(1), body: "hi", author: { __typename: "User", login: "roborew" } }] },
+            comments: { nodes: [{ createdAt: at(1), body: "hi", author: { __typename: "User", login: "owner-login" } }] },
             labels: { nodes: [{ name: "claude:skip" }] },
             labelEvents: { nodes: [{ createdAt: at(2), label: { name: "claude:skip" } }] },
           },
@@ -198,7 +198,7 @@ describe("GraphQL fields", () => {
       },
     })
     expect(parsed.reviews).toEqual([{ author: "coderabbitai[bot]", state: "COMMENTED" }])
-    expect(parsed.comments).toEqual([{ author: "roborew", createdAt: at(1), body: "hi" }])
+    expect(parsed.comments).toEqual([{ author: "owner-login", createdAt: at(1), body: "hi" }])
     expect(parsed.labels).toEqual(["claude:skip"])
     expect(parsed.labelEvents).toEqual([{ name: "claude:skip", createdAt: at(2) }])
     expect(parsed.createdAt).toBe(at(0))
@@ -243,7 +243,7 @@ describe("thread-reviewer gate", () => {
 })
 
 describe("contract comments", () => {
-  const authors = ["roborew"]
+  const authors = ["owner-login"]
 
   it("parses a valid review, response and verify", () => {
     expect(parseClaudeComment(reviewComment(), authors, 12)).toMatchObject({ kind: "review", reviewSha: HEAD, verdict: "changes-needed" })
@@ -277,7 +277,7 @@ describe("contract comments", () => {
     ["another PR's number", { ...reviewJson(), pr: 99 }],
     ["a sha that differs from the marker", { ...reviewJson(), reviewed_sha: FIXED }],
   ])("rejects a review with %s", (_label, json) => {
-    const c: PRComment = { author: "roborew", createdAt: at(1), body: body(json, `claude-review v1 kind=review sha=${HEAD}`) }
+    const c: PRComment = { author: "owner-login", createdAt: at(1), body: body(json, `claude-review v1 kind=review sha=${HEAD}`) }
     expect(parseClaudeComment(c, authors, 12)).toMatchObject({ kind: "invalid" })
   })
 })
@@ -334,7 +334,7 @@ describe("Claude gate table", () => {
   })
 
   it("treats an invalid review as no review and lets the timeout apply", () => {
-    const bad = snap({ comments: [{ author: "roborew", createdAt: at(1), body: body({ nope: true }, `claude-review v1 kind=review sha=${HEAD}`) }] })
+    const bad = snap({ comments: [{ author: "owner-login", createdAt: at(1), body: body({ nope: true }, `claude-review v1 kind=review sha=${HEAD}`) }] })
     expect(gate(bad, 2, { since: T0 + HOUR })).toMatchObject({ action: "wait" })
     expect(gate(bad, 5, { since: T0 + HOUR })).toMatchObject({ action: "ready" })
   })
@@ -355,7 +355,7 @@ describe("Claude gate table", () => {
 describe("response coverage", () => {
   const items = [item("C1", "required"), item("C2", "recommended"), item("C3", "human")]
   const answer = (entries: unknown[]): PRComment => ({
-    author: "roborew",
+    author: "owner-login",
     createdAt: at(2),
     body: body(
       { schema: "claude-review/v1", kind: "response", review_sha: HEAD, head_sha: FIXED, items: entries },

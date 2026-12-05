@@ -21,7 +21,7 @@ between worktrees.
    starts the read-only watcher. The spec PR may be opened before approval; it is
    never merged by an agent.
 2. **Approve the spec on its PR** — add the single
-   `SPEC-APPROVED: <spec path> @ <full commit SHA> — Robin` comment; GitHub's
+   `SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>` comment; GitHub's
    `created_at` is the timestamp. Plan reads it back, creates the PRD immediately
    (the PRD is not a gate), then proposes vertical slices through every applicable
    layer, skipping layers the repo does not have. It posts the canonical breakdown

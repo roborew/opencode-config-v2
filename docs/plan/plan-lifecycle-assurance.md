@@ -1,6 +1,6 @@
 # Implementation Plan: lifecycle assurance
 
-Status: planning only, awaiting Robin's approval. No config behavior, live GitHub state or application code is to change until approval.
+Status: planning only, awaiting the user's approval. No config behavior, live GitHub state or application code is to change until approval.
 
 ## Overview
 
@@ -50,7 +50,7 @@ Task list target: this document's ordered local checklist under D10. Do not crea
 
 - [x] All 25 skills have tested multi-phase trigger/evidence rules without unconditional injection.
 - [x] Approval formats, semantic declarations, standalone maintenance and deferral formats pass recorded fixtures.
-- [ ] Robin reviews the contract before runtime enforcement begins.
+- [ ] The user reviews the contract before runtime enforcement begins.
 
 #### Phase 1 implementation log — 2026-11-25
 
@@ -90,13 +90,13 @@ Task list target: this document's ordered local checklist under D10. Do not crea
 
 - [ ] Required skills execute at phase/context entry without loading all skills.
 - [ ] Missing, failed, negative, stale and restarted evidence states fail closed only at intended transitions.
-- [ ] Robin reviews hook behavior, shared schema and context size before pre-PR blocking is enabled.
+- [ ] The user reviews hook behavior, shared schema and context size before pre-PR blocking is enabled.
 
 ### Phase 3: Delivery readiness
 
 - [ ] **Task 7: Enforce local review, simplification and applicable specialist verdicts**
   - **Description:** Require Review workflows and `code-reviewer` for every slice, applicable contextual specialists, and correct Critical/Required/Optional handling before delivery.
-  - **Acceptance:** Missing/negative evidence blocks; Critical requires fix + fresh gate + fresh approving review; Required defer is recorded and risk-bearing cases require Robin; no-change simplification is valid.
+  - **Acceptance:** Missing/negative evidence blocks; Critical requires fix + fresh gate + fresh approving review; Required defer is recorded and risk-bearing cases require the user; no-change simplification is valid.
   - **Verification:** Local-review fixtures for every finding/outcome class; focused hook tests; `npm run typecheck`.
   - **Dependencies:** Checkpoint: runtime enforcement.
   - **Files likely touched:** `plugins/oc-skills/index.ts`, `commands/review.md`, `agents/code-reviewer.md`, `tests/plugins/oc-skills-routing.test.ts`.
@@ -145,7 +145,7 @@ Task list target: this document's ordered local checklist under D10. Do not crea
 - [ ] **Task 12: Update durable decisions and run final acceptance**
   - **Description:** Record the lifecycle-enforcement ADR and align blueprint/decisions/glossary with actual behavior, then run full config and recorded end-to-end acceptance.
   - **Acceptance:** Docs match hooks/outcomes/gates; all 25 skills remain covered; standard feature, security/migration feature and standalone maintenance with failure/recovery scenarios pass.
-  - **Verification:** `npm test`, `npm run typecheck`, full config CI, recorded prompt→build→review→PR timelines and Robin's manual review. No merge/deploy.
+  - **Verification:** `npm test`, `npm run typecheck`, full config CI, recorded prompt→build→review→PR timelines and the user's manual review. No merge/deploy.
   - **Dependencies:** Task 11.
   - **Files likely touched:** `docs/adr/0016-lifecycle-skill-enforcement.md`, `docs/plan/blueprint.md`, `docs/plan/decisions.md`, `docs/CONTEXT.md`, `docs/plan/README.md`.
   - **Estimated scope:** M (5 files).
@@ -154,7 +154,7 @@ Task list target: this document's ordered local checklist under D10. Do not crea
 
 - [ ] All module success criteria and task verification steps pass.
 - [ ] No application repository or vendored Addy file changed.
-- [ ] Robin approves any subsequent real-app canary separately; agents never merge or deploy.
+- [ ] The user approves any subsequent real-app canary separately; agents never merge or deploy.
 
 ## Risks and Mitigations
 
@@ -171,9 +171,9 @@ Task list target: this document's ordered local checklist under D10. Do not crea
 | Approval evidence is agent-authored or stale        | High   | Exact revisions, read-only retrieval, prohibited agent-authored approval records, documented shared-account limitation |
 | Evidence leaks secrets                              | High   | Bounded redacted output, existing secret exclusions, no `.env` values/full transcripts                                 |
 
-## Open Questions for Robin
+## Open Questions for the user
 
-1. Approve the enforcement boundary: validated mechanical outcomes plus expected artifacts, while semantic judgment remains declared/reviewed by personas, CI/bots and Robin.
+1. Approve the enforcement boundary: validated mechanical outcomes plus expected artifacts, while semantic judgment remains declared/reviewed by personas, CI/bots and the user.
 2. Approve one-time fail-closed reconciliation for active legacy slices and watches instead of a legacy exemption.
 3. Confirm repository-declared intended reviewers, with Kilo and CodeRabbit required only where enabled and unexplained skips treated as not ready.
 4. Confirm the documented approval-provenance boundary, or request a stronger external human-approval mechanism separately.
@@ -188,4 +188,4 @@ Task list target: this document's ordered local checklist under D10. Do not crea
 
 ## Stop Conditions
 
-Stop and ask Robin before adding a plugin/dependency/database, changing reviewer/deployment/approval policy, inferring unobservable outcomes, classifying semantic ambiguity automatically, introducing project/framework-specific rules, weakening tests/checks/review finding semantics, modifying live GitHub rulesets, expanding into app code or exposing secrets. Never merge, deploy autonomously, force-push or push to `main`.
+Stop and ask the user before adding a plugin/dependency/database, changing reviewer/deployment/approval policy, inferring unobservable outcomes, classifying semantic ambiguity automatically, introducing project/framework-specific rules, weakening tests/checks/review finding semantics, modifying live GitHub rulesets, expanding into app code or exposing secrets. Never merge, deploy autonomously, force-push or push to `main`.

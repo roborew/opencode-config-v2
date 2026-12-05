@@ -161,7 +161,7 @@ describe("collapsed Plan approval gates", () => {
     }
     expect(planGateway).toContain("never include the approval keyword in the request body")
     expect(planGateway).toContain("This record is never approval evidence")
-    expect(planGateway).toContain("Robin never copies a template")
+    expect(planGateway).toContain("the user never copies a template")
   })
 
   it("starts a read-only watcher at both gates without replacing read-back", () => {
@@ -180,7 +180,7 @@ describe("collapsed Plan approval gates", () => {
     expect(planGateway).toContain("single `SPEC-APPROVED` comment")
     expect(planGateway).toContain("No chat approval round-trip remains")
     expect(planGateway).toContain("**The PRD is not a gate**")
-    expect(planGateway).toContain("Exactly two one-line comments from Robin per feature, total")
+    expect(planGateway).toContain("Exactly two one-line comments from the user per feature, total")
     expect(planGateway).toContain("create issues in dependency order")
   })
 

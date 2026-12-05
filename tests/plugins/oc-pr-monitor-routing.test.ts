@@ -611,7 +611,7 @@ describe("PR monitor coordinator lifecycle", () => {
       "      timeout_hours: 1",
       "    claude:",
       "      kind: claude-contract",
-      "      authors: [roborew]",
+      "      authors: [owner-login]",
       "      timeout_hours: 3",
       "---",
       "",
@@ -672,7 +672,7 @@ describe("PR monitor coordinator lifecycle", () => {
 
     const comment = (json: any, marker: string) => ({
       createdAt: new Date().toISOString(),
-      author: { __typename: "User", login: "roborew" },
+      author: { __typename: "User", login: "owner-login" },
       body: `text\n\n\`\`\`json\n${JSON.stringify(json)}\n\`\`\`\n\n<!-- ${marker} -->`,
     })
     const review = () => comment(

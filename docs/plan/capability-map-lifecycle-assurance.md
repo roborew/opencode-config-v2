@@ -1,6 +1,6 @@
 # Capability Map: lifecycle assurance
 
-Status: draft for Robin's review. Date: 2026-11-25.
+Status: draft for the user's review. Date: 2026-11-25.
 Scope: `opencode-config-v2` only. No application repository is changed by this initiative.
 
 The project lifecycle audits in `docs/project-reports/` are failure evidence, not sources of project-specific requirements. The objective is framework-neutral enforcement of Addy's Define → Plan → Build → Verify → Review → Ship lifecycle.

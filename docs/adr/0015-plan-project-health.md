@@ -17,7 +17,7 @@ Every new Define/spec phase begins with a quick, read-only **project health chec
 3. Confirm `test.checks` declares the repo's real lint/typecheck services, derived from the repo's actual tooling and Compose services. Never invent a check the stack does not have.
 4. Record any missing or stale instruction as an explicit remediation item in the spec.
 
-The check never edits the app repo. Remediation follows the normal spec → approval → slice flow, or `repo-setup` when Robin explicitly asks for a repo upgrade. `repo-setup` exposes the same read-only audit as its first step, so the check has one owner and one interpretation.
+The check never edits the app repo. Remediation follows the normal spec → approval → slice flow, or `repo-setup` when the user explicitly asks for a repo upgrade. `repo-setup` exposes the same read-only audit as its first step, so the check has one owner and one interpretation.
 
 ## Alternatives considered
 

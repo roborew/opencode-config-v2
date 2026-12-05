@@ -2,7 +2,7 @@
 
 Module id: `skill-enforcement`
 Depends on: `lifecycle-contract`
-Approved map: `capability-map-lifecycle-assurance.md` (pending Robin's approval)
+Approved map: `capability-map-lifecycle-assurance.md` (pending the user's approval)
 
 ## Objective
 

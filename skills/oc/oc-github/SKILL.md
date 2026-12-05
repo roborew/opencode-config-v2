@@ -24,8 +24,8 @@ spec PR has been read back.
 ## Creating slice issues (after breakdown approval)
 
 Approval evidence is read-only to agents. Before creating anything, verify the
-PRD contains Robin's current
-`BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — Robin` comment with the
+PRD contains the user's current
+`BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>` comment with the
 correct digest and spec revision. GitHub's `created_at` on that comment is the
 authoritative timestamp; the record carries no typed timestamp. Accept any
 owner-authored comment containing the keyword and matching digest. Agents may
@@ -63,7 +63,8 @@ flag state, and Deploy notes.
 
 The full set lives in `templates/labels.json` (config only): `prd`, `slice`,
 `area:<app>`, `area:db`, `area:infra`, `area:docs`, `risk:security`,
-`status:ready|in-progress|in-review|blocked|cleanup-pending`, `flag-removal`. Missing labels are
+`status:ready|in-progress|in-review|claude-review|blocked|cleanup-pending`,
+`claude:skip`, `claude:rereview` (Claude stage only), `flag-removal`. Missing labels are
 created on first use; `area:<app>` names always come from the target repo's
 `AGENTS.md`. The `_generated` key in `labels.json` is a hint about those
 on-demand `area:<app>` labels, not a label — skip every key starting with `_`

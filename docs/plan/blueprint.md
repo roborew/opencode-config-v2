@@ -343,6 +343,12 @@ Selection: `OC_SANDBOX_BACKEND=sysbox|docker` wins. Otherwise (`auto`): sidecar 
 - **BLOCKED** means `round > maxRounds`. It comments a summary on the issue, updates the slice record, notifies the coordinator and stops. **MERGED** notifies the coordinator and stops; **CLOSED** without merge also stops and asks the user to decide.
 - The slice session answers each thread with a fix commit, or a reply that begins "Won't fix, because…" followed by a resolve. Session prompts are wake-ups; GitHub and slice records remain the durable state.
 
+**Optional review gates (ADR 0018).** A repo may declare `review.reviewers` in
+its front matter. READY then also waits for each `threads` reviewer to have
+submitted a PR review (or time out), and for a `claude-contract` reviewer runs
+one review → response → verification stage in slice state `claude-review`,
+following `claude-review-contract.md`. With no block, the above is unchanged.
+
 ### 7.4 `oc-skills`
 
 Defined in §6. It has no tools, only the prompt hook.

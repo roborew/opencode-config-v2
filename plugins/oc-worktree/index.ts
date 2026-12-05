@@ -13,6 +13,7 @@ import {
   processIsAlive,
   removalGuard,
   slugify,
+  statusRemovals,
 } from "./lib"
 import { sandboxId } from "../oc-sandbox/lib"
 import { listSlices, readSlice, removeSlice, updateSlice } from "../shared/slice-store"
@@ -93,7 +94,7 @@ export default Plugin.define({
       let claimed = false
       updateSlice<SliceRecord>(canonical, issue, (current) => {
         if (!current) return undefined
-        if (current.state !== "building" && current.state !== "in-review") return current
+        if (current.state !== "building" && current.state !== "in-review" && current.state !== "claude-review") return current
         if (current.syncClaim) {
           // A claim owned by a live process is honoured; one left by a dead
           // process (server restart mid-fetch) is reclaimed.
@@ -144,10 +145,7 @@ export default Plugin.define({
       if (!current || !applied) return false
       const label = current.pendingLabel
       if (!label) return true
-      const removals = ["in-progress", "in-review", "ready", "blocked"]
-        .filter((name) => name !== label)
-        .map((name) => ` --remove-label status:${name}`)
-        .join("")
+      const removals = statusRemovals(label, current)
       const update = gh(canonical, `issue edit ${record.issue} --add-label status:${label}${removals}`)
       if (update.code === 0) {
         updateSlice<SliceRecord>(canonical, record.issue, (latest) => {
@@ -383,16 +381,13 @@ export default Plugin.define({
               if (!effective.pendingLabel) {
                 const label = effective.state === "ready"
                   ? "ready"
-                  : effective.state === "in-review"
-                    ? "in-review"
+                  : effective.state === "in-review" || effective.state === "claude-review"
+                    ? effective.state
                     : effective.state === "building"
                       ? "in-progress"
                       : "blocked"
                 ensureLabel(canonical, `status:${label}`)
-                const removals = ["in-progress", "in-review", "ready", "blocked"]
-                  .filter((name) => name !== label)
-                  .map((name) => ` --remove-label status:${name}`)
-                  .join("")
+                const removals = statusRemovals(label, effective)
                 const labelUpdate = gh(canonical, `issue edit ${input.issue} --add-label status:${label}${removals}`)
                 if (labelUpdate.code !== 0) {
                   updateSlice<SliceRecord>(canonical, input.issue, (current) => {
@@ -425,7 +420,7 @@ export default Plugin.define({
               return { content: `BLOCKED: issue #${input.issue} is blocked by #${blocker} (${b.state})` }
             }
           }
-          const active = (await activeSlices()).filter((s) => s.state === "building" || s.state === "in-review")
+          const active = (await activeSlices()).filter((s) => s.state === "building" || s.state === "in-review" || s.state === "claude-review")
           if (active.length >= maxParallel) {
             return {
               content: `BLOCKED: all ${maxParallel} parallel slots are taken (${active.map((s) => `#${s.issue}`).join(", ")}) — this slice waits for a slot`,
@@ -586,10 +581,7 @@ export default Plugin.define({
               let labelOk = true
               if (current.pendingLabel) {
                 const label = current.pendingLabel
-                const removals = ["in-progress", "in-review", "ready", "blocked"]
-                  .filter((name) => name !== label)
-                  .map((name) => ` --remove-label status:${name}`)
-                  .join("")
+                const removals = statusRemovals(label, current)
                 labelOk = gh(canonical, `issue edit ${current.issue} --add-label status:${label}${removals}`).code === 0
               }
               updateSlice<SliceRecord>(canonical, record.issue, (latest) => {
@@ -684,7 +676,7 @@ export default Plugin.define({
           if (!record) return { content: `BLOCKED: no active slice record for #${input.issue}` }
           if (!record.sessionID) return { content: `BLOCKED: slice #${input.issue} has no worker session; retry slice_start to recover it` }
           const answer = input.answer?.trim()
-          const settleStuckWorker = record.state !== "blocked" && Boolean(answer) && (record.state === "building" || record.state === "in-review")
+          const settleStuckWorker = record.state !== "blocked" && Boolean(answer) && (record.state === "building" || record.state === "in-review" || record.state === "claude-review")
           if (record.state !== "blocked" && !settleStuckWorker) {
             return { content: `slice #${input.issue} is ${record.state}, not BLOCKED; no resume needed` }
           }
@@ -846,7 +838,7 @@ export default Plugin.define({
               } else {
                 const after = gitIn(s.directory, "rev-parse HEAD").out.trim()
                 const changed = Boolean(before && after && before !== after)
-                const inReview = s.state === "in-review"
+                const inReview = s.state === "in-review" || s.state === "claude-review"
                 const needsPush = inReview && (changed || s.pushPending === true) && Boolean(s.sessionID)
                 // Clear the claim and record the push obligation in one token-checked
                 // update so a monitor cannot observe READY in between.

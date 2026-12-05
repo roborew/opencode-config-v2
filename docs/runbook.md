@@ -21,7 +21,7 @@ between worktrees.
    starts the read-only watcher. The spec PR may be opened before approval; it is
    never merged by an agent.
 2. **Approve the spec on its PR** — add the single
-   `SPEC-APPROVED: <spec path> @ <full commit SHA> — Robin` comment; GitHub's
+   `SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>` comment; GitHub's
    `created_at` is the timestamp. Plan reads it back, creates the PRD immediately
    (the PRD is not a gate), then proposes vertical slices through every applicable
    layer, skipping layers the repo does not have. It posts the canonical breakdown
@@ -58,6 +58,39 @@ between worktrees.
    retries any pending `slice_sync`, closes every affected PRD whose last slice
    has merged, then starts newly unblocked slices and reports `slice_status`. If
    cleanup is refused, the dirty worktree and edits are retained and reported.
+
+## Optional PR reviewer gates
+
+Off by default. A repo opts in through `AGENTS.md` front matter (ask
+`repo-setup`, or copy the commented example in `templates/repo/AGENTS.md`):
+
+- `kind: threads` — READY waits until that reviewer has submitted a PR review
+  on any head (comments and check runs don't count). `request` is posted once
+  after `request_after_minutes`; after `timeout_hours` READY goes ahead and
+  says the reviewer did not review.
+  Kilo (`kilo-code-bot[bot]`) is set up the same way, with one limit: on a
+  clean PR it often posts only a summary comment, so the gate waits out its
+  timeout.
+- `kind: claude-contract` — once threads are resolved and `ci-ok` is green the
+  slice shows `status:claude-review`. A "changes needed" review wakes the
+  worker (one round); after its response Claude verifies, and the PR is READY
+  whatever the result. With nothing from Claude for `timeout_hours`, READY says
+  so. It needs the Claude scheduled task, which lives outside this config and
+  polls hourly. `authors` must include the account opencode posts as.
+
+Create the labels once per repo: `status:claude-review`, `claude:skip`,
+`claude:rereview`.
+
+- **Skip Claude** on a PR: add `claude:skip` (Dependabot, docs-only).
+- **Re-run Claude:** first remove `claude:skip` if the PR has it (skip wins),
+  then add `claude:rereview`. If the PR already carries it, remove
+  it and add it again; only the newest addition counts. Later commits never
+  restart the stage by themselves.
+- **Nothing happening:** `prmon_status` says what the monitor is waiting for and
+  reports an invalid `review:` block (which disables all gates).
+
+Waiting costs nothing: no model calls and no worker wakes. Default delays are
+the `oc-pr-monitor` options in `opencode.jsonc`.
 
 ## BLOCKED slices
 

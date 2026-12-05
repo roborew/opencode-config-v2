@@ -35,9 +35,9 @@ Skills are loaded deterministically. Commands and kickoff prompts name them with
 9. As a developer, I want each slice to state its flag or branch-by-abstraction plan and acceptance criteria, so that incomplete behaviour stays dark on `main`.
 10. As a developer, I want every flag to come with a removal slice, so that flags don't pile up.
 11. As a developer, I want schema changes planned as expand/contract slices, so that each migration is safe to merge on its own.
-12. As Robin, I want `/plan` to show me the slice breakdown before creating issues, so that I can merge, split or reorder slices first.
-    12a. As Robin, I want every new Define/spec phase to start with a quick read-only project health check that confirms the app repo's `AGENTS.md`, test contract, and lint/typecheck declarations match its real tooling, so that missing or stale instructions become explicit remediation items instead of silently weakening the build.
-13. As Robin, I want the planning agent unable to edit app code, so that planning stays planning.
+12. As the user, I want `/plan` to show me the slice breakdown before creating issues, so that I can merge, split or reorder slices first.
+    12a. As the user, I want every new Define/spec phase to start with a quick read-only project health check that confirms the app repo's `AGENTS.md`, test contract, and lint/typecheck declarations match its real tooling, so that missing or stale instructions become explicit remediation items instead of silently weakening the build.
+13. As the user, I want the planning agent unable to edit app code, so that planning stays planning.
 
 ### Build
 
@@ -53,9 +53,9 @@ Skills are loaded deterministically. Commands and kickoff prompts name them with
 
 ### Verify
 
-23. As Robin, I want every repo to have exactly one `compose.yml` that builds and runs the whole system and its test suite from the repo's own Dockerfiles, with dummy env and throwaway dependencies, so that tests are production-ready and "tests pass" means the same thing on my Mac, on the server and in GitHub Actions.
-    23a. As Robin, I want the repo's real lint and typecheck services (for example `ruff check`, `ruff format --check`, `mypy`, `vp check`) declared in the same test contract and run through `sandbox_check` during the coding loop, plus first in `sandbox_gate`, so that lint and type failures surface before the PR and GitHub Actions is a final confirmation rather than the first place they appear.
-24. As Robin, I want each slice's tests to run fully isolated (its own Sysbox container on the server, where OpenCode runs in Docker; its own Compose project on my Mac, isolated from my machine), so that Rails, FastAPI and other stacks never clash and never depend on my local environment.
+23. As the user, I want every repo to have exactly one `compose.yml` that builds and runs the whole system and its test suite from the repo's own Dockerfiles, with dummy env and throwaway dependencies, so that tests are production-ready and "tests pass" means the same thing on my Mac, on the server and in GitHub Actions.
+    23a. As the user, I want the repo's real lint and typecheck services (for example `ruff check`, `ruff format --check`, `mypy`, `vp check`) declared in the same test contract and run through `sandbox_check` during the coding loop, plus first in `sandbox_gate`, so that lint and type failures surface before the PR and GitHub Actions is a final confirmation rather than the first place they appear.
+24. As the user, I want each slice's tests to run fully isolated (its own Sysbox container on the server, where OpenCode runs in Docker; its own Compose project on my Mac, isolated from my machine), so that Rails, FastAPI and other stacks never clash and never depend on my local environment.
 25. As a developer, I want the sandbox backend detected automatically, with an override, so that one config works on both machines.
 26. As a developer, I want the sandbox warmed (built and smoke-run) when the slice starts, so that the first RED run isn't slowed by a cold build.
 27. As a developer, I want agents unable to run raw `docker` or `sandbox` commands, so that isolation can't be bypassed.

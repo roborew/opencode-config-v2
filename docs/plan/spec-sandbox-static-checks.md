@@ -8,7 +8,7 @@ Approved map: `capability-map-local-quality-feedback.md`
 
 Make lint and typecheck failures surface inside the agent’s isolated Build loop and the pre-PR sandbox gate, instead of first appearing in GitHub Actions.
 
-Robin wants the following user-visible behavior:
+The user wants the following user-visible behavior:
 
 - When a slice worker writes or changes code, the repo’s real lint and typecheck services run during the coding loop, not only after the PR opens.
 - `sandbox_gate` always runs every declared static check before any test service, generation drift check, or smoke check.

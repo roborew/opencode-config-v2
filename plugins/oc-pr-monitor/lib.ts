@@ -9,7 +9,13 @@
  * the failed checks; the slice session answers each with a fix commit+push or
  * a "Won't fix, because…" reply. READY = every thread resolved and ci-ok (the
  * required check aggregate) passed. The round cap is 5.
+ *
+ * Repos may add two gates in AGENTS.md (ADR 0018): wait for named thread
+ * reviewers, then a one-off Claude review stage whose comments follow
+ * docs/plan/claude-review-contract.md.
  */
+
+import type { ClaudeReviewer, ThreadsReviewer } from "./config"
 
 export type ThreadSnapshot = {
   id: string
@@ -22,11 +28,20 @@ export type CheckSnapshot = {
   state: string // pass | fail | pending | skipping | cancelled | neutral
 }
 
+export type PRComment = { author: string; createdAt: string; body: string }
+
 export type PRSnapshot = {
   threads: ThreadSnapshot[]
   checks: CheckSnapshot[]
   state: string // OPEN | MERGED | CLOSED
   checkPage?: { hasNextPage: boolean; endCursor?: string }
+  /** set when older comments exist than the ones fetched */
+  commentCursor?: string
+  createdAt?: string
+  reviews?: { author: string; state: string }[]
+  comments?: PRComment[]
+  labels?: string[]
+  labelEvents?: { name: string; createdAt: string }[]
 }
 
 export type WakeSummary = {
@@ -96,6 +111,12 @@ function normalizeCheckState(value: unknown): string {
   return state
 }
 
+/** GraphQL drops the "[bot]" suffix that REST and the repo config use. */
+function login(author: any): string {
+  const name = String(author?.login ?? "")
+  return name && author?.__typename === "Bot" && !name.endsWith("[bot]") ? `${name}[bot]` : name
+}
+
 /** Extract the snapshot from a GitHub graphql response for a PR. */
 export function parsePRGraphql(json: any): PRSnapshot {
   const pr = json?.data?.repository?.pullRequest
@@ -110,10 +131,289 @@ export function parsePRGraphql(json: any): PRSnapshot {
     state: normalizeCheckState(c?.conclusion ?? c?.state),
   }))
   const page = pr?.statusCheckRollup?.contexts?.pageInfo
+  const nodes = (connection: any): any[] => (connection?.nodes ?? []).filter(Boolean)
   return {
+    createdAt: pr?.createdAt ? String(pr.createdAt) : undefined,
+    commentCursor: pr?.comments?.pageInfo?.hasPreviousPage ? String(pr.comments.pageInfo.startCursor ?? "") || undefined : undefined,
+    reviews: nodes(pr?.reviews).map((r) => ({ author: login(r.author), state: String(r.state ?? "") })),
+    comments: nodes(pr?.comments).map((c) => ({ author: login(c.author), createdAt: String(c.createdAt ?? ""), body: String(c.body ?? "") })),
+    labels: nodes(pr?.labels).map((l) => String(l.name)),
+    labelEvents: nodes(pr?.labelEvents)
+      .filter((e) => e.label?.name)
+      .map((e) => ({ name: String(e.label.name), createdAt: String(e.createdAt ?? "") })),
     threads,
     checks,
     state: String(pr?.state ?? "OPEN").toUpperCase(),
     checkPage: page ? { hasNextPage: page.hasNextPage === true, endCursor: page.endCursor ?? undefined } : undefined,
   }
+}
+
+const HOUR = 3_600_000
+const time = (iso: string | undefined): number => Date.parse(iso ?? "") || 0
+const byAuthor = (authors: string[]) => {
+  const allowed = new Set(authors.map((a) => a.toLowerCase()))
+  return (author: string) => allowed.has(author.toLowerCase())
+}
+
+export type ThreadGate = {
+  /** reviewers READY still waits for */
+  waiting: string[]
+  /** reviewers that have submitted a PR review, now or earlier */
+  reviewed: string[]
+  /** reviewers due their one request comment */
+  requests: ThreadsReviewer[]
+  /** reviewers given up on */
+  notes: string[]
+}
+
+/** Reviewed means a submitted PR review by an allowed author, on any head. */
+export function threadGate(
+  snapshot: PRSnapshot,
+  reviewers: ThreadsReviewer[],
+  now: number,
+  openedAt: number,
+  alreadyReviewed: string[] = [],
+): ThreadGate {
+  const gate: ThreadGate = { waiting: [], reviewed: [], requests: [], notes: [] }
+  const submitted = (snapshot.reviews ?? []).filter((r) => r.state.toUpperCase() !== "PENDING")
+  for (const reviewer of reviewers) {
+    const allowed = byAuthor(reviewer.authors)
+    if (alreadyReviewed.includes(reviewer.name) || submitted.some((r) => allowed(r.author))) {
+      gate.reviewed.push(reviewer.name)
+    } else if (now - openedAt >= reviewer.timeoutHours * HOUR) {
+      gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h`)
+    } else {
+      gate.waiting.push(reviewer.name)
+      if (reviewer.request && now - openedAt >= reviewer.requestAfterMinutes * 60_000) gate.requests.push(reviewer)
+    }
+  }
+  return gate
+}
+
+export type ClaudeItem = {
+  id: string
+  severity: "required" | "recommended" | "human" | "fyi"
+  title: string
+  file?: string | null
+  line?: number | null
+  problem?: string
+  fix?: string
+  done_when?: string
+}
+
+type CommentBase = { key: string; createdAt: string; reviewSha: string }
+export type ClaudeReview = CommentBase & { kind: "review"; verdict: "clear" | "changes-needed"; items: ClaudeItem[] }
+export type ClaudeAnswer = { id: string; status: "fixed" | "declined" | "deferred"; commits?: unknown; issue?: unknown; reason?: unknown }
+export type ClaudeResponse = CommentBase & { kind: "response"; items: ClaudeAnswer[] }
+export type ClaudeVerify = CommentBase & { kind: "verify"; result: "all-verified" | "open-items"; openItems: number }
+export type InvalidComment = { kind: "invalid"; of: "review" | "response" | "verify"; createdAt: string; reason: string }
+export type ClaudeComment = ClaudeReview | ClaudeResponse | ClaudeVerify | InvalidComment
+
+const MARKER = /^<!-- claude-review v1 kind=(review|response|verify)((?: [a-z_]+=\S+)*) -->$/
+
+/** Contract SHAs may be abbreviated in places; compare by prefix. */
+const sameSha = (a: unknown, b: unknown): boolean => {
+  const x = String(a ?? "").toLowerCase()
+  const y = String(b ?? "").toLowerCase()
+  return x.length >= 7 && y.length >= 7 && (x.startsWith(y) || y.startsWith(x))
+}
+
+/**
+ * Read one PR comment against the v1 contract. Returns undefined for anything
+ * that is not a trusted v1 comment (other authors, no marker, legacy marker),
+ * and kind "invalid" for a trusted one whose JSON cannot be relied on.
+ */
+export function parseClaudeComment(comment: PRComment, authors: string[], pr: number): ClaudeComment | undefined {
+  if (!byAuthor(authors)(comment.author)) return undefined
+  const text = comment.body.replace(/\r\n/g, "\n").trimEnd()
+  const marker = text.slice(text.lastIndexOf("\n") + 1).trim().match(MARKER)
+  if (!marker) return undefined
+  const kind = marker[1] as "review" | "response" | "verify"
+  const attributes = Object.fromEntries(marker[2]!.trim().split(" ").map((pair) => pair.split("=")))
+  const invalid = (reason: string): ClaudeComment => ({
+    kind: "invalid",
+    of: kind,
+    createdAt: comment.createdAt,
+    reason: `${kind} by ${comment.author} at ${comment.createdAt}: ${reason}`,
+  })
+
+  let json: any
+  try {
+    json = JSON.parse([...text.matchAll(/^```json[ \t]*\n([\s\S]*?)\n```[ \t]*$/gm)].at(-1)?.[1] ?? "")
+  } catch {
+    return invalid("the JSON block is missing or does not parse")
+  }
+  if (json?.schema !== "claude-review/v1" || json.kind !== kind) return invalid("wrong schema or kind")
+  if (!Array.isArray(json.items)) return invalid("items must be a list")
+  const items: any[] = json.items
+  const every = (field: string, values: string[]) => items.every((i) => typeof i?.id === "string" && values.includes(i[field]))
+  const base = { key: `${comment.createdAt} ${marker[2]!.trim()}`, createdAt: comment.createdAt }
+
+  if (kind === "review") {
+    const sha = json.reviewed_sha
+    if (!sameSha(sha, attributes.sha)) return invalid("reviewed_sha does not match the marker")
+    if (json.pr !== undefined && json.pr !== pr) return invalid(`it is for PR ${json.pr}`)
+    if (!every("severity", ["required", "recommended", "human", "fyi"])) return invalid("unknown severity or missing id")
+    if (!items.every((i) => /^C\d+$/.test(i.id) && typeof i.title === "string")) return invalid("items need a C<n> id and a title")
+    if (new Set(items.map((i) => i.id)).size !== items.length) return invalid("duplicate item ids")
+    const actionable = items.some((i) => i.severity === "required" || i.severity === "recommended")
+    if (json.verdict !== (actionable ? "changes-needed" : "clear")) return invalid("verdict does not match the items")
+    return { ...base, kind, reviewSha: sha, verdict: json.verdict, items }
+  }
+
+  if (!sameSha(json.review_sha, attributes.review_sha)) return invalid("review_sha does not match the marker")
+  if (kind === "response") {
+    if (!every("status", ["fixed", "declined", "deferred"])) return invalid("unknown status or missing id")
+    return { ...base, kind, reviewSha: json.review_sha, items }
+  }
+  const checks = ["verified", "not-addressed", "regressed", "decline-accepted", "decline-disputed"]
+  if (!every("check", checks)) return invalid("unknown check or missing id")
+  if (json.result !== "all-verified" && json.result !== "open-items") return invalid("unknown result")
+  const openItems = items.filter((i) => ["not-addressed", "regressed", "decline-disputed"].includes(i.check)).length
+  if (json.result === "all-verified" && openItems > 0) return invalid("all-verified with open items")
+  return { ...base, kind, reviewSha: json.review_sha, result: json.result, openItems }
+}
+
+/** Where a response falls short of the contract for the review it answers. */
+function responseProblems(review: ClaudeReview, response: ClaudeResponse): string[] {
+  const text = (value: unknown) => typeof value === "string" && value.trim() !== ""
+  return review.items
+    .filter((i) => i.severity === "required" || i.severity === "recommended")
+    .flatMap((item) => {
+      const answer = response.items.find((a) => a.id === item.id)
+      if (!answer) return [`${item.id} is not answered`]
+      if (answer.status === "fixed") {
+        return Array.isArray(answer.commits) && answer.commits.length ? [] : [`${item.id} is fixed but lists no commits`]
+      }
+      if (!text(answer.reason)) return [`${item.id} is ${answer.status} without a reason`]
+      if (answer.status === "deferred") return Number(answer.issue) > 0 ? [] : [`${item.id} is deferred without an issue`]
+      return item.severity === "required" ? [`${item.id} is required, so it cannot be declined`] : []
+    })
+}
+
+type ClaudePhase = "review" | "verify"
+
+/** What the monitor remembers about the Claude stage of one PR. */
+export type ClaudeMemory = {
+  /** when status:claude-review was set, and what was being waited for */
+  since?: number
+  phase?: ClaudePhase
+  /** when the stage let the PR go to the human; only claude:rereview reopens it */
+  closedAt?: number
+  /** the note that READY carried */
+  note?: string
+  /** key of the last wake sent to the worker */
+  wokenFor?: string
+}
+
+export type ClaudeDecision = { reopened?: boolean } & (
+  | { action: "ready"; note?: string }
+  | { action: "wait"; phase: ClaudePhase }
+  | { action: "wake"; review: ClaudeReview; key: string; problems?: string[] }
+  | { action: "hold" } // the worker is answering; nothing to do
+)
+
+/** The gate table (ADR 0018), applied once threads are resolved and ci-ok passed. */
+export function claudeGate(input: {
+  snapshot: PRSnapshot
+  reviewer: ClaudeReviewer
+  pr: number
+  now: number
+  memory: ClaudeMemory
+  log?: (message: string) => void
+}): ClaudeDecision {
+  const { snapshot, reviewer, pr, now, memory, log } = input
+  const labels = snapshot.labels ?? []
+  const rereviewAt = labels.includes("claude:rereview")
+    ? Math.max(0, ...(snapshot.labelEvents ?? []).filter((e) => e.name === "claude:rereview").map((e) => time(e.createdAt)))
+    : 0
+  const reopened = memory.closedAt !== undefined && rereviewAt > memory.closedAt
+  if (memory.closedAt !== undefined && !reopened) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
+  const state = reopened ? { reopened } : {}
+  if (labels.includes("claude:skip")) return { ...state, action: "ready" }
+
+  const parsed = (snapshot.comments ?? [])
+    .map((c) => parseClaudeComment(c, reviewer.authors, pr))
+    .filter((c): c is ClaudeComment => c !== undefined)
+  for (const c of parsed) if (c.kind === "invalid") log?.(`ignoring an invalid Claude comment — ${c.reason}`)
+  const newest = <T extends ClaudeComment["kind"]>(kind: T, match: (c: Extract<ClaudeComment, { kind: T }>) => boolean) =>
+    parsed
+      .filter((c): c is Extract<ClaudeComment, { kind: T }> => c.kind === kind)
+      .filter(match)
+      .sort((a: any, b: any) => time(a.createdAt) - time(b.createdAt))
+      .at(-1)
+
+  const since = reopened || memory.since === undefined ? undefined : Math.max(memory.since, rereviewAt)
+  const waitFor = (phase: ClaudePhase): ClaudeDecision => {
+    const timedOut = since !== undefined && (memory.phase ?? phase) === phase && now - since >= reviewer.timeoutHours * HOUR
+    if (!timedOut) return { ...state, action: "wait", phase }
+    const what = phase === "review" ? "review" : "verification"
+    return { ...state, action: "ready", note: `Claude ${what} not received within ${reviewer.timeoutHours} h` }
+  }
+
+  const review = newest("review", (c) => time(c.createdAt) >= rereviewAt)
+  if (!review) return waitFor("review")
+  if (review.verdict === "clear") return { ...state, action: "ready" }
+
+  // Only answers newer than this review count: a re-review may reuse its SHA.
+  const answers = (c: CommentBase) => time(c.createdAt) >= time(review.createdAt) && sameSha(c.reviewSha, review.reviewSha)
+  const verify = newest("verify", answers)
+  if (verify) {
+    const summary =
+      verify.result === "all-verified" ? "all verified" : `${verify.openItems} items open, see comment`
+    return { ...state, action: "ready", note: `Claude verification: ${summary}` }
+  }
+  const answered = newest("response", answers)
+  const broken = newest("invalid", (c) => c.of === "response" && time(c.createdAt) >= time(review.createdAt))
+  const latestIsBroken = broken && (!answered || time(broken.createdAt) > time(answered.createdAt))
+  const problems = latestIsBroken ? [broken.reason] : answered ? responseProblems(review, answered) : []
+  if (answered && !latestIsBroken && problems.length === 0) return waitFor("verify")
+
+  // One wake for the review, and one more if the response needs correcting.
+  const correction = `${review.key} correction`
+  const key = problems.length ? correction : review.key
+  const woken = memory.wokenFor === key || memory.wokenFor === correction
+  if (woken && !reopened) return { ...state, action: "hold" }
+  return { ...state, action: "wake", review, key, ...(problems.length ? { problems } : {}) }
+}
+
+/** The wake text carrying the Claude items the worker must act on. */
+export function claudeWakeText(slice: number, pr: number, review: ClaudeReview, round: number, problems: string[] = []): string {
+  const items = review.items
+    .filter((i) => i.severity === "required" || i.severity === "recommended")
+    .sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)))
+  const sha = review.reviewSha
+  return [
+    ...(problems.length
+      ? [
+          `PR #${pr} (slice #${slice}): your response to the Claude review is not valid — round ${round}.`,
+          ...problems.map((p) => `  - ${p}`),
+          `Finish what is missing, then correct that same comment: \`gh pr comment ${pr} --edit-last --body-file <file>\`. First check that this account's last comment is your response; if not, edit the response by its id with \`gh api\`.`,
+        ]
+      : [`PR #${pr} (slice #${slice}): the Claude review asks for changes — round ${round}.`]),
+    "Items:",
+    ...items.map((i) =>
+      [
+        `${i.id} [${i.severity}] ${i.title}`,
+        i.file ? `  Where: ${i.file}${i.line ? `:${i.line}` : ""}` : "",
+        `  Problem: ${i.problem ?? "-"}`,
+        `  Fix: ${i.fix ?? "-"}`,
+        `  Done when: ${i.done_when ?? "-"}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    ),
+    "Rules:",
+    "- Fix every required item (commit, then push to the slice branch only). A required item may be deferred only by opening an issue for it.",
+    "- Fix each recommended item, or decline or defer it with a one-line reason (deferred needs a new issue).",
+    "- Do not act on human or fyi items.",
+    `- When all are handled and pushed, post exactly ONE response comment with \`gh pr comment ${pr} --body-file <file>\` in the contract's format (see the oc-pr-monitor skill): a table, the JSON block, then the marker \`<!-- claude-review v1 kind=response review_sha=${sha} head=<head sha after fixes> -->\` as the last line. Then go idle.`,
+    "- Never merge, never edit Claude's comment, never post a second response to the same review. A claude:rereview brings a new review, even for the same SHA, and that one needs its own response.",
+  ].join("\n")
+}
+
+/** The READY PR comment; unchanged when no gate has anything to say. */
+export function readyComment(notes: string[]): string {
+  const extra = notes.map((n) => ` ${n}.`).join("")
+  return `READY: all review threads resolved and ci-ok green.${extra} The user reviews, tests and merges.`
 }

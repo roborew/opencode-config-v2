@@ -27,7 +27,8 @@ Before drafting the spec, run the **quick project health check** — read-only, 
 1. Confirm the app repo has a closed `AGENTS.md` front-matter block whose `apps:` entries match the repo's real components and scoped skills.
 2. Confirm the test contract is usable: one root `compose.yml`, `test`/`full` profiles, declared commands and services, and `test_globs` that match the repo's test paths.
 3. Confirm `test.checks` declares the repo's real lint/typecheck services, derived from the repo's actual tooling and Compose services; do not invent checks the stack does not have.
-4. Record any missing or stale instruction as an explicit remediation item in the spec. Remediation goes through the normal spec → slice approval flow, or through `repo-setup` when Robin explicitly asks for a repo upgrade. Plan never edits the app repo directly.
+4. If the front matter declares `review.reviewers`, check it as `repo-setup`'s health check describes (valid block, labels, reviewers actually installed). A repo without the block needs none.
+5. Record any missing or stale instruction as an explicit remediation item in the spec. Remediation goes through the normal spec → slice approval flow, or through `repo-setup` when the user explicitly asks for a repo upgrade. Plan never edits the app repo directly.
 
 Then:
 
@@ -37,7 +38,7 @@ Then:
 4. Start the read-only background **Gate watcher** on that PR immediately after posting the request.
 5. When the watcher reports `GATE APPROVAL PRESENT`, read the approval back with read-only GitHub access. It must be an owner-authored comment on that PR containing the gate keyword and the matching current spec commit SHA. The canonical record is:
 
-   `SPEC-APPROVED: <spec path> @ <full commit SHA> — Robin`
+   `SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>`
 
    Accept any owner-authored comment that contains `SPEC-APPROVED` and the matching full SHA (for example "approved 9fe8d21f"). GitHub's `created_at` on that comment is the authoritative timestamp; the record carries no self-typed timestamp. Reject a missing, stale, superseded, bot-authored, or SHA-mismatched record. Never write, edit, or manufacture this record; a bot/shared-account record is audit evidence only, not proof of human authorship. A chat reply or hedged answer is not approval.
 
@@ -70,7 +71,7 @@ For every slice provide:
 3. Start the read-only background **Gate watcher** on the PRD immediately after posting the request.
 4. When the watcher reports `GATE APPROVAL PRESENT`, read the approval back before creating anything. It must be an owner-authored PRD comment containing the gate keyword, the matching digest, and the full spec commit SHA. The canonical record is:
 
-   `BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — Robin`
+   `BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>`
 
    Accept any owner-authored comment containing `BREAKDOWN-APPROVED` and the matching digest. GitHub's `created_at` is the authoritative timestamp; the record carries no self-typed timestamp. Reject a missing, stale, superseded, bot-authored, or digest-mismatched record. Never write or edit this record.
 
@@ -105,10 +106,10 @@ Rules:
 
 ## Non-negotiable gates
 
-- **Two mandatory human approvals, each exactly one owner-authored GitHub comment:** the written spec on its PR, then the numbered slice breakdown on the PRD. **Exactly two one-line comments from Robin per feature, total.**
+- **Two mandatory human approvals, each exactly one owner-authored GitHub comment:** the written spec on its PR, then the numbered slice breakdown on the PRD. **Exactly two one-line comments from the user per feature, total.**
 - **The spec gate is collapsed to one approval.** The spec PR is the review surface and may be opened before approval; the single `SPEC-APPROVED` comment on that PR is the approval. No chat approval round-trip remains. The PRD is created immediately after the spec read-back and is not a gate.
 - **The breakdown gate is one approval.** Present the canonical ordered lines and digest, post the labelled request, watch, read back, then create the slice issues immediately in dependency order.
-- **The agent posts every approval request and presentation record.** Robin only adds the one-line approval comment, so Robin never copies a template.
+- **The agent posts every approval request and presentation record.** The user only adds the one-line approval comment, so the user never copies a template.
 - **Agents never author or edit approval records.** They post only labelled, agent-authored approval-request records, which are never approval evidence.
 - **Read-back verification is mandatory.** Reject a missing, stale, superseded, bot-authored, or digest-mismatched record. Never assume a watcher hit is valid.
 - **No GitHub issues before the relevant approval; no merges, no force-push, and no push to `main`.** The spec branch and its PR are the review surface.

@@ -1,6 +1,6 @@
 # Implementation Plan: code-index
 
-Status: planning only, awaiting Robin's approval. Spec: `spec-code-index.md` (approved 2026-11-27).
+Status: planning only, awaiting the user's approval. Spec: `spec-code-index.md` (approved 2026-11-27).
 
 ## Overview
 
@@ -10,7 +10,7 @@ search), wired into the server's OpenCode as a remote MCP. Then teach agents to 
 it when it is present, without breaking the Mac-only config.
 
 Task list target: this document's ordered local checklist. No GitHub issues are
-opened until Robin approves this breakdown. Each task is one focused session.
+opened until the user approves this breakdown. Each task is one focused session.
 Tasks 2–4 and 5–8 each land as one `opencode-server` PR. Task 9 lands as one
 `opencode-config-v2` PR together with this plan, the spec and the spike ADR.
 
@@ -50,14 +50,14 @@ Tasks 2–4 and 5–8 each land as one `opencode-server` PR. Task 9 lands as one
         proves it);
       - whether removed worktrees are pruned upstream.
     - It ends with a go/no-go on the sidecar versus the in-image fallback.
-  - **Verification:** Robin reviews the ADR. No repo code changes except the ADR.
+  - **Verification:** The user reviews the ADR. No repo code changes except the ADR.
   - **Dependencies:** None.
   - **Files likely touched:** `docs/adr/0017-code-index-spike.md` (config repo).
     Scratch Dockerfile in the scratchpad only.
   - **Estimated scope:** S (1 file, plus experiments).
 
 ### Checkpoint: Spike go/no-go
-- [x] Robin accepts the ADR (2026-11-27). Tasks 5–8 are adjusted if the spike changes the design.
+- [x] The user accepts the ADR (2026-11-27). Tasks 5–8 are adjusted if the spike changes the design.
 
 ### Phase 2: Remove Milvus + claude-context (`opencode-server`, PR A) — can run alongside Task 1
 
@@ -110,7 +110,7 @@ Tasks 2–4 and 5–8 each land as one `opencode-server` PR. Task 9 lands as one
 
 ### Checkpoint: Milvus gone (PR A)
 - [ ] All server tests pass, and the stack runs lighter (record RAM before and after).
-- [ ] Robin reviews and merges PR A. Robin deletes the host `../milvus` data
+- [ ] The user reviews and merges PR A. The user deletes the host `../milvus` data
       directory when ready.
 
 ### Phase 3: Add `code-index` (`opencode-server`, PR B) — after the spike checkpoint and PR A
@@ -185,7 +185,7 @@ Tasks 2–4 and 5–8 each land as one `opencode-server` PR. Task 9 lands as one
 
 ### Checkpoint: code-index live (PR B)
 - [ ] SC 2–5c pass on the real server, and all server tests pass.
-- [ ] Robin reviews and merges PR B.
+- [ ] The user reviews and merges PR B.
 
 ### Phase 4: Agent guidance and proof (`opencode-config-v2` PR, plus a docs follow-up in `opencode-server`)
 
@@ -215,7 +215,7 @@ Tasks 2–4 and 5–8 each land as one `opencode-server` PR. Task 9 lands as one
     - SC 6: ≥ 40% fewer tokens with no loss in quality, or the shortfall reported
       honestly with a recommendation.
     - SC 5b: semantic top-5 hits on ≥ 4 of 5 queries.
-  - **Verification:** Robin reviews the benchmark table.
+  - **Verification:** The user reviews the benchmark table.
   - **Dependencies:** Task 9.
   - **Files likely touched:** `docs/integrations.md`, `README.md`,
     `docs/code-index-benchmark.md` (all in `opencode-server`).

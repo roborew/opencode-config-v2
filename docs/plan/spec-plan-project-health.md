@@ -8,7 +8,7 @@ Approved map: `capability-map-local-quality-feedback.md`
 
 Start every new Define/spec phase with a quick, read-only project health check that confirms the app repo has the correct instructions and tooling declarations before work is planned.
 
-Robin wants the following user-visible behavior:
+The user wants the following user-visible behavior:
 
 - At the start of every new spec, Plan checks the app repo’s `AGENTS.md` and its actual manifests.
 - The check confirms that the repo’s logical components, test contract, and static-check declarations match the real project.

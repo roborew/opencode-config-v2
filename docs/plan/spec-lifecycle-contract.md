@@ -2,7 +2,7 @@
 
 Module id: `lifecycle-contract`
 Depends on: —
-Approved map: `capability-map-lifecycle-assurance.md` (pending Robin's approval)
+Approved map: `capability-map-lifecycle-assurance.md` (pending the user's approval)
 
 ## Objective
 
@@ -34,7 +34,7 @@ The Plan gateway uses durable records for existing human gates:
 2. A separate PRD approval identifying the exact numbered-breakdown revision/digest and spec SHA before slice issues are created.
 3. Every requirement deferred for later activation/deployment copied into a named target issue's acceptance criteria before source-slice closure.
 
-Approval timestamps must precede issue creation, stale/superseded approvals are invalid, and bot identities are rejected. Agents retrieve approval evidence read-only and may not create/edit approval records through agent tools; Robin records approvals outside those tools. A shared GitHub account name alone is not cryptographic proof of human authorship, so the flow must not claim more provenance than it can establish.
+Approval timestamps must precede issue creation, stale/superseded approvals are invalid, and bot identities are rejected. Agents retrieve approval evidence read-only and may not create/edit approval records through agent tools; the user records approvals outside those tools. A shared GitHub account name alone is not cryptographic proof of human authorship, so the flow must not claim more provenance than it can establish.
 
 Standalone maintenance slices remain lightweight and do not acquire a manufactured product spec or PRD.
 
@@ -124,9 +124,9 @@ Prefer a small declarative table over a general workflow engine. Each skill has 
 
 ## Open Questions
 
-1. Robin to confirm that mechanical outcome/artifact evidence is the intended enforcement boundary; no plugin can prove every semantic judgment inside a skill.
-2. Robin to confirm that active legacy slices and watches receive one-time fail-closed reconciliation rather than a permanent legacy bypass.
-3. Robin to confirm the operational approval-provenance boundary above, or request a stronger external human-approval mechanism as a separate initiative.
+1. The user to confirm that mechanical outcome/artifact evidence is the intended enforcement boundary; no plugin can prove every semantic judgment inside a skill.
+2. The user to confirm that active legacy slices and watches receive one-time fail-closed reconciliation rather than a permanent legacy bypass.
+3. The user to confirm the operational approval-provenance boundary above, or request a stronger external human-approval mechanism as a separate initiative.
 
 ## Sources
 

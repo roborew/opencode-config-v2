@@ -15,21 +15,32 @@ test:
   services: { all: "test", app: "app-test", e2e: "e2e", smoke: "smoke" }
   checks: { lint: "app-lint", typecheck: "app-typecheck" }
 test_globs: ["tests/**", "e2e/**", "src/**/*.test.*"]
-# Uncomment and name only reviewers actually enabled for this repository.
-# The value is the exact check name GitHub reports at the current PR head.
+# Optional PR reviewer gates (ADR 0018). Uncomment and keep only reviewers
+# actually installed on this repository; with no block there are no gates.
 # review:
-#   required:
-#     coderabbit: "CodeRabbit"
-#     kilo: "Kilo Code Review"
+#   reviewers:
+#     coderabbit:
+#       kind: threads                     # findings arrive as review threads
+#       authors: ["coderabbitai[bot]"]    # a PR review by one of these counts as "reviewed"
+#       request: "@coderabbitai review"   # optional: posted once if no review yet
+#       request_after_minutes: 15
+#       timeout_hours: 1                  # carry on without it after this
+#     kilo:
+#       kind: threads
+#       authors: ["kilo-code-bot[bot]"]
+#       timeout_hours: 1
+#     claude:
+#       kind: claude-contract             # findings arrive as a v1 contract comment
+#       authors: [your-github-login]      # GitHub logins whose v1 comments are trusted
+#       timeout_hours: 3
 ---
 
 <!-- Skeleton written by repo-setup (blueprint §9.3). The front matter above is
      a single full-stack Next.js example, not a required stack or layout. Replace
      `apps:`, `test:`, `test_globs:`, `checks:` and optional `review:` with this
      repo's real facts and keep the shape: oc-sandbox, oc-skills,
-     oc-pr-monitor and redgreen_check read them. `review.required` maps enabled
-     reviewer IDs to their exact current-head check names; omit it when the repo
-     has no configured PR reviewers. apps: declares
+     oc-pr-monitor and redgreen_check read them. `review.reviewers` names the PR
+     reviewers READY waits for; omit it when the repo has none. apps: declares
      logical components; it does not require an apps/ directory. Declare several
      entries for a multi-app repo. Add contract: with generated paths and a
      generator service only when generated artifacts actually exist. checks:

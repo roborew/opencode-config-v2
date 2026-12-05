@@ -1,0 +1,417 @@
+import { readFileSync } from "node:fs"
+import { describe, expect, it } from "vitest"
+import { parseReviewConfig } from "../../plugins/oc-pr-monitor/config"
+import {
+  claudeGate,
+  claudeWakeText,
+  parseClaudeComment,
+  parsePRGraphql,
+  readyComment,
+  threadGate,
+  type ClaudeReview,
+  type PRComment,
+  type PRSnapshot,
+} from "../../plugins/oc-pr-monitor/lib"
+
+const HEAD = "4d8edcc4b27be11e85d077fc61f232046babf1db"
+const FIXED = "9f1e2ab000000000000000000000000000000000"
+const T0 = Date.parse("2026-12-05T10:00:00Z")
+const HOUR = 3_600_000
+const at = (hours: number) => new Date(T0 + hours * HOUR).toISOString()
+
+const frontMatter = (body: string) => `\napps:\n  app: { kind: fullstack }\n${body}\n`
+const fullConfig = `review:
+  reviewers:
+    coderabbit:
+      kind: threads                     # findings arrive as review threads
+      authors: ["coderabbitai[bot]"]    # a PR review by one of these counts as "reviewed"
+      request: "@coderabbitai review"   # optional: posted once if no review yet
+      request_after_minutes: 15
+      timeout_hours: 1                  # carry on without it after this
+    claude:
+      kind: claude-contract             # findings arrive as a v1 contract comment
+      authors: [roborew]                # GitHub logins whose v1 comments are trusted
+      timeout_hours: 3`
+
+const item = (id: string, severity: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  severity,
+  category: "test",
+  file: "apps/api/tests/test_entitlements.py",
+  line: null,
+  title: `Title ${id}`,
+  problem: `Problem ${id}`,
+  fix: `Fix ${id}`,
+  done_when: `Done ${id}`,
+  ...extra,
+})
+
+const body = (json: unknown, marker: string) =>
+  `### heading\n\n<details><summary>Machine-readable</summary>\n\n\`\`\`json\n${JSON.stringify(json, null, 2)}\n\`\`\`\n</details>\n\n<!-- ${marker} -->`
+
+const reviewJson = (verdict = "changes-needed", items = [item("C1", "required")]) => ({
+  schema: "claude-review/v1",
+  kind: "review",
+  repo: "example/app",
+  pr: 12,
+  reviewed_sha: HEAD,
+  score: 78,
+  verdict,
+  items,
+})
+const reviewComment = (hours = 1, verdict?: string, items?: any[], author = "roborew"): PRComment => ({
+  author,
+  createdAt: at(hours),
+  body: body(reviewJson(verdict, items), `claude-review v1 kind=review sha=${HEAD}`),
+})
+const responseComment = (hours = 2, author = "roborew"): PRComment => ({
+  author,
+  createdAt: at(hours),
+  body: body(
+    {
+      schema: "claude-review/v1",
+      kind: "response",
+      review_sha: HEAD,
+      head_sha: FIXED,
+      items: [{ id: "C1", status: "fixed", commits: ["9f1e2ab"], note: "covered" }],
+    },
+    `claude-review v1 kind=response review_sha=${HEAD} head=${FIXED}`,
+  ),
+})
+const verifyComment = (hours = 3, result = "all-verified", checks = ["verified"]): PRComment => ({
+  author: "roborew",
+  createdAt: at(hours),
+  body: body(
+    {
+      schema: "claude-review/v1",
+      kind: "verify",
+      review_sha: HEAD,
+      verified_sha: FIXED,
+      result,
+      items: checks.map((check, i) => ({ id: `C${i + 1}`, check, note: "n" })),
+    },
+    `claude-review v1 kind=verify review_sha=${HEAD} sha=${FIXED}`,
+  ),
+})
+
+const snap = (extra: Partial<PRSnapshot> = {}): PRSnapshot => ({
+  threads: [],
+  checks: [{ name: "ci-ok", state: "pass" }],
+  state: "OPEN",
+  createdAt: at(0),
+  comments: [],
+  labels: [],
+  labelEvents: [],
+  reviews: [],
+  ...extra,
+})
+
+const claude = parseReviewConfig(frontMatter(fullConfig)).claude!
+
+describe("review config", () => {
+  it("is empty with no review block or an empty one", () => {
+    for (const text of ["", frontMatter(""), frontMatter("review:"), frontMatter("review: {}"), frontMatter("review:\n  reviewers: {}"), frontMatter("# review:\n#   reviewers:")]) {
+      expect(parseReviewConfig(text)).toEqual({ threads: [], claude: undefined, errors: [] })
+    }
+  })
+
+  it("reads the documented block, including comments and defaults", () => {
+    const config = parseReviewConfig(frontMatter(fullConfig))
+    expect(config.errors).toEqual([])
+    expect(config.threads).toEqual([
+      { name: "coderabbit", kind: "threads", authors: ["coderabbitai[bot]"], request: "@coderabbitai review", requestAfterMinutes: 15, timeoutHours: 1 },
+    ])
+    expect(config.claude).toEqual({ name: "claude", kind: "claude-contract", authors: ["roborew"], timeoutHours: 3 })
+  })
+
+  it("applies plugin-option defaults and accepts flow and block-list forms", () => {
+    const config = parseReviewConfig(
+      frontMatter('review:\n  reviewers:\n    kilo: { kind: threads, authors: ["kilo-code[bot]"] }\n    claude:\n      kind: claude-contract\n      authors:\n        - roborew\ntest_globs: ["tests/**"]'),
+      { requestAfterMinutes: 5, threadsTimeoutHours: 2, claudeTimeoutHours: 6 },
+    )
+    expect(config.errors).toEqual([])
+    expect(config.threads[0]).toMatchObject({ requestAfterMinutes: 5, timeoutHours: 2 })
+    expect(config.claude).toMatchObject({ authors: ["roborew"], timeoutHours: 6 })
+  })
+
+  it("accepts a flow map wrapped over several lines, as formatters write it", () => {
+    const config = parseReviewConfig(
+      frontMatter('review:\n  reviewers:\n    coderabbit:\n      {\n        kind: threads,\n        authors: ["coderabbitai[bot]"],\n        request: "@coderabbitai review",\n      }\n    claude: { kind: claude-contract,\n      authors: [roborew] }'),
+    )
+    expect(config.errors).toEqual([])
+    expect(config.threads[0]).toMatchObject({ name: "coderabbit", request: "@coderabbitai review" })
+    expect(config.claude).toMatchObject({ authors: ["roborew"] })
+  })
+
+  it.each([
+    ["unknown kind", "    bot: { kind: checks, authors: [a] }"],
+    ["empty authors", "    bot: { kind: threads, authors: [] }"],
+    ["missing authors", "    bot: { kind: threads }"],
+    ["non-positive timeout", "    bot: { kind: threads, authors: [a], timeout_hours: 0 }"],
+    ["non-numeric timeout", "    bot: { kind: claude-contract, authors: [a], timeout_hours: soon }"],
+    ["non-positive request delay", "    bot: { kind: threads, authors: [a], request_after_minutes: -1 }"],
+    ["two claude reviewers", "    a: { kind: claude-contract, authors: [a] }\n    b: { kind: claude-contract, authors: [b] }"],
+    ["unsafe reviewer name", '    "bo$(t)": { kind: threads, authors: [a] }'],
+  ])("treats %s as no gates and reports it", (_label, reviewers) => {
+    const config = parseReviewConfig(frontMatter(`review:\n  reviewers:\n${reviewers}\n    fine: { kind: threads, authors: [ok] }`))
+    expect(config.errors.length).toBeGreaterThan(0)
+    expect(config.threads).toEqual([])
+    expect(config.claude).toBeUndefined()
+  })
+
+  it("reports the retired review.required shape", () => {
+    const config = parseReviewConfig(frontMatter('review:\n  required:\n    coderabbit: "CodeRabbit"'))
+    expect(config.errors.join()).toContain("review.reviewers")
+  })
+})
+
+describe("GraphQL fields", () => {
+  it("normalises bot logins and reads reviews, comments and labels", () => {
+    const parsed = parsePRGraphql({
+      data: {
+        repository: {
+          pullRequest: {
+            state: "OPEN",
+            createdAt: at(0),
+            reviews: { nodes: [{ state: "COMMENTED", author: { __typename: "Bot", login: "coderabbitai" } }] },
+            comments: { nodes: [{ createdAt: at(1), body: "hi", author: { __typename: "User", login: "roborew" } }] },
+            labels: { nodes: [{ name: "claude:skip" }] },
+            labelEvents: { nodes: [{ createdAt: at(2), label: { name: "claude:skip" } }] },
+          },
+        },
+      },
+    })
+    expect(parsed.reviews).toEqual([{ author: "coderabbitai[bot]", state: "COMMENTED" }])
+    expect(parsed.comments).toEqual([{ author: "roborew", createdAt: at(1), body: "hi" }])
+    expect(parsed.labels).toEqual(["claude:skip"])
+    expect(parsed.labelEvents).toEqual([{ name: "claude:skip", createdAt: at(2) }])
+    expect(parsed.createdAt).toBe(at(0))
+  })
+})
+
+describe("thread-reviewer gate", () => {
+  const reviewers = parseReviewConfig(frontMatter(fullConfig)).threads
+  const run = (snapshot: PRSnapshot, minutes: number, reviewed: string[] = []) =>
+    threadGate(snapshot, reviewers, T0 + minutes * 60_000, T0, reviewed)
+
+  it("waits until a PR review from an allowed author exists", () => {
+    expect(run(snap(), 1)).toMatchObject({ waiting: ["coderabbit"], reviewed: [], requests: [] })
+    expect(run(snap({ reviews: [{ author: "coderabbitai[bot]", state: "CHANGES_REQUESTED" }] }), 1)).toMatchObject({ waiting: [], reviewed: ["coderabbit"] })
+    expect(run(snap({ reviews: [{ author: "someone", state: "APPROVED" }] }), 1).waiting).toEqual(["coderabbit"])
+  })
+
+  it("does not count issue comments, a skipped check run or a pending review", () => {
+    const snapshot = snap({
+      comments: [{ author: "coderabbitai[bot]", createdAt: at(0), body: "Review skipped" }],
+      checks: [{ name: "ci-ok", state: "pass" }, { name: "CodeRabbit", state: "skipping" }],
+      reviews: [{ author: "coderabbitai[bot]", state: "PENDING" }],
+    })
+    expect(run(snapshot, 1).waiting).toEqual(["coderabbit"])
+  })
+
+  it("asks for the request comment after the delay", () => {
+    expect(run(snap(), 14).requests).toEqual([])
+    expect(run(snap(), 15).requests.map((r) => r.request)).toEqual(["@coderabbitai review"])
+  })
+
+  it("stops waiting after the timeout", () => {
+    const gate = run(snap(), 61)
+    expect(gate.waiting).toEqual([])
+    expect(gate.requests).toEqual([])
+    expect(gate.notes).toEqual(["coderabbit did not review within 1 h"])
+  })
+
+  it("remembers a review that has dropped out of the fetched window", () => {
+    expect(run(snap(), 90, ["coderabbit"])).toMatchObject({ waiting: [], notes: [] })
+  })
+})
+
+describe("contract comments", () => {
+  const authors = ["roborew"]
+
+  it("parses a valid review, response and verify", () => {
+    expect(parseClaudeComment(reviewComment(), authors, 12)).toMatchObject({ kind: "review", reviewSha: HEAD, verdict: "changes-needed" })
+    expect(parseClaudeComment(responseComment(), authors, 12)).toMatchObject({ kind: "response", reviewSha: HEAD })
+    expect(parseClaudeComment(verifyComment(), authors, 12)).toMatchObject({ kind: "verify", reviewSha: HEAD, result: "all-verified" })
+  })
+
+  it("accepts CRLF bodies", () => {
+    const c = reviewComment()
+    expect(parseClaudeComment({ ...c, body: c.body.replace(/\n/g, "\r\n") }, authors, 12)).toMatchObject({ kind: "review" })
+  })
+
+  it("ignores malformed JSON, a missing marker, other authors and the legacy marker", () => {
+    const good = reviewComment()
+    const marker = `<!-- claude-review v1 kind=review sha=${HEAD} -->`
+    expect(parseClaudeComment({ ...good, body: good.body.replace('"schema"', "schema") }, authors, 12)).toMatchObject({ kind: "invalid" })
+    expect(parseClaudeComment({ ...good, body: good.body.replace(marker, "") }, authors, 12)).toBeUndefined()
+    expect(parseClaudeComment({ ...good, author: "mallory" }, authors, 12)).toBeUndefined()
+    expect(parseClaudeComment({ ...good, body: good.body.replace(marker, `<!-- claude-adversarial-review sha=${HEAD} -->`) }, authors, 12)).toBeUndefined()
+  })
+
+  it.each([
+    ["an unknown verdict", reviewJson("maybe")],
+    ["clear with required items", reviewJson("clear")],
+    ["changes-needed with nothing to change", reviewJson("changes-needed", [item("C1", "fyi")])],
+    ["an unknown severity", reviewJson("changes-needed", [item("C1", "blocker")])],
+    ["another PR's number", { ...reviewJson(), pr: 99 }],
+    ["a sha that differs from the marker", { ...reviewJson(), reviewed_sha: FIXED }],
+  ])("rejects a review with %s", (_label, json) => {
+    const c: PRComment = { author: "roborew", createdAt: at(1), body: body(json, `claude-review v1 kind=review sha=${HEAD}`) }
+    expect(parseClaudeComment(c, authors, 12)).toMatchObject({ kind: "invalid" })
+  })
+})
+
+describe("Claude gate table", () => {
+  const gate = (snapshot: PRSnapshot, hours: number, memory: Parameters<typeof claudeGate>[0]["memory"] = {}) =>
+    claudeGate({ snapshot, reviewer: claude, pr: 12, now: T0 + hours * HOUR, memory })
+
+  it("row 1: claude:skip goes to ready", () => {
+    expect(gate(snap({ labels: ["claude:skip"] }), 1)).toEqual({ action: "ready" })
+  })
+
+  it("row 2: no v1 review waits for it", () => {
+    expect(gate(snap(), 1)).toMatchObject({ action: "wait" })
+  })
+
+  it("row 2: claude:rereview newer than the latest review waits", () => {
+    const snapshot = snap({
+      comments: [reviewComment(1, "clear", [])],
+      labels: ["claude:rereview"],
+      labelEvents: [{ name: "claude:rereview", createdAt: at(2) }],
+    })
+    expect(gate(snapshot, 2.1)).toMatchObject({ action: "wait" })
+    const reReviewed = { ...snapshot, comments: [...snapshot.comments!, reviewComment(2.5, "clear", [])] }
+    expect(gate(reReviewed, 2.6)).toMatchObject({ action: "ready" })
+  })
+
+  it("row 3: a clear verdict goes to ready", () => {
+    expect(gate(snap({ comments: [reviewComment(1, "clear", [item("C1", "human")])] }), 2)).toEqual({ action: "ready" })
+  })
+
+  it("row 4: changes-needed with no response wakes the worker once", () => {
+    const snapshot = snap({ comments: [reviewComment()] })
+    const first = gate(snapshot, 2)
+    expect(first).toMatchObject({ action: "wake" })
+    if (first.action !== "wake") return
+    expect(gate(snapshot, 2, { wokenFor: first.review.key })).toEqual({ action: "hold" })
+  })
+
+  it("row 5: a posted response waits for the verification", () => {
+    expect(gate(snap({ comments: [reviewComment(), responseComment()] }), 2.5)).toMatchObject({ action: "wait" })
+  })
+
+  it("row 6: a verify comment goes to ready and reports the result", () => {
+    expect(gate(snap({ comments: [reviewComment(), responseComment(), verifyComment()] }), 4)).toEqual({ action: "ready", note: "Claude verification: all verified" })
+    const open = verifyComment(3, "open-items", ["verified", "not-addressed", "decline-disputed"])
+    expect(gate(snap({ comments: [reviewComment(), responseComment(), open] }), 4)).toEqual({ action: "ready", note: "Claude verification: 2 items open, see comment" })
+  })
+
+  it("row 7: the timeout goes to ready and says so", () => {
+    expect(gate(snap(), 3.9, { since: T0 + HOUR })).toMatchObject({ action: "wait" })
+    expect(gate(snap(), 4, { since: T0 + HOUR })).toEqual({ action: "ready", note: "Claude review not received within 3 h" })
+    expect(gate(snap({ comments: [reviewComment(), responseComment()] }), 6, { since: T0 + 2 * HOUR })).toEqual({ action: "ready", note: "Claude verification not received within 3 h" })
+  })
+
+  it("treats an invalid review as no review and lets the timeout apply", () => {
+    const bad = snap({ comments: [{ author: "roborew", createdAt: at(1), body: body({ nope: true }, `claude-review v1 kind=review sha=${HEAD}`) }] })
+    expect(gate(bad, 2, { since: T0 + HOUR })).toMatchObject({ action: "wait" })
+    expect(gate(bad, 5, { since: T0 + HOUR })).toMatchObject({ action: "ready" })
+  })
+
+  it("stays closed after a Claude-backed READY until claude:rereview is added", () => {
+    const memory = { closedAt: T0 + 4 * HOUR, note: "Claude review not received within 3 h" }
+    const late = snap({ comments: [reviewComment(5)] })
+    expect(gate(late, 6, memory)).toEqual({ action: "ready", note: memory.note })
+    const rereview = { ...late, labels: ["claude:rereview"], labelEvents: [{ name: "claude:rereview", createdAt: at(6) }] }
+    expect(gate(rereview, 6.1, memory)).toMatchObject({ action: "wait", reopened: true })
+  })
+
+  it("ignores a response or verify that predates the current review", () => {
+    expect(gate(snap({ comments: [responseComment(1), verifyComment(1.5), reviewComment(2)] }), 3)).toMatchObject({ action: "wake" })
+  })
+})
+
+describe("claudeWakeText", () => {
+  const review: ClaudeReview = {
+    kind: "review",
+    key: "k",
+    createdAt: at(1),
+    reviewSha: HEAD,
+    verdict: "changes-needed",
+    items: [
+      item("C10", "required"),
+      item("C3", "recommended", { line: 12 }),
+      item("C4", "human"),
+      item("C2", "fyi"),
+      item("C1", "required"),
+    ] as any,
+  }
+
+  it("lists only required and recommended items, in id order", () => {
+    const text = claudeWakeText(7, 12, review, 2)
+    expect([...text.matchAll(/^(C\d+) \[/gm)].map((m) => m[1])).toEqual(["C1", "C3", "C10"])
+    expect(text).not.toContain("Title C4")
+    expect(text).not.toContain("Title C2")
+    expect(text).toContain("apps/api/tests/test_entitlements.py:12")
+    for (const field of ["Problem C1", "Fix C1", "Done C1", "round 2", "gh pr comment 12", `review_sha=${HEAD}`, "Never merge", "deferred", "issue"]) {
+      expect(text).toContain(field)
+    }
+  })
+})
+
+describe("READY comment", () => {
+  it("is unchanged without notes and appends notes", () => {
+    expect(readyComment([])).toBe("READY: all review threads resolved and ci-ok green. The user reviews, tests and merges.")
+    expect(readyComment(["coderabbit did not review within 1 h", "Claude verification: all verified"])).toBe(
+      "READY: all review threads resolved and ci-ok green. coderabbit did not review within 1 h. Claude verification: all verified. The user reviews, tests and merges.",
+    )
+  })
+})
+
+describe("repo-setup, labels, templates and worker skill", () => {
+  const setup = readFileSync("skills/oc/repo-setup/SKILL.md", "utf8")
+
+  it("repo-setup asks which reviewers are used and writes only on approval", () => {
+    const section = setup.split("## PR reviewers")[1]?.split("\n## ")[0] ?? ""
+    expect(section).toMatch(/ask which PR reviewers/i)
+    expect(section).toMatch(/none \(the default\)/i)
+    expect(section).toMatch(/only (add|propose).*confirm/i)
+    expect(section).toMatch(/approv/i)
+    for (const word of ["CodeRabbit", "claude-contract", "@coderabbitai review", "login", "status:claude-review", "claude:skip", "claude:rereview", "scheduled task"]) {
+      expect(section).toContain(word)
+    }
+  })
+
+  it("the health check reports review problems", () => {
+    const health = setup.split("## Project health check")[1]?.split("\n## ")[0] ?? ""
+    for (const word of ["review.reviewers", "unknown `kind`", "authors", "timeout", "label", "last 5 merged PRs"]) {
+      expect(health).toContain(word)
+    }
+    expect(readFileSync("skills/oc/oc-plan-gateway/SKILL.md", "utf8")).toContain("review.reviewers")
+  })
+
+  it("ships the labels", () => {
+    const labels = JSON.parse(readFileSync("skills/oc/oc-github/templates/labels.json", "utf8"))
+    for (const name of ["status:claude-review", "claude:skip", "claude:rereview"]) expect(labels[name]).toBeTruthy()
+  })
+
+  it("ships the template example commented out, and it parses when uncommented", () => {
+    const template = readFileSync("templates/repo/AGENTS.md", "utf8")
+    const front = template.slice(3, template.indexOf("\n---", 3))
+    expect(parseReviewConfig(front)).toEqual({ threads: [], claude: undefined, errors: [] })
+    expect(front).not.toContain("required:")
+    const example = front.slice(front.indexOf("# review:")).split("\n").filter((l) => l.startsWith("#")).map((l) => l.slice(2)).join("\n")
+    const config = parseReviewConfig(example)
+    expect(config.errors).toEqual([])
+    expect(config.threads).toHaveLength(1)
+    expect(config.claude).toBeDefined()
+  })
+
+  it("the worker skill documents the response format from the contract", () => {
+    const skill = readFileSync("skills/oc/oc-pr-monitor/SKILL.md", "utf8")
+    for (const word of ["claude-review v1 kind=response", '"schema": "claude-review/v1"', "docs/plan/claude-review-contract.md", "claude:rereview", "status:claude-review"]) {
+      expect(skill).toContain(word)
+    }
+  })
+})

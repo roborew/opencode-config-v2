@@ -1,0 +1,188 @@
+# Claude review contract (v1)
+
+How the Claude adversarial review talks to opencode and to the human owner on a PR. Both sides use this file as the single source of truth: the Claude scheduled task writes the review and the verification, and opencode's `oc-pr-monitor` reads them and writes the response. The stage runs only in repos whose AGENTS.md front matter declares a reviewer with `kind: claude-contract`.
+
+## Lifecycle
+
+```
+opencode opens PR
+  → CodeRabbit (once) + CI loop, handled by oc-pr-monitor (review threads + ci-ok)
+  → threads resolved + ci-ok green
+  → label status:claude-review            (monitor sets it)
+  → Claude: ONE full adversarial review    (comment kind=review)
+       verdict "clear"            → monitor sets status:ready (human)
+       verdict "changes-needed"   → monitor wakes the worker with the items
+  → worker fixes or declines each item, pushes, posts ONE response comment
+  → ci-ok green again → label status:claude-review
+  → Claude: verification pass only         (comment kind=verify; no new review)
+  → monitor sets status:ready (human), whatever the verify result
+  → human reviews, tests and merges
+```
+
+Rules:
+- Claude does one full review per PR and at most one verification. It never re-reviews because of new commits. The only way to get a second full review is the human adding the label `claude:rereview`.
+- PRs labelled `claude:skip` (e.g. Dependabot, docs-only) go straight from CodeRabbit-READY to `status:ready`.
+- If no Claude review arrives within 3 hours of `status:claude-review` being set, the monitor goes to `status:ready` anyway and says so in its READY comment, so a missed or failed Claude run never blocks the human.
+- Items with severity `human` are never acted on by opencode; they are for the owner (merge order, spec contradictions, product decisions).
+
+## Markers
+
+Every comment ends with exactly one marker line, which is how each side finds the others' comments:
+
+| Comment | Author | Marker |
+|---|---|---|
+| Review | Claude | `<!-- claude-review v1 kind=review sha=<reviewed head sha> -->` |
+| Response | opencode | `<!-- claude-review v1 kind=response review_sha=<sha from the review> head=<head sha after fixes> -->` |
+| Verification | Claude | `<!-- claude-review v1 kind=verify review_sha=<sha> sha=<verified head sha> -->` |
+
+The old marker `<!-- claude-adversarial-review sha=... -->` is legacy: neither side treats it as a v1 review.
+
+## Comment layout
+
+Each comment has a human part, then a machine part folded in `<details>`. The JSON in the machine part is authoritative; the human part is written from it and must say the same thing.
+
+### Review (Claude)
+
+````markdown
+### 🤖 Claude adversarial review · PR #132 · `4d8edcc`
+**Verdict:** Changes needed: 2 required, 1 recommended · **Score:** 78%
+**For opencode:** fix C1 and C2; fix C3 or decline it with a reason. Leave C4 and C5 to the owner.
+**For the owner:** decide C4 (merge order with #134) before merging. C5 is a product decision.
+
+#### Required (opencode fixes)
+**C1 · Test that non-active statuses resolve to Free** · `apps/api/tests/test_entitlements.py`
+Problem: … · Fix: … · Done when: …
+
+#### Recommended (opencode fixes or declines)
+**C3 · …**
+
+#### For the owner (opencode does not act)
+**C4 · …**
+
+#### Spec alignment
+- Requirement … — met | partial | missing
+
+#### Security · CI
+- …
+
+<details><summary>Machine-readable (opencode reads this)</summary>
+
+```json
+{ …review JSON… }
+```
+</details>
+
+<!-- claude-review v1 kind=review sha=4d8edcc4b27be11e85d077fc61f232046babf1db -->
+````
+
+Review JSON:
+
+```json
+{
+  "schema": "claude-review/v1",
+  "kind": "review",
+  "repo": "RoborewDev/rekalled",
+  "pr": 132,
+  "reviewed_sha": "4d8edcc4b27be11e85d077fc61f232046babf1db",
+  "score": 78,
+  "verdict": "changes-needed",
+  "items": [
+    {
+      "id": "C1",
+      "severity": "required",
+      "category": "test",
+      "file": "apps/api/tests/test_entitlements.py",
+      "line": null,
+      "title": "Test that non-active statuses resolve to Free",
+      "problem": "No test creates a canceled, unpaid, past_due or trialing subscription, so removing the status filter in _active_subscription leaves every test green.",
+      "fix": "Add one parametrised test: each non-granting status resolves to Free.",
+      "done_when": "A test fails if GRANTING_STATUSES is widened or the status filter is deleted."
+    }
+  ]
+}
+```
+
+Field rules:
+- `verdict`: `"clear"` when there are no `required` or `recommended` items; otherwise `"changes-needed"`.
+- `severity`:
+  - `required`: opencode must fix it.
+  - `recommended`: opencode fixes it or declines it with a reason.
+  - `human`: for the owner; opencode never acts on it.
+  - `fyi`: no action.
+- `category`: one of `spec`, `bug`, `security`, `test`, `data`, `contract`, `performance`, `maintainability`, `ci`.
+- `file` and `line` are optional (`null` when the item is not about one place).
+- `id`s are `C1`, `C2`, … in the order shown and never reused within a PR.
+
+### Response (opencode)
+
+One comment after the worker has handled every `required` and `recommended` item:
+
+````markdown
+### 🔧 Response to Claude review `4d8edcc` · head now `9f1e2ab`
+| Item | Status | Where |
+|---|---|---|
+| C1 | Fixed | `9f1e2ab` |
+| C3 | Deferred | Operator-only tool; tracked in #140 |
+
+<details><summary>Machine-readable</summary>
+
+```json
+{
+  "schema": "claude-review/v1",
+  "kind": "response",
+  "review_sha": "4d8edcc4b27be11e85d077fc61f232046babf1db",
+  "head_sha": "9f1e2ab…",
+  "items": [
+    { "id": "C1", "status": "fixed", "commits": ["9f1e2ab"], "note": "test_non_granting_statuses_resolve_to_free" },
+    { "id": "C3", "status": "deferred", "issue": 140, "reason": "Operator-only tool; tracked in #140" }
+  ]
+}
+```
+</details>
+
+<!-- claude-review v1 kind=response review_sha=4d8edcc… head=9f1e2ab… -->
+````
+
+`status` is one of:
+- `fixed`: needs `commits`.
+- `declined`: needs `reason`, and allowed only for `recommended` items.
+- `deferred`: needs `issue` (a new issue opened for it) and `reason`.
+
+`required` items may only be `fixed` or `deferred`.
+
+### Verification (Claude)
+
+````markdown
+### ✅ Claude verification · PR #132 · `9f1e2ab`
+**Result:** All required items verified · ready for your review
+**For the owner:** C4 (merge order with #134) still needs your decision.
+
+| Item | Claimed | Verified | Note |
+|---|---|---|---|
+| C1 | Fixed `9f1e2ab` | ✅ Verified | … |
+| C3 | Deferred to #140 | ✅ Accepted | … |
+
+<details><summary>Machine-readable</summary>
+
+```json
+{
+  "schema": "claude-review/v1",
+  "kind": "verify",
+  "review_sha": "4d8edcc…",
+  "verified_sha": "9f1e2ab…",
+  "result": "all-verified",
+  "items": [
+    { "id": "C1", "check": "verified", "note": "…" },
+    { "id": "C3", "check": "decline-accepted", "note": "…" }
+  ]
+}
+```
+</details>
+
+<!-- claude-review v1 kind=verify review_sha=4d8edcc… sha=9f1e2ab… -->
+````
+
+- `check` is one of `verified`, `not-addressed`, `regressed`, `decline-accepted` or `decline-disputed`. The two `decline-` values apply to both declined and deferred items.
+- `result` is one of `all-verified` or `open-items`. With `open-items`, the human part names each open item.
+
+Whatever the result, the PR goes to the human next. Verification never starts another fix loop on its own.

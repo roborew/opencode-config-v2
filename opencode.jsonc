@@ -521,7 +521,12 @@
       "package": "./plugins/oc-pr-monitor",
       "options": {
         "intervalMs": 120000,
-        "maxRounds": 5
+        "maxRounds": 5,
+        // Defaults only for the optional per-repo review gates (ADR 0018);
+        // a repo turns gates on in its own AGENTS.md `review.reviewers`.
+        "reviewRequestAfterMinutes": 15,
+        "reviewThreadsTimeoutHours": 1,
+        "reviewClaudeTimeoutHours": 3
       }
     }
   ]

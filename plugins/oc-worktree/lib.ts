@@ -128,7 +128,9 @@ export type SliceRecord = {
   sessionStartingPID?: number
   dispatchPending?: boolean
   coordinatorSessionID?: string
-  state: "building" | "in-review" | "ready" | "blocked"
+  state: "building" | "in-review" | "claude-review" | "ready" | "blocked"
+  /** set once the slice has used the Claude stage, so its label gets cleaned up */
+  claudeStage?: boolean
   prURL?: string
   pendingLabel?: string
   blockedReason?: string
@@ -141,6 +143,18 @@ export type SliceRecord = {
   pushCommit?: string
   cleanupComplete?: boolean
   createdAt: number
+}
+
+/**
+ * The `gh issue edit` flags removing every status label except `label`.
+ * status:claude-review is only touched on slices that used it: repos without
+ * that stage may not have the label at all.
+ */
+export function statusRemovals(label: string, record: Pick<SliceRecord, "claudeStage"> | undefined): string {
+  return ["in-progress", "in-review", ...(record?.claudeStage ? ["claude-review"] : []), "ready", "blocked"]
+    .filter((name) => name !== label)
+    .map((name) => ` --remove-label status:${name}`)
+    .join("")
 }
 
 /** A live writer owns its claim; a claim left by a dead process is reclaimable. */

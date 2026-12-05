@@ -1,8 +1,22 @@
 import { Plugin } from "@opencode/plugin"
 import { execFile, execSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { diffSnapshot, isReady, parsePRGraphql, wakeText, type PRSnapshot, type WakeSummary } from "./lib"
-import type { SliceRecord } from "../oc-worktree/lib"
+import { REVIEW_DEFAULTS, parseReviewConfig, type ThreadsReviewer } from "./config"
+import {
+  claudeGate,
+  claudeWakeText,
+  diffSnapshot,
+  isReady,
+  parsePRGraphql,
+  readyComment,
+  threadGate,
+  wakeText,
+  type ClaudeDecision,
+  type PRSnapshot,
+  type WakeSummary,
+} from "./lib"
+import { statusRemovals, type SliceRecord } from "../oc-worktree/lib"
+import { readFrontMatter } from "../oc-skills/skills"
 import { readSlice, updateSlice } from "../shared/slice-store"
 
 /**
@@ -16,6 +30,10 @@ import { readSlice, updateSlice } from "../shared/slice-store"
  * for late feedback until the PR merges or closes. More than maxRounds wakes
  * marks the slice BLOCKED. Watches survive a server restart: they are stored in
  * plugin storage and re-armed on setup.
+ *
+ * Optional per-repo gates (ADR 0018), declared in AGENTS.md `review.reviewers`:
+ * READY waits for named thread reviewers, then for one Claude review stage
+ * (status:claude-review). Waiting is free: no model calls and no worker wakes.
  */
 
 const sh = (cmd: string, cwd: string, timeoutMs = 60_000): { code: number; out: string } => {
@@ -52,7 +70,20 @@ type WatchRecord = {
   readyNotified?: boolean
   retryTerminalNotification?: "blocked" | "closed"
   active: boolean
+  // Optional review gates; carried over when the same PR is watched again.
+  startedAt?: number
+  requested?: string[]
+  reviewedBy?: string[]
+  claudeSince?: number
+  claudeClosedAt?: number
+  claudeNote?: string
+  claudeWokenFor?: string
+  claudeWakePending?: string
+  prLabelled?: boolean
+  gateStatus?: string
 }
+
+const CLAUDE_LABEL = "status:claude-review"
 
 // Do not filter by reviewer or bot: CodeRabbit, Kilo, Copilot, security tools
 // and humans all produce the same review-thread contract.
@@ -61,6 +92,11 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       state
+      createdAt
+      reviews(last:100){nodes{state author{__typename login}}}
+      comments(last:100){nodes{createdAt body author{__typename login}}}
+      labels(first:50){nodes{name}}
+      labelEvents:timelineItems(itemTypes:[LABELED_EVENT],last:50){nodes{... on LabeledEvent{createdAt label{name}}}}
       reviewThreads(first:100){nodes{id isResolved comments(last:1){nodes{body}}}}
       statusCheckRollup{state contexts(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{... on CheckRun{name conclusion}... on StatusContext{context state}}}}
     }
@@ -72,6 +108,17 @@ export default Plugin.define({
   async setup(ctx) {
     const intervalMs = Number((ctx.options as any)?.intervalMs ?? 120_000)
     const maxRounds = Number((ctx.options as any)?.maxRounds ?? 5)
+    const option = (name: string, fallback: number) => {
+      const value = Number((ctx.options as any)?.[name])
+      return Number.isFinite(value) && value > 0 ? value : fallback
+    }
+    // Defaults only: which gates apply is decided by each repo's front matter.
+    const reviewDefaults = {
+      requestAfterMinutes: option("reviewRequestAfterMinutes", REVIEW_DEFAULTS.requestAfterMinutes),
+      threadsTimeoutHours: option("reviewThreadsTimeoutHours", REVIEW_DEFAULTS.threadsTimeoutHours),
+      claudeTimeoutHours: option("reviewClaudeTimeoutHours", REVIEW_DEFAULTS.claudeTimeoutHours),
+    }
+    const reviewConfig = (watch: WatchRecord) => parseReviewConfig(readFrontMatter(watch.repoDir), reviewDefaults)
     const canonical: string = ctx.location.project?.canonical ?? ctx.location.directory
     const timers = new Map<number, ReturnType<typeof setInterval>>()
     const liveWatches = new Map<number, WatchRecord>()
@@ -148,6 +195,47 @@ export default Plugin.define({
 
     const gh = (args: string, cwd: string) => sh(`gh ${args}`, cwd)
 
+    // Fails harmlessly when the label already exists.
+    const ensureClaudeLabel = (watch: WatchRecord) =>
+      void gh(`label create ${CLAUDE_LABEL} --color 5319e7 --description "Waiting for the Claude review or verification."`, watch.repoDir)
+
+    /** Mirror the waiting state on the PR itself, where the reviewer looks. */
+    const setPRLabel = (watch: WatchRecord, on: boolean) => {
+      if (on === Boolean(watch.prLabelled)) return
+      if (on) ensureClaudeLabel(watch)
+      const update = gh(`pr edit ${watch.pr} --${on ? "add" : "remove"}-label ${CLAUDE_LABEL}`, watch.repoDir)
+      if (update.code === 0) watch.prLabelled = on
+      else console.error(`[oc-pr-monitor] PR #${watch.pr}: could not ${on ? "add" : "remove"} ${CLAUDE_LABEL}; will retry`)
+    }
+
+    const leaveClaudeWait = (watch: WatchRecord) => {
+      watch.claudeSince = undefined
+      setPRLabel(watch, false)
+    }
+
+    /** Post a reviewer's request comment, once per PR. */
+    const postRequest = async (watch: WatchRecord, reviewer: ThreadsReviewer) => {
+      if (watch.requested?.includes(reviewer.name)) return
+      // Recorded first, so a restart mid-post cannot repeat it.
+      watch.requested = [...(watch.requested ?? []), reviewer.name]
+      await save(watch)
+      try {
+        // An argument vector: the text comes from the repo and must not reach a shell.
+        await execFileAsync("gh", ["pr", "comment", String(watch.pr), "--body", reviewer.request!], { cwd: watch.repoDir, timeout: 60_000 })
+      } catch (e: any) {
+        console.error(`[oc-pr-monitor] could not request a ${reviewer.name} review on PR #${watch.pr}: ${e?.message ?? e}`)
+        // Retry only when gh itself reported failure; a timeout may have posted.
+        if (typeof e?.code === "number") watch.requested = watch.requested.filter((n) => n !== reviewer.name)
+      }
+    }
+
+    /** Presenting a PR as no longer ready: the next READY must be announced again. */
+    const resetReady = (watch: WatchRecord) => {
+      watch.readyNotified = false
+      watch.readyWorkerNotified = false
+      watch.readyCommentPosted = false
+    }
+
     const setSliceState = (watch: WatchRecord, state: SliceRecord["state"], resume = false): Promise<boolean> => {
       const previous = stateQueues.get(watch.slice) ?? Promise.resolve()
       const queued = previous.catch(() => undefined).then(async () => {
@@ -158,9 +246,10 @@ export default Plugin.define({
           record = current
           if (!current) return undefined
           if (current.state === "blocked" && state !== "blocked" && !resume) return current
-          if (state === "ready" && current.state === "building") return current
-          if (current.syncClaim && state === "ready") return current
-          if (current.pushPending && state === "ready") return current
+          // Both present the pushed head to a reviewer, so both wait for it.
+          const presents = state === "ready" || state === "claude-review"
+          if (presents && (current.state === "building" || current.syncClaim || current.pushPending)) return current
+          if (state === "claude-review") current.claudeStage = true
           current.state = state
           current.prURL = watch.prURL ?? current.prURL
           current.pendingLabel = state === "building" ? "in-progress" : state
@@ -171,11 +260,8 @@ export default Plugin.define({
         if (!record || !applied) return false
         const label = record.pendingLabel
         if (label) {
-          const removals = ["in-progress", "in-review", "ready", "blocked"]
-            .filter((name) => name !== label)
-            .map((name) => ` --remove-label status:${name}`)
-            .join("")
-          const update = gh(`issue edit ${watch.slice} --add-label status:${label}${removals}`, watch.repoDir)
+          if (label === "claude-review") ensureClaudeLabel(watch)
+          const update = gh(`issue edit ${watch.slice} --add-label status:${label}${statusRemovals(label, record)}`, watch.repoDir)
           if (update.code === 0) {
             updateSlice<SliceRecord>(canonical, watch.slice, (latest) => {
               if (latest && latest.pendingLabel === label) latest.pendingLabel = undefined
@@ -218,11 +304,8 @@ export default Plugin.define({
         const current = readSlice<SliceRecord>(canonical, watch.slice)
         if (!current?.pendingLabel) return
         const label = current.pendingLabel
-        const removals = ["in-progress", "in-review", "ready", "blocked"]
-          .filter((name) => name !== label)
-          .map((name) => ` --remove-label status:${name}`)
-          .join("")
-        const update = gh(`issue edit ${watch.slice} --add-label status:${label}${removals}`, watch.repoDir)
+        if (label === "claude-review") ensureClaudeLabel(watch)
+        const update = gh(`issue edit ${watch.slice} --add-label status:${label}${statusRemovals(label, current)}`, watch.repoDir)
         if (update.code !== 0) return
         updateSlice<SliceRecord>(canonical, watch.slice, (latest) => {
           if (latest && latest.pendingLabel === label) latest.pendingLabel = undefined
@@ -268,6 +351,32 @@ export default Plugin.define({
       await save(watch)
     }
 
+    /** The round cap: mark the slice BLOCKED and hand it to the human. */
+    const block = async (watch: WatchRecord, snapshot: PRSnapshot) => {
+      console.log(`[oc-pr-monitor] slice #${watch.slice} BLOCKED after ${maxRounds} rounds`)
+      gh(
+        `issue comment ${watch.slice} --body "BLOCKED: the PR did not converge within ${maxRounds} review rounds. Latest open threads: ${snapshot.threads.filter((t) => !t.resolved).length}. Needs human attention."`,
+        watch.repoDir,
+      )
+      if (!await setSliceState(watch, "blocked") || !isCurrent(watch)) return
+      leaveClaudeWait(watch)
+      watch.retryTerminalNotification = "blocked"
+      // Persist the notification intent before awaiting the worker handover so a
+      // restart cannot lose the coordinator notice.
+      await save(watch)
+      await ctx.session
+        .prompt({
+          sessionID: watch.sessionID,
+          text: `Slice #${watch.slice} is BLOCKED after ${maxRounds} review rounds. Post a short handover summary and go idle.`,
+          delivery: "queue",
+        })
+        .catch(() => { })
+      const delivery = await notifyCoordinator(watch, `Slice #${watch.slice} / PR #${watch.pr} is BLOCKED after ${maxRounds} review rounds. See the slice issue for the summary${watch.prURL ? ` and PR: ${watch.prURL}` : ""}.`)
+      if (!isCurrent(watch)) return
+      if (delivery === "delivered") await stop(watch)
+      else await save(watch)
+    }
+
     const tick = async (watch: WatchRecord) => {
       if (!isCurrent(watch)) return
       const durable = readSlice<SliceRecord>(canonical, watch.slice)
@@ -282,6 +391,7 @@ export default Plugin.define({
       if (!isCurrent(watch)) return
       if (!fetched) return
       const snapshot = fetched.snapshot
+      if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") setPRLabel(watch, false)
       if (snapshot.state === "MERGED") {
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
         const delivery = await notifyCoordinator(
@@ -333,6 +443,7 @@ export default Plugin.define({
 
       if (fresh.state === "building") {
         // slice_message owns the worker until it fixes and explicitly re-watches.
+        leaveClaudeWait(watch)
         await save(watch)
         return
       }
@@ -340,8 +451,100 @@ export default Plugin.define({
       const wasReady = fresh.state === "ready"
       const diff = diffSnapshot(watch.lastSnapshot, snapshot)
       const retrying = Boolean(watch.pendingWake)
+      const seen: PRSnapshot = { threads: snapshot.threads, checks: snapshot.checks, state: snapshot.state }
 
-      if (isReady(snapshot)) {
+      const config = reviewConfig(watch)
+      if (config.errors.length) console.warn(`[oc-pr-monitor] ignoring the review block in AGENTS.md: ${config.errors.join("; ")}`)
+      const now = Date.now()
+      const openedAt = Date.parse(snapshot.createdAt ?? "") || (watch.startedAt ??= now)
+      const reviewers = threadGate(snapshot, config.threads, now, openedAt, watch.reviewedBy)
+      watch.reviewedBy = reviewers.reviewed
+      for (const reviewer of reviewers.requests) {
+        await postRequest(watch, reviewer)
+        if (!isCurrent(watch)) return
+      }
+      const baseReady = isReady(snapshot) && reviewers.waiting.length === 0
+
+      let claude: ClaudeDecision | undefined
+      if (baseReady && config.claude) {
+        claude = claudeGate({
+          snapshot,
+          reviewer: config.claude,
+          pr: watch.pr,
+          now,
+          memory: { since: watch.claudeSince, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor },
+          log: (message) => console.warn(`[oc-pr-monitor] PR #${watch.pr}: ${message}`),
+        })
+        if (claude.reopened) {
+          watch.claudeClosedAt = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
+        }
+      }
+      watch.gateStatus = reviewers.waiting.length
+        ? `waiting for a review from ${reviewers.waiting.join(", ")}`
+        : claude && claude.action !== "ready" ? `Claude stage: ${claude.action}` : undefined
+
+      // Claude has not answered yet: wait without waking anyone.
+      if (claude?.action === "wait") {
+        watch.pendingWake = undefined
+        watch.lastSnapshot = seen
+        if (fresh.state !== "claude-review") {
+          if (!await setSliceState(watch, "claude-review")) {
+            await save(watch) // blocked, or deferred by a sync or pending push
+            return
+          }
+          if (!isCurrent(watch)) return
+          watch.claudeSince = now
+        }
+        watch.claudeSince ??= now
+        setPRLabel(watch, true)
+        if (wasReady) {
+          resetReady(watch)
+          await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview asked for another Claude review.`)
+        }
+        await save(watch)
+        return
+      }
+
+      if (claude?.action === "wake") {
+        leaveClaudeWait(watch)
+        if (fresh.state !== "in-review") {
+          if (!await setSliceState(watch, "in-review") || !isCurrent(watch)) return
+          if (wasReady) {
+            resetReady(watch)
+            await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview brought new Claude items, now with the worker.`)
+          }
+        }
+        const key = claude.review.key
+        if (watch.claudeWakePending !== key) {
+          watch.round += 1
+          watch.claudeWakePending = key
+        }
+        if (watch.round > maxRounds) {
+          await block(watch, snapshot)
+          return
+        }
+        try {
+          await ctx.session.prompt({ sessionID: watch.sessionID, text: claudeWakeText(watch.slice, watch.pr, claude.review, watch.round), delivery: "queue" })
+          watch.claudeWokenFor = key
+          watch.claudeWakePending = undefined
+          watch.pendingWake = undefined
+          watch.lastSnapshot = seen
+          console.log(`[oc-pr-monitor] woke slice #${watch.slice} with the Claude review (round ${watch.round})`)
+        } catch (e: any) {
+          console.error("[oc-pr-monitor] wake failed:", e?.message ?? e)
+        }
+        await save(watch)
+        return
+      }
+
+      if (baseReady && (!claude || claude.action === "ready")) {
+        if (claude?.action === "ready") {
+          watch.claudeClosedAt ??= now
+          watch.claudeNote = claude.note
+        }
+        leaveClaudeWait(watch)
+        const notes = [...reviewers.notes, ...(claude?.action === "ready" && claude.note ? [claude.note] : [])]
+        const noted = notes.map((n) => ` ${n}.`).join("")
         if (fresh.state !== "ready") {
           console.log(`[oc-pr-monitor] PR #${watch.pr} is READY — status:ready`)
           watch.readyWorkerNotified = false
@@ -361,12 +564,12 @@ export default Plugin.define({
           if (!isCurrent(watch)) return
         }
         watch.pendingWake = undefined
-        watch.lastSnapshot = snapshot
+        watch.lastSnapshot = seen
         if (!watch.readyWorkerNotified) {
           try {
             await ctx.session.prompt({
               sessionID: watch.sessionID,
-              text: `PR #${watch.pr} is READY (all threads resolved, ci-ok green). Go idle; the monitor remains armed for late feedback until merge.`,
+              text: `PR #${watch.pr} is READY (all threads resolved, ci-ok green).${noted} Go idle; the monitor remains armed for late feedback until merge.`,
               delivery: "queue",
             })
             watch.readyWorkerNotified = true
@@ -382,13 +585,13 @@ export default Plugin.define({
           return
         }
         if (!watch.readyCommentPosted) {
-          const comment = gh(`pr comment ${watch.pr} --body "READY: all review threads resolved and ci-ok green. The user reviews, tests and merges."`, watch.repoDir)
+          const comment = gh(`pr comment ${watch.pr} --body "${readyComment(notes)}"`, watch.repoDir)
           if (comment.code === 0) watch.readyCommentPosted = true
         }
         if (!watch.readyNotified) {
           const delivery = await notifyCoordinator(
             watch,
-            `Slice #${watch.slice} / PR #${watch.pr} is READY for user review and testing${watch.prURL ? `: ${watch.prURL}` : ""}. All review threads are resolved and ci-ok is green. If the user finds a problem, use slice_message to wake the existing worker; never merge.`,
+            `Slice #${watch.slice} / PR #${watch.pr} is READY for user review and testing${watch.prURL ? `: ${watch.prURL}` : ""}. All review threads are resolved and ci-ok is green.${noted} If the user finds a problem, use slice_message to wake the existing worker; never merge.`,
           )
           if (!isCurrent(watch)) return
           const latest = readSlice<SliceRecord>(canonical, watch.slice)
@@ -406,10 +609,11 @@ export default Plugin.define({
         return
       }
 
+      leaveClaudeWait(watch)
+      if (fresh.state === "claude-review" && (!await setSliceState(watch, "in-review") || !isCurrent(watch))) return
+
       if (wasReady) {
-        watch.readyNotified = false
-        watch.readyWorkerNotified = false
-        watch.readyCommentPosted = false
+        resetReady(watch)
         if (!await setSliceState(watch, "in-review")) {
           await stop(watch)
           return
@@ -419,7 +623,7 @@ export default Plugin.define({
 
       if (diff.newUnresolvedThreads.length === 0 && diff.failedChecks.length === 0) {
         watch.pendingWake = undefined
-        watch.lastSnapshot = snapshot
+        watch.lastSnapshot = seen
         await save(watch) // pending checks need no model call; a later failure or READY will wake us
         return
       }
@@ -428,27 +632,7 @@ export default Plugin.define({
         watch.round += 1
       }
       if (watch.round > maxRounds) {
-        console.log(`[oc-pr-monitor] slice #${watch.slice} BLOCKED after ${maxRounds} rounds`)
-        gh(
-          `issue comment ${watch.slice} --body "BLOCKED: the PR did not converge within ${maxRounds} review rounds. Latest open threads: ${snapshot.threads.filter((t) => !t.resolved).length}. Needs human attention."`,
-          watch.repoDir,
-        )
-        if (!await setSliceState(watch, "blocked") || !isCurrent(watch)) return
-        watch.retryTerminalNotification = "blocked"
-        // Persist the notification intent before awaiting the worker handover so a
-        // restart cannot lose the coordinator notice.
-        await save(watch)
-        await ctx.session
-          .prompt({
-            sessionID: watch.sessionID,
-            text: `Slice #${watch.slice} is BLOCKED after ${maxRounds} review rounds. Post a short handover summary and go idle.`,
-            delivery: "queue",
-          })
-          .catch(() => { })
-        const delivery = await notifyCoordinator(watch, `Slice #${watch.slice} / PR #${watch.pr} is BLOCKED after ${maxRounds} review rounds. See the slice issue for the summary${watch.prURL ? ` and PR: ${watch.prURL}` : ""}.`)
-        if (!isCurrent(watch)) return
-        if (delivery === "delivered") await stop(watch)
-        else await save(watch)
+        await block(watch, snapshot)
         return
       }
 
@@ -456,7 +640,7 @@ export default Plugin.define({
       try {
         await ctx.session.prompt({ sessionID: watch.sessionID, text, delivery: "queue" })
         watch.pendingWake = undefined
-        watch.lastSnapshot = snapshot
+        watch.lastSnapshot = seen
         console.log(`[oc-pr-monitor] woke slice #${watch.slice} (round ${watch.round})`)
       } catch (e: any) {
         watch.pendingWake = diff
@@ -570,6 +754,11 @@ export default Plugin.define({
             active: true,
           }
           const previous = liveWatches.get(input.slice)
+          const stored = (await ctx.storage.get(`watches/${input.slice}`)) as WatchRecord | undefined
+          if (stored?.pr === input.pr) {
+            const { startedAt, requested, reviewedBy, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled } = stored
+            Object.assign(watch, { startedAt, requested, reviewedBy, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled })
+          }
           try {
             await save(watch, true)
             if (!await setSliceState(watch, "in-review", true)) throw new Error("slice state update was rejected")
@@ -592,8 +781,11 @@ export default Plugin.define({
           const watch = (await ctx.storage.get(`watches/${input.slice}`)) as WatchRecord | undefined
           if (!watch) return { content: `no watch for slice #${input.slice}` }
           const snapshot = watch.lastSnapshot
+          const errors = reviewConfig(watch).errors
           return {
             content:
+              (errors.length ? `review config ignored (no gates): ${errors.join("; ")}\n` : "") +
+              (watch.gateStatus ? `${watch.gateStatus}\n` : "") +
               `slice #${watch.slice} — PR #${watch.pr} — round ${watch.round}/${maxRounds} — ${watch.active ? "watching" : "stopped"}\n` +
               `threads open: ${snapshot ? snapshot.threads.filter((t) => !t.resolved).length : "?"}\n` +
               `checks: ${snapshot ? snapshot.checks.map((c) => `${c.name}:${c.state}`).join(", ") || "none reported" : "no snapshot yet"}`,

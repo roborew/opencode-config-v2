@@ -124,8 +124,8 @@ describe("lifecycle handoff contract", () => {
 
   it("declares repository reviewer facts only where reviewers are enabled", () => {
     expect(repoAgents).toContain("review:")
-    expect(repoAgents).toContain("exact check name")
-    expect(repoAgents).toContain("name only reviewers actually enabled")
+    expect(repoAgents).toContain("# review:\n#   reviewers:")
+    expect(repoAgents).toContain("keep only reviewers\n# actually installed")
   })
 
   it("keeps trigger policy out of gateway and global prose", () => {

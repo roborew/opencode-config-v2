@@ -40,11 +40,48 @@ also uses at the start of Define:
 3. Validate `test.checks`: the repo's real lint/typecheck tooling must be
    declared and backed by Compose services. Never invent a check the stack
    does not have.
-4. Report each missing or stale instruction with its file path. Do not edit
+4. Check the optional `review:` block, if present. Report an unknown `kind`
+   (only `threads` and `claude-contract`), empty `authors`, a non-positive
+   timeout or request delay, more than one `claude-contract` reviewer, a name
+   with characters other than letters, digits, `-` and `_`, or any key under
+   `review:` other than `review.reviewers`. Any of these means the PR monitor
+   applies no gates at all. For a valid block, also report: a missing label
+   (`gh label list`; the Claude stage needs `status:claude-review`,
+   `claude:skip`, `claude:rereview`); a `claude-contract` reviewer whose
+   `authors` omits the account `gh api user` reports (opencode's response would
+   be ignored); and a `threads` reviewer with no PR review on any of the
+   last 5 merged PRs (`gh pr list --state merged --limit 5 --json number`, then
+   `gh api repos/{owner}/{repo}/pulls/<n>/reviews`) — probably not installed.
+5. Report each missing or stale instruction with its file path. Do not edit
    anything during the check; remediation is a separate, approved action.
+
+## PR reviewers (optional)
+
+When creating or upgrading `AGENTS.md`, ask which PR reviewers the repo uses.
+Offer: none (the default), CodeRabbit, the Claude review stage, and another bot
+(ask for its login).
+Only propose entries for reviewers the user confirms are installed. Show the
+`review.reviewers` block first and apply it only on approval. With none, write no `review:` block.
+
+- **CodeRabbit:** `kind: threads`, `authors: ["coderabbitai[bot]"]`. Ask whether
+  automatic reviews run when a PR opens; if they don't, set
+  `request: "@coderabbitai review"`.
+- **Another bot:** `kind: threads` with its login in `authors` (apps end in
+  `[bot]`).
+- **Claude review stage:** `kind: claude-contract`, with `authors` listing the
+  GitHub logins that post Claude's comments and opencode's responses. Say that
+  it needs the Claude scheduled task, which lives outside this repo, and that
+  without it the stage just times out to READY.
+- With a reviewer chosen, propose creating the labels it needs
+  (`status:claude-review`, `claude:skip`, `claude:rereview` for Claude) with
+  `gh label create`, after approval, using the descriptions in oc-github's
+  `labels.json`.
+
+The block's shape is shown, commented out, in `templates/repo/AGENTS.md`.
 
 ## What it writes (after approval)
 
+- The optional `review.reviewers` block (see "PR reviewers" above).
 - The `AGENTS.md` front matter from blueprint §9.3: `apps:` as logical
   components (kind, stack, skills), optional `contract:` for real generated
   artifacts, `test:` (compose, profiles, commands, services, checks) and

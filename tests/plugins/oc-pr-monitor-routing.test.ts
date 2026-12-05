@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -65,7 +65,7 @@ function githubResponse(state = "OPEN", unresolvedBody?: string, conclusion = "S
   }
 }
 
-async function setupMonitor(maxRounds = 5, response: () => any = () => githubResponse()) {
+async function setupMonitor(maxRounds = 5, response: () => any = () => githubResponse(), directory = "/worktrees/slice-7-empty-states") {
   mocks.execFile.mockImplementation((_file: string, _args: string[], _opts: any, callback: any) => {
     callback(null, Buffer.from(JSON.stringify(response())), Buffer.from(""))
   })
@@ -75,7 +75,7 @@ async function setupMonitor(maxRounds = 5, response: () => any = () => githubRes
     title: "Empty states",
     labels: ["slice"],
     branch: "slice/7-empty-states",
-    directory: "/worktrees/slice-7-empty-states",
+    directory,
     sessionID: "worker-7",
     coordinatorSessionID: "coordinator",
     state: "building",
@@ -595,5 +595,210 @@ describe("PR monitor coordinator lifecycle", () => {
 
     expect(storage.values.get("watches/7").active).toBe(false)
     expect(mocks.execFile).not.toHaveBeenCalled()
+  })
+
+  describe("optional review gates", () => {
+    const HEAD = "4d8edcc4b27be11e85d077fc61f232046babf1db"
+    const reviewers = [
+      "---",
+      "review:",
+      "  reviewers:",
+      "    coderabbit:",
+      "      kind: threads",
+      '      authors: ["coderabbitai[bot]"]',
+      '      request: "@coderabbitai review"',
+      "      request_after_minutes: 15",
+      "      timeout_hours: 1",
+      "    claude:",
+      "      kind: claude-contract",
+      "      authors: [roborew]",
+      "      timeout_hours: 3",
+      "---",
+      "",
+    ].join("\n")
+    const MINUTE = 60_000
+
+    type PR = { conclusion?: string; reviews?: any[]; comments?: any[]; labels?: string[]; labelEvents?: any[]; threads?: any[] }
+
+    const start = async (agents: string | undefined, maxRounds = 5) => {
+      vi.setSystemTime(new Date("2026-12-05T10:00:00Z"))
+      const createdAt = new Date().toISOString()
+      const pr: PR = {}
+      const response = () => ({
+        data: {
+          repository: {
+            pullRequest: {
+              state: "OPEN",
+              createdAt,
+              reviewThreads: { nodes: pr.threads ?? [] },
+              statusCheckRollup: { contexts: { nodes: [{ name: "ci-ok", conclusion: pr.conclusion ?? "SUCCESS" }, { name: "CodeRabbit", conclusion: "SKIPPED" }] } },
+              reviews: { nodes: pr.reviews ?? [] },
+              comments: { nodes: pr.comments ?? [] },
+              labels: { nodes: (pr.labels ?? []).map((name) => ({ name })) },
+              labelEvents: { nodes: pr.labelEvents ?? [] },
+            },
+          },
+        },
+      })
+      const worktree = mkdtempSync(join(tmpdir(), "worktree-"))
+      tempDirs.push(worktree)
+      if (agents !== undefined) writeFileSync(join(worktree, "AGENTS.md"), agents)
+      const monitor = await setupMonitor(maxRounds, response, worktree)
+      const posted: string[][] = []
+      mocks.execFile.mockImplementation((_file: string, args: string[], _opts: any, callback: any) => {
+        if (args[0] === "pr") posted.push(args)
+        callback(null, Buffer.from(args[0] === "pr" ? "" : JSON.stringify(response())), Buffer.from(""))
+      })
+      const commands: string[] = []
+      mocks.execSync.mockImplementation((command: string) => {
+        commands.push(command)
+        if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
+        return Buffer.from("")
+      })
+      const watch = () => monitor.tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+      await watch()
+      const tick = async (minutes = 0) => {
+        vi.setSystemTime(Date.now() + minutes * MINUTE)
+        await vi.advanceTimersByTimeAsync(1000)
+      }
+      const state = () => monitor.storage.values.get("slices/7").state
+      const prompts = (sessionID: string) => monitor.prompt.mock.calls.filter(([input]) => input.sessionID === sessionID).map(([input]) => input.text as string)
+      const readyComments = () => commands.filter((c) => c.startsWith("gh pr comment 12"))
+      return { ...monitor, pr, posted, commands, watch, tick, state, prompts, readyComments }
+    }
+
+    const comment = (json: any, marker: string) => ({
+      createdAt: new Date().toISOString(),
+      author: { __typename: "User", login: "roborew" },
+      body: `text\n\n\`\`\`json\n${JSON.stringify(json)}\n\`\`\`\n\n<!-- ${marker} -->`,
+    })
+    const review = () => comment(
+      { schema: "claude-review/v1", kind: "review", pr: 12, reviewed_sha: HEAD, verdict: "changes-needed", items: [{ id: "C1", severity: "required", title: "Add the test", problem: "p", fix: "f", done_when: "d" }] },
+      `claude-review v1 kind=review sha=${HEAD}`,
+    )
+    const reply = () => comment(
+      { schema: "claude-review/v1", kind: "response", review_sha: HEAD, head_sha: HEAD, items: [{ id: "C1", status: "fixed", commits: [HEAD] }] },
+      `claude-review v1 kind=response review_sha=${HEAD} head=${HEAD}`,
+    )
+    const verify = () => comment(
+      { schema: "claude-review/v1", kind: "verify", review_sha: HEAD, verified_sha: HEAD, result: "all-verified", items: [{ id: "C1", check: "verified" }] },
+      `claude-review v1 kind=verify review_sha=${HEAD} sha=${HEAD}`,
+    )
+    const botReview = { state: "COMMENTED", author: { __typename: "Bot", login: "coderabbitai" } }
+
+    it.each([
+      ["no AGENTS.md", undefined],
+      ["no review block", "---\napps: {}\n---\n"],
+      ["an invalid review block", "---\nreview:\n  reviewers:\n    x: { kind: nope, authors: [a] }\n---\n"],
+    ])("with %s goes READY exactly as before", async (_label, agents) => {
+      const m = await start(agents)
+      await m.tick()
+      expect(m.state()).toBe("ready")
+      expect(m.readyComments()).toEqual(['gh pr comment 12 --body "READY: all review threads resolved and ci-ok green. The user reviews, tests and merges."'])
+      expect(m.commands.join("\n")).not.toContain("claude")
+      expect(m.posted).toEqual([])
+    })
+
+    it("runs the whole cycle: await reviewer, request once, review, response, verify, READY", async () => {
+      const m = await start(reviewers)
+      m.pr.comments = [{ createdAt: new Date().toISOString(), body: "Review skipped", author: { __typename: "Bot", login: "coderabbitai" } }]
+      await m.tick()
+      expect(m.state()).toBe("in-review")
+      expect(m.posted).toEqual([])
+      await m.tick(15)
+      await m.tick(1)
+      await m.watch()
+      await m.tick()
+      expect(m.posted).toEqual([["pr", "comment", "12", "--body", "@coderabbitai review"]])
+      expect(m.prompt).not.toHaveBeenCalled()
+
+      m.pr.reviews = [botReview]
+      await m.tick()
+      expect(m.state()).toBe("claude-review")
+      expect(m.commands).toContainEqual(expect.stringContaining("gh issue edit 7 --add-label status:claude-review"))
+      expect(m.commands).toContainEqual(expect.stringContaining("gh pr edit 12 --add-label status:claude-review"))
+      expect(m.prompt).not.toHaveBeenCalled()
+      expect(m.readyComments()).toEqual([])
+
+      m.pr.comments = [review()]
+      await m.tick(60)
+      expect(m.state()).toBe("in-review")
+      expect(m.commands).toContainEqual(expect.stringContaining("gh pr edit 12 --remove-label status:claude-review"))
+      expect(m.prompts("worker-7")).toHaveLength(1)
+      expect(m.prompts("worker-7")[0]).toContain("Add the test")
+      expect(m.storage.values.get("watches/7").round).toBe(1)
+      await m.tick(1)
+      expect(m.prompts("worker-7")).toHaveLength(1)
+
+      m.pr.conclusion = "PENDING"
+      m.pr.comments = [...m.pr.comments, reply()]
+      await m.tick(1)
+      expect(m.state()).toBe("in-review")
+      m.pr.conclusion = "SUCCESS"
+      await m.tick(1)
+      expect(m.state()).toBe("claude-review")
+
+      m.pr.comments = [...m.pr.comments, verify()]
+      await m.tick(30)
+      expect(m.state()).toBe("ready")
+      expect(m.readyComments()).toEqual([expect.stringContaining("Claude verification: all verified")])
+      expect(m.prompts("coordinator").at(-1)).toContain("Claude verification: all verified")
+
+      // A later commit goes through the usual loop and never back to Claude.
+      m.commands.length = 0
+      m.pr.conclusion = "PENDING"
+      await m.tick(1)
+      expect(m.state()).toBe("in-review")
+      m.pr.conclusion = "SUCCESS"
+      await m.tick(1)
+      expect(m.state()).toBe("ready")
+      expect(m.commands.join("\n")).not.toContain("--add-label status:claude-review")
+      expect(m.readyComments()).toEqual([expect.stringContaining("Claude verification: all verified")])
+
+      // claude:rereview is the only way back.
+      m.pr.labels = ["claude:rereview"]
+      m.pr.labelEvents = [{ createdAt: new Date(Date.now() + MINUTE).toISOString(), label: { name: "claude:rereview" } }]
+      await m.tick(2)
+      expect(m.state()).toBe("claude-review")
+      expect(m.prompts("coordinator").at(-1)).toContain("claude:rereview")
+    })
+
+    it("names a thread reviewer that timed out, and times out the Claude stage", async () => {
+      const m = await start(reviewers)
+      await m.tick(61)
+      expect(m.state()).toBe("claude-review")
+      await m.tick(179)
+      expect(m.state()).toBe("claude-review")
+      await m.tick(2)
+      expect(m.state()).toBe("ready")
+      expect(m.readyComments()).toEqual([expect.stringContaining("coderabbit did not review within 1 h")])
+      expect(m.readyComments()[0]).toContain("Claude review not received within 3 h")
+      expect(m.prompts("coordinator").at(-1)).toContain("coderabbit did not review within 1 h")
+
+      // Re-watching keeps the completed stage closed.
+      await m.watch()
+      await m.tick(1)
+      expect(m.state()).toBe("ready")
+    })
+
+    it("counts the Claude wake against the round cap", async () => {
+      const m = await start(reviewers, 0)
+      m.pr.reviews = [botReview]
+      m.pr.comments = [review()]
+      await m.tick()
+      expect(m.state()).toBe("blocked")
+      expect(m.prompts("coordinator").at(-1)).toContain("BLOCKED")
+    })
+
+    it("retries a failed Claude wake without spending another round", async () => {
+      const m = await start(reviewers)
+      m.pr.reviews = [botReview]
+      m.pr.comments = [review()]
+      m.prompt.mockRejectedValueOnce(new Error("worker offline"))
+      await m.tick()
+      await m.tick(1)
+      expect(m.prompts("worker-7")).toHaveLength(2)
+      expect(m.storage.values.get("watches/7").round).toBe(1)
+    })
   })
 })

@@ -22,15 +22,69 @@ failed checks (name, log tail URL). For each item, either:
 
 Then go idle again. Never merge; the user merges.
 
+### Claude review items
+
+Only in repos with a `claude-contract` reviewer. A wake may list the Claude
+review's `required` and `recommended` items:
+
+1. Fix every `required` item (commit, push to the slice branch). It may be
+   `deferred` only by opening an issue for it.
+2. Fix each `recommended` item, or mark it `declined` or `deferred` with a
+   one-line reason (`deferred` needs a new issue).
+3. Do not act on `human` or `fyi` items.
+4. When all are handled and pushed, post exactly ONE response comment with
+   `gh pr comment <pr> --body-file <file>`, then go idle. Never edit Claude's
+   comment or post a second response for the same `review_sha`.
+
+The response format (full schema: `docs/plan/claude-review-contract.md` in the
+config repo). The JSON is authoritative; check that it parses before posting,
+use full SHAs, and keep the marker as the last line.
+
+````markdown
+### 🔧 Response to Claude review `4d8edcc` · head now `9f1e2ab`
+| Item | Status | Where |
+|---|---|---|
+| C1 | Fixed | `9f1e2ab` |
+| C3 | Deferred | Operator-only tool; tracked in #140 |
+
+<details><summary>Machine-readable</summary>
+
+```json
+{
+  "schema": "claude-review/v1",
+  "kind": "response",
+  "review_sha": "<reviewed_sha from the review>",
+  "head_sha": "<head sha after fixes>",
+  "items": [
+    { "id": "C1", "status": "fixed", "commits": ["9f1e2ab"], "note": "test_non_granting_statuses_resolve_to_free" },
+    { "id": "C3", "status": "deferred", "issue": 140, "reason": "Operator-only tool; tracked in #140" }
+  ]
+}
+```
+</details>
+
+<!-- claude-review v1 kind=response review_sha=<reviewed_sha> head=<head sha> -->
+````
+
+`status` is `fixed` (needs `commits`), `declined` (needs `reason`; `recommended`
+items only) or `deferred` (needs `issue` and `reason`).
+
 ## Rounds and end states
 
-- Each wake is one round. The cap is 5 rounds — on the 6th the slice becomes
+- Each wake is one round, the Claude wake included. The cap is 5 rounds — on the 6th the slice becomes
   BLOCKED and the monitor posts a summary on the issue.
 - A resolved-to-unresolved thread transition counts as actionable feedback even
   if its text did not change. Coordinator READY delivery, worker wake-up and the
   PR comment are retried independently, so a transient failure does not repeat
   the steps that already succeeded.
-- READY means every review thread is resolved and `ci-ok` passed: the monitor
+- Gates are opt-in per repo (`AGENTS.md` `review.reviewers`). A `threads`
+  reviewer must have submitted a PR review (or timed out) before READY. With a
+  Claude reviewer, resolved threads and a green `ci-ok` lead to
+  `status:claude-review`: go idle and wait. Claude reviews once; after your
+  response it verifies once, and the PR goes to the human whatever the result.
+  `claude:skip` bypasses the stage and only `claude:rereview` restarts it.
+- READY means every review thread is resolved, `ci-ok` passed and any declared
+  gates are through: the monitor
   sets `status:ready`, posts a short PR comment and notifies both the worker and
   central build session. It keeps watching for late feedback until merge.
 - MERGED stops the watch and notifies central build. CLOSED without merge also

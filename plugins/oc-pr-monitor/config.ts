@@ -96,6 +96,24 @@ function scalar(text: string): unknown {
   return unquote(value)
 }
 
+/** Net count of unclosed [ and { on a line, ignoring quoted text. */
+function openBrackets(text: string): number {
+  const bare = text.replace(/"[^"]*"|'[^']*'/g, "")
+  return (bare.match(/[[{]/g)?.length ?? 0) - (bare.match(/[\]}]/g)?.length ?? 0)
+}
+
+/** Join flow collections that wrap over several lines into their first line. */
+function joinFlows(lines: Line[]): Line[] {
+  const joined: Line[] = []
+  let depth = 0
+  for (const line of lines) {
+    if (depth > 0) joined.at(-1)!.text += ` ${line.text}`
+    else joined.push({ ...line })
+    depth = Math.max(0, depth + openBrackets(line.text))
+  }
+  return joined
+}
+
 /** Parse the block of lines indented deeper than `parent`. */
 function block(lines: Line[], from: number, parent: number): { value: unknown; next: number } {
   const first = lines[from]
@@ -104,6 +122,8 @@ function block(lines: Line[], from: number, parent: number): { value: unknown; n
   if (!first || first.indent < parent || (first.indent === parent && !isItem(first))) return { value: "", next: from }
   const indent = first.indent
   let i = from
+  // A flow collection written on the line below its key.
+  if (/^[[{]/.test(first.text)) return { value: scalar(first.text), next: from + 1 }
   if (isItem(first)) {
     const list: unknown[] = []
     while (lines[i] && lines[i]!.indent === indent && isItem(lines[i]!)) list.push(scalar(lines[i++]!.text.slice(1)))
@@ -127,11 +147,12 @@ function block(lines: Line[], from: number, parent: number): { value: unknown; n
 
 /** The value of the top-level `review:` key, or undefined when there is none. */
 function reviewValue(frontMatter: string): unknown {
-  const lines: Line[] = frontMatter
+  const physical: Line[] = frontMatter
     .split(/\r?\n/)
     .map((raw) => stripComment(raw).trimEnd())
     .filter((line) => line.trim() !== "")
     .map((line) => ({ indent: line.length - line.trimStart().length, text: line.trim() }))
+  const lines = joinFlows(physical)
   const start = lines.findIndex((line) => line.indent === 0 && /^review:(\s|$)/.test(line.text))
   if (start === -1) return undefined
   const inline = lines[start]!.text.slice("review:".length).trim()

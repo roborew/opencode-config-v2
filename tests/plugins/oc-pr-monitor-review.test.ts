@@ -134,6 +134,15 @@ describe("review config", () => {
     expect(config.claude).toMatchObject({ authors: ["roborew"], timeoutHours: 6 })
   })
 
+  it("accepts a flow map wrapped over several lines, as formatters write it", () => {
+    const config = parseReviewConfig(
+      frontMatter('review:\n  reviewers:\n    coderabbit:\n      {\n        kind: threads,\n        authors: ["coderabbitai[bot]"],\n        request: "@coderabbitai review",\n      }\n    claude: { kind: claude-contract,\n      authors: [roborew] }'),
+    )
+    expect(config.errors).toEqual([])
+    expect(config.threads[0]).toMatchObject({ name: "coderabbit", request: "@coderabbitai review" })
+    expect(config.claude).toMatchObject({ authors: ["roborew"] })
+  })
+
   it.each([
     ["unknown kind", "    bot: { kind: checks, authors: [a] }"],
     ["empty authors", "    bot: { kind: threads, authors: [] }"],

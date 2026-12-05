@@ -32,7 +32,7 @@ import {
   selectBackend,
 } from "../../plugins/oc-sandbox/lib"
 import sandboxPlugin from "../../plugins/oc-sandbox/index"
-import { writeSandboxRecord } from "../../plugins/shared/sandbox-state"
+import { readSandboxRecord, writeSandboxRecord } from "../../plugins/shared/sandbox-state"
 
 const FRONT_MATTER = `
 apps:
@@ -471,7 +471,7 @@ describe("bootstrap wiring through the plugin (no Docker)", () => {
     return dir
   }
 
-  const setupSandbox = async (worktree: string) => {
+  const setupSandbox = async (worktree: string, options: Record<string, string> = {}) => {
     const tools = new Map<string, any>()
     const values = new Map<string, any>()
     const storage = {
@@ -486,7 +486,7 @@ describe("bootstrap wiring through the plugin (no Docker)", () => {
       })),
     }
     const ctx = {
-      options: {},
+      options,
       location: { directory: worktree },
       storage,
       tool: {
@@ -594,6 +594,60 @@ describe("bootstrap wiring through the plugin (no Docker)", () => {
     const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
     expect(res.content.startsWith("BLOCKED")).toBe(true)
     expect(res.content).toContain("belongs to /some/other/worktree")
+  })
+
+  /** Runs fn with the sidecar variables unset and a sidecar that answers every create with `status`. */
+  const withSidecarRefusing = async (status: number, fn: (calls: string[]) => Promise<void>) => {
+    const calls: string[] = []
+    vi.stubEnv("OC_SANDBOX_URL", "")
+    vi.stubEnv("OC_SANDBOX_TOKEN", "")
+    vi.stubEnv("OC_SANDBOX_BACKEND", "")
+    vi.stubGlobal("fetch", async (url: string, init?: { method?: string }) => {
+      calls.push(`${init?.method ?? "GET"} ${url}`)
+      return new Response("{}", { status: url.endsWith("/v1/health") ? 200 : status })
+    })
+    try {
+      await fn(calls)
+    } finally {
+      vi.unstubAllEnvs()
+      vi.unstubAllGlobals()
+    }
+  }
+
+  const sidecarOptions = { sidecarUrl: "http://sidecar.test", sidecarToken: "t" }
+  const contractFiles = { "compose.yml": "services: {}\n", "AGENTS.md": `---\n${FRONT_MATTER.trim()}\n---\n` }
+  const pendingBox = { id: "s11-abc123", backend: "sysbox" as const, createdAt: 1 }
+
+  it("keeps a pending sysbox record when a retry's create is refused", async () => {
+    const wt = gitWorktree(contractFiles)
+    writeSandboxRecord(wt, "local", { ...pendingBox, worktree: wt })
+    const { tools } = await setupSandbox(wt, sidecarOptions)
+    await withSidecarRefusing(401, async () => {
+      const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
+      expect(res.content).toContain("sidecar refused to create sandbox s11-abc123 (401)")
+    })
+    expect(readSandboxRecord(wt, "local")?.id).toBe("s11-abc123")
+  })
+
+  it("drops the record when a first create is refused, since no box exists", async () => {
+    const wt = gitWorktree(contractFiles)
+    const { tools } = await setupSandbox(wt, sidecarOptions)
+    await withSidecarRefusing(401, async () => {
+      const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
+      expect(res.content).toContain("sidecar refused to create")
+    })
+    expect(readSandboxRecord(wt, "local")).toBeUndefined()
+  })
+
+  it("sandbox_down destroys a recorded box with sidecar credentials from the plugin options", async () => {
+    const wt = gitWorktree(contractFiles)
+    writeSandboxRecord(wt, "local", { ...pendingBox, worktree: wt })
+    const { tools } = await setupSandbox(wt, sidecarOptions)
+    await withSidecarRefusing(200, async (calls) => {
+      const res = await tools.get("down").execute({}, { sessionID: "s1" })
+      expect(res.content).not.toContain("FAILED")
+      expect(calls).toContain("DELETE http://sidecar.test/v1/sandboxes/s11-abc123")
+    })
   })
 
   it("sandbox_test on an unknown service is an actionable BLOCKED, recording nothing", async () => {

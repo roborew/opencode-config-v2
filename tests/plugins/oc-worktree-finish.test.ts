@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs"
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
@@ -142,5 +142,67 @@ describe("slice_finish teardown ordering", () => {
 
     expect(result.content).toContain("finished")
     expect(remove).toHaveBeenCalledWith({ projectID: "project", directory, force: false })
+  })
+
+  /** A slice from before records were mirrored: a compose.yml, no sandbox record. */
+  const legacySlice = (issue: number) => {
+    const canonical = tmp("finish-canonical-")
+    const root = tmp("finish-root-")
+    const directory = join(root, `slice-${issue}-legacy`)
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, "compose.yml"), "services: {}\n")
+    const record: SliceRecord = {
+      issue,
+      title: "Legacy",
+      labels: ["slice"],
+      branch: `slice/${issue}-legacy`,
+      directory,
+      sessionID: `worker-${issue}`,
+      coordinatorSessionID: "coordinator",
+      state: "ready",
+      createdAt: 1,
+    }
+    return { canonical, root, record }
+  }
+
+  const dockerInfo = (answer: () => string) =>
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view")) {
+        return Buffer.from(JSON.stringify({ state: "MERGED", url: "https://github.com/example/app/pull/12" }))
+      }
+      if (command.startsWith("docker info")) return Buffer.from(answer())
+      return Buffer.from("")
+    })
+
+  it("finishes an unrecorded slice when Docker is unreachable, and says cleanup was skipped", async () => {
+    const { canonical, root, record } = legacySlice(9)
+    dockerInfo(() => {
+      throw new Error("Cannot connect to the Docker daemon")
+    })
+    const { tools, remove } = await setup(canonical, root, record)
+    const result = await tools.get("finish").execute({ issue: 9 }, { sessionID: "coordinator" })
+
+    expect(result.content).toContain("finished")
+    expect(result.content).toContain("Docker is unreachable")
+    expect(result.content).not.toContain("sandbox torn down")
+    expect(remove).toHaveBeenCalled()
+  })
+
+  it("still refuses an unrecorded slice when Docker is reachable but teardown fails", async () => {
+    const { canonical, root, record } = legacySlice(10)
+    dockerInfo(() => "29.0.0\n")
+    const bin = tmp("finish-bin-")
+    writeFileSync(join(bin, "docker"), "#!/bin/sh\necho boom >&2\nexit 1\n")
+    chmodSync(join(bin, "docker"), 0o755)
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`)
+    try {
+      const { tools, remove } = await setup(canonical, root, record)
+      const result = await tools.get("finish").execute({ issue: 10 }, { sessionID: "coordinator" })
+
+      expect(result.content).toContain("refused: sandbox teardown failed")
+      expect(remove).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })

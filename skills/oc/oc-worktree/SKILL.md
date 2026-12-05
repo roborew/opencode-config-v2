@@ -48,7 +48,9 @@ One slice = one issue = one worktree off `origin/main` on branch
 - `slice_finish({ issue })` — only after the PR is merged. Refuses dirty or
   unpushed worktrees; tears the sandbox down first and refuses (keeping the
   worktree) if teardown fails; removes the worktree and branch behind the
-  device/inode guard. Run `sandbox_reap` if a worktree was removed before its
+  device/inode guard. The one exception: with no recorded sandbox, no
+  `OC_SANDBOX_BACKEND` override and no reachable Docker daemon, it finishes
+  and says the old containers were not checked — report that to the user. Run `sandbox_reap` if a worktree was removed before its
   sandbox was torn down.
 
 ## Rules

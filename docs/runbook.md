@@ -98,8 +98,11 @@ by the phase table, permissions or command templates.
 - Merged slices: `slice_finish` refuses dirty or unpushed worktrees, tears down
   the sandbox (volumes included) through the same backend-aware path as
   `sandbox_down`, and only then removes the worktree and branch. If teardown
-  fails it refuses and keeps the worktree, so the stack can never be orphaned.
-  Nothing is removed without the PR being merged first.
+  fails it refuses and keeps the worktree, so a recorded stack is never
+  orphaned. With no record, no `OC_SANDBOX_BACKEND` override and no reachable
+  Docker daemon there is nothing to check against: it finishes and says so (use
+  the label cleanup below if that slice may have left containers). Nothing is
+  removed without the PR being merged first.
 - Orphaned sandboxes (a worktree removed before teardown): run `sandbox_reap`
   from any slice session in that repo. It reads the records under the canonical
   `.git/opencode/sandboxes/` and removes only sandboxes whose worktree is gone,

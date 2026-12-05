@@ -275,7 +275,7 @@ export default Plugin.define({
       const choice = pending
         ? pending.backend === "sysbox"
           ? (() => {
-            const sidecar = sidecarFromEnv()
+            const sidecar = sidecarFromEnv(process.env, ctx.options as Record<string, string | undefined>)
             if (!sidecar)
               return {
                 blocked:
@@ -310,11 +310,12 @@ export default Plugin.define({
           body: JSON.stringify({ id, worktree }),
         })
         if (!res.ok && res.status !== 409) {
-          // The sidecar refused to create the box, so nothing exists to tear down;
-          // dropping the record keeps slice_finish from being blocked on a box
-          // that was never created. A 409 means a previous partial start already
-          // created it, so keep the record and continue with the warm-up.
-          removeSandboxRecord(canonical, sliceKey)
+          // A refused first create leaves nothing to tear down, so dropping the
+          // record keeps slice_finish from being blocked on a box that was never
+          // created. On a retry (`pending`) the record may be the only handle to
+          // an existing box, so it stays whatever the refusal says. A 409 means a
+          // previous partial start already created it: continue with the warm-up.
+          if (!pending) removeSandboxRecord(canonical, sliceKey)
           return { ok: false, blocked: `sidecar refused to create sandbox ${id} (${res.status})`, reason: "sidecar-failed" }
         }
       }
@@ -365,7 +366,7 @@ export default Plugin.define({
       const outcome = await destroySandbox(record, {
         cwd: worktree,
         composeFile: parseTestContract(readFrontMatter(worktree)).composeFile,
-        sidecar: state?.sidecar ?? sidecarFromEnv(),
+        sidecar: state?.sidecar ?? sidecarFromEnv(process.env, ctx.options as Record<string, string | undefined>),
       })
       // Fail closed: keep the state so the caller can retry. Reporting a failed
       // teardown as success is how containers become orphaned.
@@ -669,7 +670,7 @@ export default Plugin.define({
             const outcome = await destroySandbox(record, {
               cwd: canonical,
               composeFile: "compose.yml",
-              sidecar: sidecarFromEnv(),
+              sidecar: sidecarFromEnv(process.env, ctx.options as Record<string, string | undefined>),
             })
             if (!outcome.ok) {
               lines.push(`  ${sliceKey}: FAILED — ${outcome.detail}`)

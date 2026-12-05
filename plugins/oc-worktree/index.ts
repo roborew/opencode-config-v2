@@ -14,7 +14,13 @@ import {
   removalGuard,
   slugify,
 } from "./lib"
-import { destroySandbox, explicitTeardownBackend, sandboxId, sidecarFromEnv } from "../oc-sandbox/lib"
+import {
+  destroySandbox,
+  explicitTeardownBackend,
+  localDockerReachable,
+  sandboxId,
+  sidecarFromEnv,
+} from "../oc-sandbox/lib"
 import { readSandboxRecord, removeSandboxRecord } from "../shared/sandbox-state"
 import { listSlices, readSlice, removeSlice, updateSlice } from "../shared/slice-store"
 
@@ -227,7 +233,7 @@ export default Plugin.define({
      * compose.yml is gone orphans every container. A failure is thrown so the
      * caller keeps the worktree and can retry, instead of losing the handle.
      */
-    const teardownSandbox = async (record: SliceRecord): Promise<string> => {
+    const teardownSandbox = async (record: SliceRecord): Promise<{ skipped?: string }> => {
       const sliceKey = String(record.issue)
       const mirrored = readSandboxRecord(canonical, sliceKey)
       const sidecar = sidecarFromEnv()
@@ -246,7 +252,15 @@ export default Plugin.define({
             if (!existsSync(join(record.directory, "compose.yml"))) return undefined
             return { id: sandboxId(sliceKey, record.directory), backend: "docker" as const }
           })()
-      if (!state) return "no sandbox recorded"
+      if (!state) return {}
+      // An unrecorded, unconfigured sandbox is only a guess. Without a Docker
+      // daemon there is nothing to check it against and sandbox_down has no
+      // record to act on, so refusing would block this finish for good.
+      if (!mirrored && !explicit && !localDockerReachable()) {
+        const skipped = `no sandbox was recorded and Docker is unreachable, so any older containers for ${state.id} were not checked`
+        console.error(`[oc-worktree] ${skipped}`)
+        return { skipped }
+      }
 
       const outcome = await destroySandbox(state, {
         cwd: existsSync(record.directory) ? record.directory : canonical,
@@ -255,7 +269,7 @@ export default Plugin.define({
       })
       if (!outcome.ok) throw new Error(outcome.detail)
       removeSandboxRecord(canonical, sliceKey)
-      return outcome.detail
+      return {}
     }
 
     await ctx.tool.transform((editor: any) => {
@@ -960,8 +974,9 @@ export default Plugin.define({
           const guard = removalGuard(worktreeRoot, record.directory)
           if (!guard.ok) return { content: `refused: ${guard.refused}` }
 
+          let teardown: { skipped?: string }
           try {
-            await teardownSandbox(record)
+            teardown = await teardownSandbox(record)
           } catch (error: any) {
             return {
               content:
@@ -988,7 +1003,7 @@ export default Plugin.define({
           }
 
           return {
-            content: `slice #${input.issue} finished: worktree and branch removed, sandbox torn down; issue and PRD closure recorded by status:cleanup-pending`,
+            content: `slice #${input.issue} finished: worktree and branch removed, ${teardown.skipped ?? "sandbox torn down"}; issue and PRD closure recorded by status:cleanup-pending`,
           }
         },
       )

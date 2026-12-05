@@ -78,16 +78,32 @@ export async function selectBackend(
 }
 
 /**
- * The sidecar credentials from the environment.
+ * The configured sidecar credentials, with the same precedence as
+ * `selectBackend`: plugin options first, then the environment.
  *
- * Teardown may run from oc-worktree (removing a worktree) or from a reap after
- * the creating session is gone, so it cannot rely on the oc-sandbox options.
- * The server sets these variables (blueprint §11).
+ * oc-worktree has no oc-sandbox options, so its teardown reads the environment
+ * only. The server sets these variables (blueprint §11).
  */
-export function sidecarFromEnv(env: Record<string, string | undefined> = process.env): Sidecar | undefined {
-  const url = env.OC_SANDBOX_URL
-  const token = env.OC_SANDBOX_TOKEN
+export function sidecarFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  opts: { sidecarUrl?: string; sidecarToken?: string } = {},
+): Sidecar | undefined {
+  const url = opts.sidecarUrl || env.OC_SANDBOX_URL
+  const token = opts.sidecarToken || env.OC_SANDBOX_TOKEN
   return url && token ? { url, token } : undefined
+}
+
+/** Whether a local Docker daemon answers; the CLI alone is not enough. */
+export function localDockerReachable(): boolean {
+  try {
+    const version = execSync("docker info --format {{.ServerVersion}}", {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 10_000,
+    })
+    return String(version).trim() !== ""
+  } catch {
+    return false
+  }
 }
 
 /**

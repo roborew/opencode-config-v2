@@ -119,7 +119,7 @@ describe("PR monitor coordinator lifecycle", () => {
 
   it("keeps watching after READY, resumes for late feedback, and reports MERGED", async () => {
     let response = githubResponse()
-    const { tools, storage, prompt } = await setupMonitor(5, () => response)
+    const { tools, storage, prompt, canonical } = await setupMonitor(5, () => response)
     mocks.execSync.mockImplementation((command: string) => {
       if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
       if (command.includes("gh api graphql")) return Buffer.from(JSON.stringify(response))
@@ -145,6 +145,10 @@ describe("PR monitor coordinator lifecycle", () => {
     // An explicit re-watch after user feedback must replace the live timer's
     // stale READY state, even when CI is already green again.
     prompt.mockClear()
+    updateSlice<SliceRecord>(canonical, 7, (current) => {
+      if (current) current.state = "building" // slice_message
+      return current
+    })
     await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
     await vi.advanceTimersByTimeAsync(1000)
     expect(prompt).toHaveBeenCalledWith(expect.objectContaining({

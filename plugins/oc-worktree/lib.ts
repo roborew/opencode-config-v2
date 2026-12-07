@@ -116,7 +116,22 @@ export function envFilesToCopy(source: string): string[] {
   return readdirSync(source).filter((f) => f.startsWith(".env") && f !== ".env.example")
 }
 
+/**
+ * Which READY announcements oc-pr-monitor has made. Kept in the slice record
+ * because its lock is the only claim shared by every plugin instance.
+ */
+export type ReadyAnnouncement = {
+  pr: number
+  head: string
+  /** counts the times an announced PR stopped being ready */
+  episode: number
+  worker?: boolean
+  comment?: boolean
+  coordinator?: boolean
+}
+
 export type SliceRecord = {
+  announced?: ReadyAnnouncement
   issue: number
   title: string
   labels: string[]

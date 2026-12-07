@@ -278,19 +278,33 @@ export default Plugin.define({
     const forHead = (watch: WatchRecord, known: ReadyAnnouncement | undefined, head: string): ReadyAnnouncement =>
       known?.head === head ? { ...known } : { pr: watch.pr, head, episode: known?.episode ?? 0 }
 
+    /** Changes whenever any instance announces READY or withdraws it. */
+    const ledgerState = (watch: WatchRecord) => JSON.stringify(readSlice<SliceRecord>(canonical, watch.slice)?.announced ?? null)
+
     /** Before announcing, take into account what has demonstrably been sent already. */
-    const reconcileAnnounced = (watch: WatchRecord, snapshot: PRSnapshot) => {
+    const reconcileAnnounced = (watch: WatchRecord, snapshot: PRSnapshot): ReadyAnnouncement => {
       const head = snapshot.head ?? ""
       const posted = readyEpisodes(snapshot)
+      let entry = forHead(watch, undefined, head)
       updateAnnounced(watch, (known) => {
-        const next = forHead(watch, known, head)
+        const next = (entry = forHead(watch, known, head))
         if (!known && posted.length) {
-          // The local record was lost, but the PR shows this head was announced.
-          Object.assign(next, { episode: Math.max(...posted), worker: true, comment: true, coordinator: true })
-          watch.readyWorkerNotified = watch.readyCommentPosted = watch.readyNotified = true
+          // The ledger was lost, but the PR shows this head was announced. A watch
+          // that still remembers this head knows which notices failed; without
+          // that memory, assume they were all sent.
+          const remembered = watch.readyHead === head
+          Object.assign(next, {
+            episode: Math.max(...posted),
+            worker: remembered ? Boolean(watch.readyWorkerNotified) : true,
+            comment: true,
+            coordinator: remembered ? Boolean(watch.readyNotified) : true,
+          })
+          watch.readyWorkerNotified = next.worker
+          watch.readyNotified = next.coordinator
+          watch.readyCommentPosted = true
           watch.readyHead = head
-        } else if (!known && watch.readyHead === undefined) {
-          // A watch from before heads were recorded: trust its flags.
+        } else if (!known && (watch.readyHead === undefined || watch.readyHead === head)) {
+          // No ledger yet (including watches from before heads were recorded): trust the flags.
           Object.assign(next, { worker: watch.readyWorkerNotified, comment: watch.readyCommentPosted, coordinator: watch.readyNotified })
         } else if (posted.includes(next.episode)) {
           next.comment = true
@@ -299,17 +313,21 @@ export default Plugin.define({
         }
         return next
       })
+      return entry
     }
 
-    /** Claim one announcement before sending it; undefined when already claimed. */
-    const claimReady = (watch: WatchRecord, head: string, channel: Channel): ReadyAnnouncement | undefined => {
+    const sameEntry = (a: ReadyAnnouncement, b: ReadyAnnouncement) => a.head === b.head && a.episode === b.episode
+
+    /**
+     * Claim one announcement before sending it; undefined when it is already
+     * claimed, or the ledger has moved on to another head or episode.
+     */
+    const claimReady = (watch: WatchRecord, entry: ReadyAnnouncement, channel: Channel): ReadyAnnouncement | undefined => {
       let claim: ReadyAnnouncement | undefined
       updateAnnounced(watch, (known) => {
-        const next = forHead(watch, known, head)
-        if (next[channel]) return undefined
-        next[channel] = true
-        claim = next
-        return next
+        if (!known || !sameEntry(known, entry) || known[channel]) return undefined
+        claim = { ...known, [channel]: true }
+        return claim
       })
       return claim
     }
@@ -317,11 +335,15 @@ export default Plugin.define({
     /** The send failed: let a later tick claim it again. */
     const releaseReady = (watch: WatchRecord, claim: ReadyAnnouncement, channel: Channel) =>
       updateAnnounced(watch, (known) =>
-        known && known.head === claim.head && known.episode === claim.episode ? { ...known, [channel]: false } : undefined,
+        known && sameEntry(known, claim) ? { ...known, [channel]: false } : undefined,
       )
 
-    /** The PR is no longer ready: the next READY must be announced again. */
-    const resetReady = (watch: WatchRecord) => {
+    /**
+     * The PR is no longer ready: the next READY must be announced again. A poll
+     * passes the ledger it started from, so it cannot withdraw a newer READY.
+     */
+    const resetReady = (watch: WatchRecord, observed?: string) => {
+      if (observed !== undefined && ledgerState(watch) !== observed) return
       watch.readyNotified = false
       watch.readyWorkerNotified = false
       watch.readyCommentPosted = false
@@ -499,6 +521,7 @@ export default Plugin.define({
         return
       }
       await retryPendingLabel(watch)
+      const observed = ledgerState(watch)
       const fetched = await fetchSnapshot(watch)
       if (!isCurrent(watch)) return
       if (!fetched) return
@@ -553,10 +576,14 @@ export default Plugin.define({
         return
       }
 
+      // Another instance announced or withdrew READY while this one was fetching:
+      // this answer may be older than what it acted on. Poll again instead.
+      if (ledgerState(watch) !== observed) return
+
       if (fresh.state === "building") {
         // slice_message owns the worker until it fixes and explicitly re-watches.
         leaveClaudeWait(watch)
-        resetReady(watch)
+        resetReady(watch, observed)
         await save(watch)
         return
       }
@@ -576,6 +603,7 @@ export default Plugin.define({
         await postRequest(watch, reviewer)
         if (!isCurrent(watch)) return
       }
+      if (ledgerState(watch) !== observed) return
       const baseReady = isReady(snapshot) && reviewers.waiting.length === 0
 
       let claude: ClaudeDecision | undefined
@@ -613,7 +641,7 @@ export default Plugin.define({
           watch.claudePhase = claude.phase
         }
         setPRLabel(watch, true)
-        resetReady(watch)
+        resetReady(watch, observed)
         if (wasReady) {
           await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview asked for another Claude review.`)
         }
@@ -629,7 +657,7 @@ export default Plugin.define({
             await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview brought new Claude items, now with the worker.`)
           }
         }
-        resetReady(watch)
+        resetReady(watch, observed)
         const key = claude.key
         if (watch.claudeWakePending !== key) {
           watch.round += 1
@@ -679,8 +707,8 @@ export default Plugin.define({
         watch.pendingWake = undefined
         watch.lastSnapshot = seen
         const head = snapshot.head ?? ""
-        reconcileAnnounced(watch, snapshot)
-        const workerClaim = claimReady(watch, head, "worker")
+        const entry = reconcileAnnounced(watch, snapshot)
+        const workerClaim = claimReady(watch, entry, "worker")
         if (workerClaim) {
           try {
             await ctx.session.prompt({
@@ -701,7 +729,7 @@ export default Plugin.define({
           else await save(watch)
           return
         }
-        const commentClaim = claimReady(watch, head, "comment")
+        const commentClaim = claimReady(watch, entry, "comment")
         if (commentClaim) {
           const comment = gh(`pr comment ${watch.pr} --body "${readyComment(notes, commentClaim)}"`, watch.repoDir)
           if (comment.code === 0) {
@@ -711,7 +739,7 @@ export default Plugin.define({
             releaseReady(watch, commentClaim, "comment")
           }
         }
-        const coordinatorClaim = claimReady(watch, head, "coordinator")
+        const coordinatorClaim = claimReady(watch, entry, "coordinator")
         if (coordinatorClaim) {
           const delivery = await notifyCoordinator(
             watch,
@@ -735,7 +763,7 @@ export default Plugin.define({
       }
 
       leaveClaudeWait(watch)
-      resetReady(watch)
+      resetReady(watch, observed)
       if (fresh.state === "claude-review" && (!await setSliceState(watch, "in-review") || !isCurrent(watch))) return
 
       if (wasReady) {

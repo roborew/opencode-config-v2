@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -36,7 +36,7 @@ async function harness() {
     createdAt: 1,
   })
 
-  const pr = { head: HEAD, conclusion: "SUCCESS", comments: [] as any[] }
+  const pr = { head: HEAD, conclusion: "SUCCESS", comments: [] as any[], reviews: [] as any[] }
   const response = () => ({
     data: {
       viewer: { login: "owner-login" },
@@ -47,6 +47,7 @@ async function harness() {
           reviewThreads: { nodes: [] },
           statusCheckRollup: { contexts: { nodes: [{ name: "ci-ok", conclusion: pr.conclusion }] } },
           comments: { nodes: pr.comments },
+          reviews: { nodes: pr.reviews },
         },
       },
     },
@@ -54,8 +55,16 @@ async function harness() {
   const posted: string[] = []
   const comment = (body: string, login = "owner-login") =>
     ({ createdAt: new Date().toISOString(), body, author: { __typename: "User", login } })
-  mocks.execFile.mockImplementation((_file: string, _args: string[], _opts: any, callback: any) => {
-    callback(null, Buffer.from(JSON.stringify(response())), Buffer.from(""))
+  // `hold("api")` delays the next poll's answer (as it is now); `hold("pr")` the next request comment.
+  let holding: string | undefined
+  let release = () => {}
+  const hold = (kind: "api" | "pr") => void (holding = kind)
+  mocks.execFile.mockImplementation((_file: string, args: string[], _opts: any, callback: any) => {
+    const out = Buffer.from(args[0] === "pr" ? "" : JSON.stringify(response()))
+    const answer = () => callback(null, out, Buffer.from(""))
+    if (holding !== args[0]) return answer()
+    holding = undefined
+    release = answer
   })
   mocks.execSync.mockImplementation((command: string) => {
     if (command.startsWith("gh pr view 12")) {
@@ -105,7 +114,13 @@ async function harness() {
     })
   const state = () => readSlice<SliceRecord>(canonical, 7)!.state
 
-  return { canonical, pr, posted, comment, values, prompt, load, tick, counts, setState, state }
+  const answerHeld = async () => {
+    release()
+    await vi.advanceTimersByTimeAsync(0)
+  }
+  const notices = (text: string) => prompt.mock.calls.filter(([input]) => input.text.includes(text)).length
+
+  return { canonical, pr, posted, comment, values, prompt, load, tick, counts, setState, state, hold, answerHeld, notices }
 }
 
 const once = { comment: 1, worker: 1, coordinator: 1 }
@@ -257,5 +272,74 @@ describe("READY is announced once per head", () => {
     await m.tick()
     await m.tick()
     expect(m.counts()).toEqual(twice)
+  })
+
+  it("ignores a late answer for an older head", async () => {
+    const m = await harness()
+    await (await m.load()).watch()
+    await m.tick(500)
+    await m.load()
+    m.hold("api")
+    await m.tick(500) // the first instance polls the old head
+    m.pr.head = NEXT
+    await m.tick(500) // the second announces the new one
+    await m.answerHeld()
+    await m.tick(3000)
+    expect(m.counts()).toEqual(once)
+    expect(m.posted[0]).toContain(`head=${NEXT}`)
+  })
+
+  it("ignores a late not-ready answer", async () => {
+    const m = await harness()
+    await (await m.load()).watch()
+    await m.tick(500)
+    await m.load()
+    m.pr.conclusion = "PENDING"
+    m.hold("api")
+    await m.tick(500)
+    m.pr.conclusion = "SUCCESS"
+    await m.tick(500)
+    await m.answerHeld()
+    await m.tick(3000)
+    expect(m.counts()).toEqual(once)
+    expect(m.notices("no longer READY")).toBe(0)
+    expect(m.state()).toBe("ready")
+  })
+
+  it("ignores a not-ready result that was overtaken while requesting a review", async () => {
+    const m = await harness()
+    writeFileSync(
+      join(m.canonical, "AGENTS.md"),
+      '---\nreview:\n  reviewers:\n    bot: { kind: threads, authors: [bot], request: "review please", request_after_minutes: 0.001 }\n---\n',
+    )
+    await (await m.load()).watch()
+    await m.tick()
+    m.hold("pr")
+    await m.tick() // still waiting for the reviewer; posting the request hangs
+    await m.load()
+    m.pr.reviews = [{ state: "COMMENTED", author: { __typename: "User", login: "bot" } }]
+    await m.tick()
+    await m.answerHeld()
+    await m.tick(3000)
+    expect(m.counts()).toEqual(once)
+  })
+
+  it("still retries a failed coordinator notice when only the ledger is lost", async () => {
+    const m = await harness()
+    let down = true
+    m.prompt.mockImplementation(async (input: any) => {
+      if (down && input.sessionID === "coordinator") throw new Error("coordinator unavailable")
+    })
+    await (await m.load()).watch()
+    await m.tick()
+    updateSlice<any>(m.canonical, 7, (current) => {
+      delete current.announced
+      return current
+    })
+    down = false
+    m.prompt.mockClear()
+    await m.tick()
+    await m.tick()
+    expect(m.counts()).toEqual({ comment: 1, worker: 0, coordinator: 1 })
   })
 })

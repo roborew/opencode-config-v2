@@ -37,6 +37,9 @@ export type PRSnapshot = {
   checkPage?: { hasNextPage: boolean; endCursor?: string }
   /** set when older comments exist than the ones fetched */
   commentCursor?: string
+  /** the PR head commit, and the login the monitor posts as */
+  head?: string
+  viewer?: string
   createdAt?: string
   reviews?: { author: string; state: string }[]
   comments?: PRComment[]
@@ -133,6 +136,8 @@ export function parsePRGraphql(json: any): PRSnapshot {
   const page = pr?.statusCheckRollup?.contexts?.pageInfo
   const nodes = (connection: any): any[] => (connection?.nodes ?? []).filter(Boolean)
   return {
+    head: pr?.headRefOid ? String(pr.headRefOid) : undefined,
+    viewer: json?.data?.viewer?.login ? String(json.data.viewer.login) : undefined,
     createdAt: pr?.createdAt ? String(pr.createdAt) : undefined,
     commentCursor: pr?.comments?.pageInfo?.hasPreviousPage ? String(pr.comments.pageInfo.startCursor ?? "") || undefined : undefined,
     reviews: nodes(pr?.reviews).map((r) => ({ author: login(r.author), state: String(r.state ?? "") })),
@@ -412,8 +417,26 @@ export function claudeWakeText(slice: number, pr: number, review: ClaudeReview, 
   ].join("\n")
 }
 
-/** The READY PR comment; unchanged when no gate has anything to say. */
-export function readyComment(notes: string[]): string {
+/** The READY PR comment; the hidden marker names the head it was posted for. */
+export function readyComment(notes: string[], posted?: { head: string; episode: number }): string {
   const extra = notes.map((n) => ` ${n}.`).join("")
-  return `READY: all review threads resolved and ci-ok green.${extra} The user reviews, tests and merges.`
+  const marker = posted?.head ? ` <!-- oc-pr-monitor ready head=${posted.head} n=${posted.episode} -->` : ""
+  return `READY: all review threads resolved and ci-ok green.${extra} The user reviews, tests and merges.${marker}`
+}
+
+const READY_MARKER = /<!-- oc-pr-monitor ready head=(\S+) n=(\d+) -->$/
+
+/**
+ * The READY comments the monitor's own account already posted for this head, as
+ * their episode numbers (an episode ends when the PR stops being ready).
+ */
+export function readyEpisodes(snapshot: PRSnapshot): number[] {
+  const account = (name: string) => name.toLowerCase().replace(/\[bot\]$/, "")
+  const { head, viewer } = snapshot
+  if (!head || !viewer) return []
+  return (snapshot.comments ?? [])
+    .filter((c) => account(c.author) === account(viewer))
+    .map((c) => c.body.trimEnd().match(READY_MARKER))
+    .filter((m) => m?.[1] === head)
+    .map((m) => Number(m![2]))
 }

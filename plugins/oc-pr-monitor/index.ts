@@ -9,13 +9,14 @@ import {
   isReady,
   parsePRGraphql,
   readyComment,
+  readyEpisodes,
   threadGate,
   wakeText,
   type ClaudeDecision,
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { statusRemovals, type SliceRecord } from "../oc-worktree/lib"
+import { statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { readSlice, updateSlice } from "../shared/slice-store"
 
@@ -30,6 +31,11 @@ import { readSlice, updateSlice } from "../shared/slice-store"
  * for late feedback until the PR merges or closes. More than maxRounds wakes
  * marks the slice BLOCKED. Watches survive a server restart: they are stored in
  * plugin storage and re-armed on setup.
+ *
+ * The server sets the plugin up once per location, so several instances can
+ * poll the same watch. Each tick therefore reloads the stored watch, and every
+ * READY announcement is claimed in the slice record first: once per head, and
+ * again only after the PR has stopped being ready.
  *
  * Optional per-repo gates (ADR 0018), declared in AGENTS.md `review.reviewers`:
  * READY waits for named thread reviewers, then for one Claude review stage
@@ -68,6 +74,8 @@ type WatchRecord = {
   readyWorkerNotified?: boolean
   readyCommentPosted?: boolean
   readyNotified?: boolean
+  /** the head the READY comment was posted for */
+  readyHead?: string
   retryTerminalNotification?: "blocked" | "closed"
   active: boolean
   // Optional review gates; carried over when the same PR is watched again.
@@ -90,9 +98,11 @@ const CLAUDE_LABEL = "status:claude-review"
 // and humans all produce the same review-thread contract.
 const PR_QUERY = `
 query($owner:String!,$name:String!,$number:Int!,$cursor:String){
+  viewer{login}
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       state
+      headRefOid
       createdAt
       reviews(last:100){nodes{state author{__typename login}}}
       comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
@@ -253,11 +263,74 @@ export default Plugin.define({
       }
     }
 
-    /** Presenting a PR as no longer ready: the next READY must be announced again. */
+    type Channel = "worker" | "comment" | "coordinator"
+
+    /** Change this PR's READY ledger under the slice record's lock. */
+    const updateAnnounced = (watch: WatchRecord, change: (known: ReadyAnnouncement | undefined) => ReadyAnnouncement | undefined) => {
+      updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
+        if (!current) return current
+        const next = change(current.announced?.pr === watch.pr ? current.announced : undefined)
+        if (next) current.announced = next
+        return current
+      })
+    }
+
+    const forHead = (watch: WatchRecord, known: ReadyAnnouncement | undefined, head: string): ReadyAnnouncement =>
+      known?.head === head ? { ...known } : { pr: watch.pr, head, episode: known?.episode ?? 0 }
+
+    /** Before announcing, take into account what has demonstrably been sent already. */
+    const reconcileAnnounced = (watch: WatchRecord, snapshot: PRSnapshot) => {
+      const head = snapshot.head ?? ""
+      const posted = readyEpisodes(snapshot)
+      updateAnnounced(watch, (known) => {
+        const next = forHead(watch, known, head)
+        if (!known && posted.length) {
+          // The local record was lost, but the PR shows this head was announced.
+          Object.assign(next, { episode: Math.max(...posted), worker: true, comment: true, coordinator: true })
+          watch.readyWorkerNotified = watch.readyCommentPosted = watch.readyNotified = true
+          watch.readyHead = head
+        } else if (!known && watch.readyHead === undefined) {
+          // A watch from before heads were recorded: trust its flags.
+          Object.assign(next, { worker: watch.readyWorkerNotified, comment: watch.readyCommentPosted, coordinator: watch.readyNotified })
+        } else if (posted.includes(next.episode)) {
+          next.comment = true
+          watch.readyCommentPosted = true
+          watch.readyHead = head
+        }
+        return next
+      })
+    }
+
+    /** Claim one announcement before sending it; undefined when already claimed. */
+    const claimReady = (watch: WatchRecord, head: string, channel: Channel): ReadyAnnouncement | undefined => {
+      let claim: ReadyAnnouncement | undefined
+      updateAnnounced(watch, (known) => {
+        const next = forHead(watch, known, head)
+        if (next[channel]) return undefined
+        next[channel] = true
+        claim = next
+        return next
+      })
+      return claim
+    }
+
+    /** The send failed: let a later tick claim it again. */
+    const releaseReady = (watch: WatchRecord, claim: ReadyAnnouncement, channel: Channel) =>
+      updateAnnounced(watch, (known) =>
+        known && known.head === claim.head && known.episode === claim.episode ? { ...known, [channel]: false } : undefined,
+      )
+
+    /** The PR is no longer ready: the next READY must be announced again. */
     const resetReady = (watch: WatchRecord) => {
       watch.readyNotified = false
       watch.readyWorkerNotified = false
       watch.readyCommentPosted = false
+      watch.readyHead = undefined
+      updateAnnounced(watch, (known) =>
+        known && (known.worker || known.comment || known.coordinator)
+          ? { pr: known.pr, head: known.head, episode: known.episode + 1 }
+          : undefined,
+      )
     }
 
     const setSliceState = (watch: WatchRecord, state: SliceRecord["state"], resume = false): Promise<boolean> => {
@@ -364,6 +437,19 @@ export default Plugin.define({
       return queued
     }
 
+    /**
+     * Another instance may have advanced, or replaced, this watch since this one
+     * last looked. `active` stays local: it says whether this timer runs.
+     */
+    const reload = async (watch: WatchRecord) => {
+      await watchQueues.get(watch.slice)?.catch(() => undefined)
+      const stored = (await ctx.storage.get(`watches/${watch.slice}`)) as WatchRecord | undefined
+      // A registration in this instance replaces the watch object itself.
+      if (!stored || registrationQueues.has(watch.slice) || !isCurrent(watch)) return
+      for (const key of Object.keys(watch) as (keyof WatchRecord)[]) if (!(key in stored)) delete watch[key]
+      Object.assign(watch, stored, { active: true })
+    }
+
     const stop = async (watch: WatchRecord) => {
       watch.active = false
       if (liveWatches.get(watch.slice) === watch) {
@@ -402,6 +488,8 @@ export default Plugin.define({
     }
 
     const tick = async (watch: WatchRecord) => {
+      if (!isCurrent(watch)) return
+      await reload(watch)
       if (!isCurrent(watch)) return
       const durable = readSlice<SliceRecord>(canonical, watch.slice)
       if (!isCurrent(watch)) return
@@ -468,6 +556,7 @@ export default Plugin.define({
       if (fresh.state === "building") {
         // slice_message owns the worker until it fixes and explicitly re-watches.
         leaveClaudeWait(watch)
+        resetReady(watch)
         await save(watch)
         return
       }
@@ -524,8 +613,8 @@ export default Plugin.define({
           watch.claudePhase = claude.phase
         }
         setPRLabel(watch, true)
+        resetReady(watch)
         if (wasReady) {
-          resetReady(watch)
           await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview asked for another Claude review.`)
         }
         await save(watch)
@@ -537,10 +626,10 @@ export default Plugin.define({
         if (fresh.state !== "in-review") {
           if (!await setSliceState(watch, "in-review") || !isCurrent(watch)) return
           if (wasReady) {
-            resetReady(watch)
             await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview brought new Claude items, now with the worker.`)
           }
         }
+        resetReady(watch)
         const key = claude.key
         if (watch.claudeWakePending !== key) {
           watch.round += 1
@@ -574,9 +663,6 @@ export default Plugin.define({
         const noted = notes.map((n) => ` ${n}.`).join("")
         if (fresh.state !== "ready") {
           console.log(`[oc-pr-monitor] PR #${watch.pr} is READY — status:ready`)
-          watch.readyWorkerNotified = false
-          watch.readyCommentPosted = false
-          watch.readyNotified = false
           if (!await setSliceState(watch, "ready")) {
             const current = readSlice<SliceRecord>(canonical, watch.slice)
             if (!current || current.state === "blocked") {
@@ -592,7 +678,10 @@ export default Plugin.define({
         }
         watch.pendingWake = undefined
         watch.lastSnapshot = seen
-        if (!watch.readyWorkerNotified) {
+        const head = snapshot.head ?? ""
+        reconcileAnnounced(watch, snapshot)
+        const workerClaim = claimReady(watch, head, "worker")
+        if (workerClaim) {
           try {
             await ctx.session.prompt({
               sessionID: watch.sessionID,
@@ -601,6 +690,7 @@ export default Plugin.define({
             })
             watch.readyWorkerNotified = true
           } catch (e: any) {
+            releaseReady(watch, workerClaim, "worker")
             console.error("[oc-pr-monitor] READY worker notify failed:", e?.message ?? e)
           }
         }
@@ -611,15 +701,23 @@ export default Plugin.define({
           else await save(watch)
           return
         }
-        if (!watch.readyCommentPosted) {
-          const comment = gh(`pr comment ${watch.pr} --body "${readyComment(notes)}"`, watch.repoDir)
-          if (comment.code === 0) watch.readyCommentPosted = true
+        const commentClaim = claimReady(watch, head, "comment")
+        if (commentClaim) {
+          const comment = gh(`pr comment ${watch.pr} --body "${readyComment(notes, commentClaim)}"`, watch.repoDir)
+          if (comment.code === 0) {
+            watch.readyCommentPosted = true
+            watch.readyHead = head
+          } else {
+            releaseReady(watch, commentClaim, "comment")
+          }
         }
-        if (!watch.readyNotified) {
+        const coordinatorClaim = claimReady(watch, head, "coordinator")
+        if (coordinatorClaim) {
           const delivery = await notifyCoordinator(
             watch,
             `Slice #${watch.slice} / PR #${watch.pr} is READY for user review and testing${watch.prURL ? `: ${watch.prURL}` : ""}. All review threads are resolved and ci-ok is green.${noted} If the user finds a problem, use slice_message to wake the existing worker; never merge.`,
           )
+          if (delivery !== "delivered") releaseReady(watch, coordinatorClaim, "coordinator")
           if (!isCurrent(watch)) return
           const latest = readSlice<SliceRecord>(canonical, watch.slice)
           if (!latest || latest.state === "blocked") {
@@ -637,10 +735,10 @@ export default Plugin.define({
       }
 
       leaveClaudeWait(watch)
+      resetReady(watch)
       if (fresh.state === "claude-review" && (!await setSliceState(watch, "in-review") || !isCurrent(watch))) return
 
       if (wasReady) {
-        resetReady(watch)
         if (!await setSliceState(watch, "in-review")) {
           await stop(watch)
           return
@@ -785,7 +883,11 @@ export default Plugin.define({
           if (stored?.pr === input.pr) {
             const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled } = stored
             Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled })
+            const { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead } = stored
+            Object.assign(watch, { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead })
           }
+          // Work was handed back to the worker since the last READY.
+          if (sliceRecord.state === "building" || sliceRecord.state === "blocked") resetReady(watch)
           try {
             await save(watch, true)
             if (!await setSliceState(watch, "in-review", true)) throw new Error("slice state update was rejected")

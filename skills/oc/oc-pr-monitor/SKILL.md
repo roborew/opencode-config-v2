@@ -92,6 +92,9 @@ items only) or `deferred` (needs `issue` and `reason`).
   gates are through: the monitor
   sets `status:ready`, posts a short PR comment and notifies both the worker and
   central build session. It keeps watching for late feedback until merge.
+- READY is announced once per PR head. Calling `prmon_watch` again or restarting
+  the server does not repeat it. A new head, or a PR that stops being ready and
+  recovers (including work sent back with `slice_message`), announces once more.
 - MERGED stops the watch and notifies central build. CLOSED without merge also
   stops it and asks the user to decide whether to reopen or close the slice.
 

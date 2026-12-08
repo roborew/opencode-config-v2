@@ -63,6 +63,32 @@ context they work in.
      needs only one section. Mention generated files and their edit restrictions
      only if this repo has them. -->
 
+<!-- Optional: keep this section only when the repo has schema migrations whose
+     revisions form a parent chain (for example Alembic), and replace the
+     commands with the repo's own. repo-setup proposes it; see its
+     "Schema migrations" section.
+
+## Migrations
+
+Parallel slices can each add a migration on the same parent and still pass CI
+on their own branches. The rules:
+
+- Never write or guess a revision ID: create every migration with the tool
+  (`alembic revision`), which generates `YYYYMMDD_HHMMSS_xxxx` (UTC time plus
+  a random suffix). Existing revisions keep their IDs.
+- Before creating a migration, bring the branch up to date with the latest
+  `origin/main` (rebase only a branch that has never been pushed; otherwise
+  merge `origin/main`, never force-push), run `alembic heads`, and set
+  `down_revision` to that single head. Only the first migration, with no
+  history yet, has `down_revision = None`.
+- Before marking a PR ready, and after every rebase or merge of `origin/main`,
+  confirm `alembic heads` shows exactly one head. If main gained a migration
+  since the branch was cut, re-point `down_revision` to the new head and
+  re-run the migration up/down tests.
+- If the repo has the `migrations` CI job, it fails on a duplicate revision ID
+  or a second head on the PR merged with main.
+-->
+
 ## Flag convention
 
 <!-- TODO(repo): this repo's flag convention — flag naming, where flags are

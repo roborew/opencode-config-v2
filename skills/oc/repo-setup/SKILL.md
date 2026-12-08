@@ -82,9 +82,40 @@ Only propose entries for reviewers the user confirms are installed. Show the
 
 The block's shape is shown, commented out, in `templates/repo/AGENTS.md`.
 
+## Schema migrations (optional)
+
+When the repo has a migration tool whose revisions form a parent chain (for
+example Alembic), propose the migration add-on; with none, write nothing.
+Parallel slices otherwise collide: two branches each add a revision on the same
+parent, or hand-number the same ID, and each passes CI on its own. Show each
+change first and apply it only on approval:
+
+- **Generated IDs.** Make the tool generate collision-proof revision IDs by
+  default: the UTC time to the second plus a short random suffix (for example
+  `20261208_021530_a1b2`), with the file name starting with the ID so files sort
+  in creation order. For Alembic: `file_template = %%(rev)s_%%(slug)s` and
+  `revision_environment = true` in `alembic.ini`, and a
+  `process_revision_directives` hook in `env.py` that sets `rev_id`. Never
+  rename or re-ID existing revisions.
+- **CI backstop.** A `migrations` job in `ci.yml`, required through `ci-ok`, that
+  runs on the pull-request merge ref (the PR merged with `main`) and fails when
+  there is more than one head or two files declare the same revision ID, naming
+  both files. Alembic only warns about a duplicate ID, so the check reads the
+  files directly rather than trusting `alembic heads`.
+- **The rule in `AGENTS.md`.** Add the commented "Migrations" section from
+  `templates/repo/AGENTS.md`, filled in with the repo's real commands: bring the
+  branch up to date with `main` (rebase only if never pushed, otherwise merge
+  `origin/main`) and check for a single head before creating a migration; check
+  again before marking the PR ready and after every rebase or merge of
+  `origin/main`, re-pointing the parent if
+  `main` moved; never write or guess an ID.
+
+The build gateway applies the same rule to any slice that adds a migration.
+
 ## What it writes (after approval)
 
 - The optional `review.reviewers` block (see "PR reviewers" above).
+- The optional migration add-on (see "Schema migrations" above).
 - The `AGENTS.md` front matter from blueprint §9.3: `apps:` as logical
   components (kind, stack, skills), optional `contract:` for real generated
   artifacts, `test:` (compose, profiles, commands, services, checks) and

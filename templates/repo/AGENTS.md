@@ -76,14 +76,17 @@ on their own branches. The rules:
 - Never write or guess a revision ID: create every migration with the tool
   (`alembic revision`), which generates `YYYYMMDD_HHMMSS_xxxx` (UTC time plus
   a random suffix). Existing revisions keep their IDs.
-- Before creating a migration, fetch and rebase on the latest `origin/main`,
-  run `alembic heads`, and set `down_revision` to that single head.
-- Before marking a PR ready, and after every rebase, confirm `alembic heads`
-  shows exactly one head. If main gained a migration since the branch was
-  cut, re-point `down_revision` to the new head and re-run the migration
-  up/down tests.
-- The `migrations` CI job fails on a duplicate revision ID or a second head
-  on the PR merged with main.
+- Before creating a migration, bring the branch up to date with the latest
+  `origin/main` (rebase only a branch that has never been pushed; otherwise
+  merge `origin/main`, never force-push), run `alembic heads`, and set
+  `down_revision` to that single head. Only the first migration, with no
+  history yet, has `down_revision = None`.
+- Before marking a PR ready, and after every rebase or merge of `origin/main`,
+  confirm `alembic heads` shows exactly one head. If main gained a migration
+  since the branch was cut, re-point `down_revision` to the new head and
+  re-run the migration up/down tests.
+- If the repo has the `migrations` CI job, it fails on a duplicate revision ID
+  or a second head on the PR merged with main.
 -->
 
 ## Flag convention

@@ -12,11 +12,14 @@ describe("migration revision rule", () => {
   it("the build gateway rebases, checks heads and generates IDs for any migration slice", () => {
     for (const phrase of [
       "Before creating a migration",
-      "rebase on the latest `origin/main`",
+      "bring the branch up to date with the latest `origin/main`",
+      "rebase only a branch that has never been pushed",
+      "merge `origin/main` instead",
+      "first migration",
       "`alembic heads`",
       "Generate every revision ID",
       "never write, reuse, or guess one",
-      "Before marking the PR ready, and again after every rebase",
+      "Before marking the PR ready, and again after every rebase or merge of `origin/main`",
       "exactly one head",
       "re-run the migration up/down tests",
     ]) {

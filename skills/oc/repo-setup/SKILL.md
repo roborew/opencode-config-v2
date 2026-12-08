@@ -103,9 +103,11 @@ change first and apply it only on approval:
   both files. Alembic only warns about a duplicate ID, so the check reads the
   files directly rather than trusting `alembic heads`.
 - **The rule in `AGENTS.md`.** Add the commented "Migrations" section from
-  `templates/repo/AGENTS.md`, filled in with the repo's real commands: rebase on
-  `main` and check for a single head before creating a migration; check again
-  before marking the PR ready and after every rebase, re-pointing the parent if
+  `templates/repo/AGENTS.md`, filled in with the repo's real commands: bring the
+  branch up to date with `main` (rebase only if never pushed, otherwise merge
+  `origin/main`) and check for a single head before creating a migration; check
+  again before marking the PR ready and after every rebase or merge of
+  `origin/main`, re-pointing the parent if
   `main` moved; never write or guess an ID.
 
 The build gateway applies the same rule to any slice that adds a migration.

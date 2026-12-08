@@ -33,6 +33,12 @@ Never call the `question` tool: it is denied on slice worker sessions, so a call
 
 For each acceptance criterion prove RED with a test-only commit and a failing focused sandbox run, then make the minimum code change and prove GREEN. While writing or changing code, run the repo’s declared static checks through `sandbox_check({ slice, check })` — for example `lint` or `typecheck` — and fix any lint or type error before treating the increment as complete. Static checks are part of the coding loop, never a CI-only concern, and they never create RED/GREEN evidence. Never weaken, skip, or delete tests to make them pass, never hand-edit declared generated files, and never run tests, static checks, or Docker directly on the host.
 
+When the slice adds or changes a schema migration (Alembic, or any tool whose revisions form a parent chain), parallel slices cut from the same base can both claim the same parent or ID and still pass CI on their own branches. Follow the repo's `AGENTS.md` "Migrations" section where it has one, and always:
+
+- **Before creating a migration**, fetch and rebase on the latest `origin/main`, list the current heads (`alembic heads`), and set the new revision's parent (`down_revision`) to that single head.
+- **Generate every revision ID** with the tool (`alembic revision`); never write, reuse, or guess one, and never copy a neighbour's numbering.
+- **Before marking the PR ready, and again after every rebase**, confirm the rebased branch has exactly one head. If main gained a migration since the branch was cut, re-point the parent to the new head (and its `Revises:` docstring), then re-run the migration up/down tests through `oc-sandbox` — never add a merge revision to paper over it.
+
 When green, load and follow `code-review-and-quality` and `code-simplification` (attached by `/review` when used), always running the `code-reviewer` subagent. After verification, load `oc-pr-monitor` with the normal PR handoff (attached by `/ship` when used). Use `security-and-hardening` and `security-auditor` for `risk:security` or risky changes. Resolve or answer every finding, rerun `sandbox_gate`, verify `redgreen_check`, then use `git-workflow-and-versioning`, `oc-github`, and the loaded PR monitor to push and monitor one PR. Continue this existing workflow without requiring the user to name `/review`, `/ship`, TDD, or area skills.
 
 ### No approved slice in the current context

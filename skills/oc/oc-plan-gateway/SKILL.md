@@ -34,17 +34,17 @@ Then:
 
 1. After the interview/clarification phase, write the spec to `docs/spec/<slug>.md` (delta specs remain separate and reference the shipped spec) and record decisions under `docs/decisions/**` when needed.
 2. **The file must exist before requesting approval.** Commit the spec on `spec/<slug>` and open its PR. **The spec PR is the review surface and may be opened before approval; agents never merge it.** Present its path, a faithful summary, and any open questions in chat as the review invitation. Do not represent a chat-only draft as a written spec.
-3. Post the approval-request record yourself on the spec PR: a labelled, agent-authored comment naming the spec path and full commit SHA, for example `SPEC-APPROVAL-REQUEST: docs/spec/<slug>.md @ <full commit SHA>`. Use the `SPEC-APPROVAL-REQUEST` label and never include the approval keyword in the request body. This record is never approval evidence.
+3. Post the approval-request record yourself on the spec PR: a labelled, agent-authored comment whose **first line is exactly** `SPEC-APPROVAL-REQUEST: docs/spec/<slug>.md @ <full commit SHA>` (the PR's current head). Use the `SPEC-APPROVAL-REQUEST` label and never include the approval keyword in the request body. This record is never approval evidence. Then tell the user in chat they can approve by replying **approve** (see **Chat approval** below) or by commenting on the PR.
 4. Start the read-only background **Gate watcher** on that PR immediately after posting the request.
-5. When the watcher reports `GATE APPROVAL PRESENT`, read the approval back with read-only GitHub access. It must be an owner-authored comment on that PR containing the gate keyword and the matching current spec commit SHA. The canonical record is:
+5. When the watcher reports `GATE APPROVAL PRESENT`, or a `[oc-plan-approval]` note says the record was posted from chat, read the approval back with read-only GitHub access. It must be an owner-authored comment on that PR containing the gate keyword and the matching current spec commit SHA. The canonical record is:
 
    `SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>`
 
-   Accept any owner-authored comment that contains `SPEC-APPROVED` and the matching full SHA (for example "approved 9fe8d21f"). GitHub's `created_at` on that comment is the authoritative timestamp; the record carries no self-typed timestamp. Reject a missing, stale, superseded, bot-authored, or SHA-mismatched record. Never write, edit, or manufacture this record; a bot/shared-account record is audit evidence only, not proof of human authorship. A chat reply or hedged answer is not approval.
+   Accept any owner-authored comment that contains `SPEC-APPROVED` and the matching full SHA (for example "approved 9fe8d21f"), including one the `oc-plan-approval` plugin posted from the user's chat approval. GitHub's `created_at` on that comment is the authoritative timestamp; the record carries no self-typed timestamp. Reject a missing, stale, superseded, bot-authored, or SHA-mismatched record. Never write, edit, or manufacture this record; a bot/shared-account record is audit evidence only, not proof of human authorship. A chat reply you interpret yourself, or a hedged answer, is not approval: only the plugin turns a chat reply into a record.
 
 6. After the read-back, create the PRD through `oc-github` immediately, linking the approved spec. **The PRD is not a gate** and needs no separate approval to exist. Request any shell approval required by the permission rules. Never hand these steps to Build.
 
-**The spec gate is one approval only:** the single `SPEC-APPROVED` comment on that PR. No chat approval round-trip remains: the spec is committed and its PR opened as the review surface before approval, and only the durable comment lets planning continue.
+**The spec gate is one approval only:** the single `SPEC-APPROVED` comment on that PR, typed by the user or posted by `oc-plan-approval` when the user replies **approve** in chat. The spec is committed and its PR opened as the review surface before approval, and only the durable comment lets planning continue.
 
 Then continue to vertical slicing in this later, post-approval turn. Do not create the slice issues until the separate breakdown gate below passes.
 
@@ -67,9 +67,9 @@ For every slice provide:
 - **Deferred requirements** with a named target issue and target acceptance criterion for each activation/deployment prerequisite.
 
 1. Show the numbered breakdown and canonical SHA-256 digest in chat. Compute the digest from the displayed ordered lines (`number | title | blockers | labels`), not from a later edited summary.
-2. Post the approval-request record yourself on the PRD: the canonical ordered lines and their SHA-256 digest, labelled `BREAKDOWN-APPROVAL-REQUEST` and agent-authored. Never include the approval keyword in the request body. This record is never approval evidence.
+2. Post the approval-request record yourself on the PRD, agent-authored. Its **first line is exactly** `BREAKDOWN-APPROVAL-REQUEST: <sha256> @ <full spec commit SHA>`, followed by the canonical ordered lines in one fenced ```` ```text ```` block. The digest is the SHA-256 hex of those lines joined by `\n` (no trailing newline); `oc-plan-approval` recomputes it and refuses a mismatch. Never include the approval keyword in the request body. This record is never approval evidence. Then tell the user they can reply **approve** in chat.
 3. Start the read-only background **Gate watcher** on the PRD immediately after posting the request.
-4. When the watcher reports `GATE APPROVAL PRESENT`, read the approval back before creating anything. It must be an owner-authored PRD comment containing the gate keyword, the matching digest, and the full spec commit SHA. The canonical record is:
+4. When the watcher reports `GATE APPROVAL PRESENT`, or a `[oc-plan-approval]` note says the record was posted from chat, read the approval back before creating anything. It must be an owner-authored PRD comment containing the gate keyword, the matching digest, and the full spec commit SHA. The canonical record is:
 
    `BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>`
 
@@ -89,7 +89,7 @@ Start this read-only watcher the moment a gate approval is requested, on the spe
 deadline=$((SECONDS + 7200))
 while [ $SECONDS -lt $deadline ]; do
   match=$(gh api "repos/<owner>/<repo>/issues/<N>/comments" \
-    --jq '[.[] | select(.body | test("SPEC-APPROVED|BREAKDOWN-APPROVED"))] | length')
+    --jq '[.[] | select(.body | test("(SPEC|BREAKDOWN)-APPROVED"))] | length')
   [ "$match" -gt 0 ] && { echo "GATE APPROVAL PRESENT"; exit 0; }
   sleep 30
 done
@@ -104,13 +104,22 @@ Rules:
 - **Agent requests do not wake it:** request bodies use the `APPROVAL-REQUEST` label and never contain the approval keyword, so the watcher cannot complete on its own request.
 - **Session-lifetime limitation:** the watcher lives inside the current session. If it expires or the session ends before approval arrives, any later in-chat message re-triggers the read-back; never proceed on an old unverified observation. A server-side webhook is the eventual permanent fix and is out of scope here.
 
+## Chat approval
+
+The user does not have to visit GitHub. When a request is pending and the user replies with a short, unhedged **approve** in this Plan session (optionally naming the gate or number: "approve spec", "approve the PR", "approve PRD", "approve #12"), the `oc-plan-approval` plugin — plugin code acting on the user's own message, not the model — checks the request is current (spec PR head or breakdown digest), posts the canonical record with the user's GitHub login, and appends a `[oc-plan-approval]` note to the message.
+
+- **Posted:** do the mandatory read-back and continue at once; no watcher wait is needed.
+- **NOT recorded:** the note says why (stale request, digest mismatch, several open requests). Tell the user, fix or refresh the request, and ask again. Never treat that reply as approval.
+- **No note:** the reply was not a recognised approval (hedged, conditional, or a change request). Act on what the user said; it is not approval.
+- You can never post or edit an approval record yourself: a policy denies any shell command naming either approval keyword. Read approvals back by listing the issue's comments without naming the keywords in the command.
+
 ## Non-negotiable gates
 
-- **Two mandatory human approvals, each exactly one owner-authored GitHub comment:** the written spec on its PR, then the numbered slice breakdown on the PRD. **Exactly two one-line comments from the user per feature, total.**
-- **The spec gate is collapsed to one approval.** The spec PR is the review surface and may be opened before approval; the single `SPEC-APPROVED` comment on that PR is the approval. No chat approval round-trip remains. The PRD is created immediately after the spec read-back and is not a gate.
+- **Two mandatory human approvals, each exactly one owner-authored GitHub comment:** the written spec on its PR, then the numbered slice breakdown on the PRD. The user gives each one either by replying **approve** in chat (posted by `oc-plan-approval`) or by commenting on GitHub.
+- **The spec gate is collapsed to one approval.** The spec PR is the review surface and may be opened before approval; the single `SPEC-APPROVED` comment on that PR is the approval. The PRD is created immediately after the spec read-back and is not a gate.
 - **The breakdown gate is one approval.** Present the canonical ordered lines and digest, post the labelled request, watch, read back, then create the slice issues immediately in dependency order.
-- **The agent posts every approval request and presentation record.** The user only adds the one-line approval comment, so the user never copies a template.
-- **Agents never author or edit approval records.** They post only labelled, agent-authored approval-request records, which are never approval evidence.
+- **The agent posts every approval request and presentation record.** The user only says approve, so the user never copies a template, hash or SHA.
+- **Agents never author or edit approval records.** They post only labelled, agent-authored approval-request records, which are never approval evidence. Only the user or `oc-plan-approval`, acting on the user's own chat message, creates an approval record.
 - **Read-back verification is mandatory.** Reject a missing, stale, superseded, bot-authored, or digest-mismatched record. Never assume a watcher hit is valid.
 - **No GitHub issues before the relevant approval; no merges, no force-push, and no push to `main`.** The spec branch and its PR are the review surface.
 - Every activation/deployment deferral has a named target issue and acceptance criterion before its source slice can close.

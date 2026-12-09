@@ -178,9 +178,10 @@ describe("collapsed Plan approval gates", () => {
 
   it("collapses the spec gate to one approval and keeps the PRD off the gate list", () => {
     expect(planGateway).toContain("single `SPEC-APPROVED` comment")
-    expect(planGateway).toContain("No chat approval round-trip remains")
+    expect(planGateway).toContain("posted by `oc-plan-approval` when the user replies **approve** in chat")
     expect(planGateway).toContain("**The PRD is not a gate**")
-    expect(planGateway).toContain("Exactly two one-line comments from the user per feature, total")
+    expect(planGateway).toContain("Two mandatory human approvals, each exactly one owner-authored GitHub comment")
+    expect(planGateway).toContain("the user never copies a template, hash or SHA")
     expect(planGateway).toContain("create issues in dependency order")
   })
 

@@ -65,6 +65,8 @@ export interface PlanApprovalGate {
   readonly artifact: "spec PR" | "PRD"
   readonly format: string
   readonly requestLabel: string
+  /** first line of the agent-posted request comment */
+  readonly requestFormat: string
   readonly digest: "sha256" | null
 }
 
@@ -75,6 +77,7 @@ export const PLAN_APPROVAL_GATES: readonly PlanApprovalGate[] = [
     artifact: "spec PR",
     format: "SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>",
     requestLabel: "SPEC-APPROVAL-REQUEST",
+    requestFormat: "SPEC-APPROVAL-REQUEST: <spec path> @ <full commit SHA>",
     digest: null,
   },
   {
@@ -83,6 +86,7 @@ export const PLAN_APPROVAL_GATES: readonly PlanApprovalGate[] = [
     artifact: "PRD",
     format: "BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>",
     requestLabel: "BREAKDOWN-APPROVAL-REQUEST",
+    requestFormat: "BREAKDOWN-APPROVAL-REQUEST: <sha256> @ <full spec commit SHA>",
     digest: "sha256",
   },
 ]
@@ -92,6 +96,18 @@ export const PLAN_APPROVAL_RULES = {
   timestamp: "GitHub created_at",
   rejected: ["missing", "stale", "superseded", "bot-authored", "digest-mismatched"],
   digestSource: "the displayed ordered lines: number | title | blockers | labels",
+  digestEncoding: "SHA-256 hex of the lines joined by \\n, no trailing newline",
+  /**
+   * The user may approve by replying "approve" in a primary Plan session. The
+   * oc-plan-approval plugin (not the model) then verifies the pending request
+   * and posts the record with the user's gh login (ADR 0020).
+   */
+  chatApproval: {
+    plugin: "oc-plan-approval",
+    sessions: "primary Plan sessions only (no parent)",
+    note: "[oc-plan-approval]",
+    lookbackDays: 7,
+  },
   watcher: {
     readOnly: true,
     limitSeconds: 7200,

@@ -165,8 +165,8 @@ Daily use, BLOCKED handling, cleanup and upgrading OpenCode are in
 ## Status
 
 The flow is implemented (tickets 00–08, 11): config skeleton, vendored addy
-skills, the four plugins (`oc-skills`, `oc-sandbox`, `oc-worktree`,
-`oc-pr-monitor`), the five lifecycle commands, and CI config verification plus
+skills, the five plugins (`oc-skills`, `oc-plan-approval`, `oc-sandbox`,
+`oc-worktree`, `oc-pr-monitor`), the five lifecycle commands, and CI config verification plus
 plugin tests. Matt Pocock's promoted production skills are vendored for manual
 use through `/matts-skills`, with `/sync-skills` for stable-release updates; they
 remain outside the Addy lifecycle. Remaining: the opencode-server work (tickets

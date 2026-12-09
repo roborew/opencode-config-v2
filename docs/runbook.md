@@ -131,6 +131,11 @@ by the phase table, permissions or command templates.
 
 ## Cleanup
 
+- **Start with `/cleanup`** in the repo's main checkout (works from the phone
+  too). It reports what finished work left behind — merged slices, other
+  worktrees, sandboxes with no worktree, and old sessions across the server —
+  and removes it only after you confirm in chat. The rest of this section is
+  what it does underneath, and the manual fallback.
 - Merged slices: `slice_finish` stops the worker session, tears down the
   sandbox (volumes included) through the same backend-aware path as
   `sandbox_down`, then refuses dirty or unpushed worktrees (the sandbox is gone

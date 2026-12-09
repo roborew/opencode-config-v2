@@ -22,7 +22,7 @@ import {
   sandboxId,
   sidecarFromEnv,
 } from "../oc-sandbox/lib"
-import { readSandboxRecord, removeSandboxRecord } from "../shared/sandbox-state"
+import { markSandboxTornDown, readSandboxRecord, removeSandboxRecord } from "../shared/sandbox-state"
 import { listSlices, readSlice, removeSlice, updateSlice } from "../shared/slice-store"
 
 /**
@@ -299,6 +299,9 @@ export default Plugin.define({
       })
       if (!outcome.ok) throw new Error(outcome.detail)
       removeSandboxRecord(canonical, sliceKey)
+      // The worktree may be kept (dirty/unpushed refusal): tell oc-sandbox its
+      // warm state for this slice is gone, so the next run starts cold.
+      if (existsSync(record.directory)) markSandboxTornDown(canonical, sliceKey, state.id)
       return {}
     }
 

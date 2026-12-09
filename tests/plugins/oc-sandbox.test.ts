@@ -32,7 +32,7 @@ import {
   selectBackend,
 } from "../../plugins/oc-sandbox/lib"
 import sandboxPlugin from "../../plugins/oc-sandbox/index"
-import { readSandboxRecord, writeSandboxRecord } from "../../plugins/shared/sandbox-state"
+import { markSandboxTornDown, readSandboxRecord, writeSandboxRecord } from "../../plugins/shared/sandbox-state"
 
 const FRONT_MATTER = `
 apps:
@@ -746,6 +746,33 @@ describe("bootstrap wiring through the plugin (no Docker)", () => {
     expect(res.content).toContain("sandbox was already created")
     expect(res.content).not.toContain("RED (bootstrap)")
     expect([...values.keys()].some((key) => key.startsWith("evidence/"))).toBe(false)
+  })
+
+  it("drops warm state that slice_finish tore down, so the retained worktree starts cold", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n", "AGENTS.md": `---\n${FRONT_MATTER.trim()}\n---\n` })
+    const { tools, values } = await setupSandbox(wt)
+    const id = sandboxId("local", wt)
+    values.set("sandboxes/local", { id, backend: "docker", createdAt: Date.now() })
+    markSandboxTornDown(wt, "local", id)
+    // Without the contract the cold path answers "missing", the warm path
+    // "already created" — which one runs shows whether the cache was reused.
+    rmSync(join(wt, "compose.yml"))
+    const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
+    expect(res.content).toContain("no compose.yml")
+    expect(res.content).not.toContain("already created")
+    expect(values.has("sandboxes/local")).toBe(false)
+    expect(existsSync(join(wt, ".git", "opencode", "sandboxes", "local.down"))).toBe(false)
+  })
+
+  it("a tombstone for another sandbox id never drops the current warm state", async () => {
+    const wt = gitWorktree({ "compose.yml": "services: {}\n", "AGENTS.md": `---\n${FRONT_MATTER.trim()}\n---\n` })
+    const { tools, values } = await setupSandbox(wt)
+    values.set("sandboxes/local", { id: sandboxId("local", wt), backend: "docker", createdAt: Date.now() })
+    markSandboxTornDown(wt, "local", "s0-000000")
+    rmSync(join(wt, "compose.yml"))
+    const res = await tools.get("up").execute({ slice: "11" }, { sessionID: "s1" })
+    expect(res.content).toContain("already created")
+    expect(values.has("sandboxes/local")).toBe(true)
   })
 
   it("sandbox_gate never passes vacuously — an emptied contract BLOCKs even with a seeded sandbox", async () => {

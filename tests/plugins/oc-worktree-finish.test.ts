@@ -262,6 +262,8 @@ describe("slice_finish teardown ordering", () => {
       expect(result.content).toContain("sandbox torn down")
       expect(calls(log)).toContain("compose -p s11-abc123")
       expect(existsSync(join(canonical, ".git", "opencode", "sandboxes", "11.json"))).toBe(false)
+      // the kept worktree's oc-sandbox cache is invalidated for the next run
+      expect(readFileSync(join(canonical, ".git", "opencode", "sandboxes", "11.down"), "utf8")).toBe("s11-abc123")
       expect(remove).not.toHaveBeenCalled()
       expect(session.update).not.toHaveBeenCalledWith(expect.objectContaining({ archived: true }))
     } finally {

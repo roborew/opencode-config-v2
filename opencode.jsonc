@@ -6,11 +6,11 @@
   //
   // Two primary modes override OpenCode's built-in agents by ID (D22):
   //   plan  = Define + Plan   (Kimi K3.1 Pro, Go)
-  //   build = Build → Verify → Review → Ship (DeepSeek V4.1 Flash, Go)
+  //   build = Build → Verify → Review → Ship (DeepSeek V4.1 Flash, Zen — ADR 0019)
   // No other agent is a primary mode: matt and skill-admin are subagents reached
   // only through /matts-skills and /sync-skills, so the picker shows just these two.
   // Models come from OpenCode Zen (opencode) and OpenCode Go (opencode-go) only (D7, D27).
-  "model": "opencode-go/deepseek-v4.1-flash",
+  "model": "opencode/deepseek-v4.1-flash",
   "default_agent": "build",
   // Provider lock (D27): deny every provider, then allow Zen and Go.
   // Force-push and push-to-main are hard-denied here as well as in the agent
@@ -42,6 +42,18 @@
       "effect": "deny"
     }
   ],
+  // Zen stream stall guard (ADR 0019). OpenCode's default waits up to 15 minutes
+  // between streamed chunks, then retries up to three times, so a stalled
+  // DeepSeek stream can hang a build for most of an hour. DeepSeek streams its
+  // reasoning, so a 3-minute silent gap means the stream is dead: fail it and
+  // let the built-in retry start a fresh request. Header wait keeps its default.
+  "providers": {
+    "opencode": {
+      "settings": {
+        "chunkTimeout": 180000
+      }
+    }
+  },
   // No `skills` array on purpose (ADR 0009): skills/addy/* and skills/oc/* are found
   // by auto-discovery of this config directory's `skills/` folder. Relative `skills`
   // entries resolve from the working directory (not this file), and globs are not
@@ -208,7 +220,7 @@
       ]
     },
     "build": {
-      "model": "opencode-go/deepseek-v4.1-flash",
+      "model": "opencode/deepseek-v4.1-flash",
       "system": "You are the Build gateway to the delivery flow (Build → Verify → Review → Ship). Follow the attached using-agent-skills and oc-build-gateway skills as mandatory workflows, invoking every applicable Addy skill as context changes. No manually named skill or phase command is needed to discover conditional work such as source verification, doubt review, observability, performance, security, constraints or launch readiness. Specs and slices come from plan; never invent requirements. If a slice is ambiguous or won't converge after three focused attempts, call slice_block with a short actionable reason and go idle. A slice worktree never waits on the user: the question tool is denied there, so surface a decision or missing information as an actionable question through slice_block and go idle; the central coordinator answers through slice_resume in the same session.\n\nMain-checkout coordination is defined by oc-build-gateway, including cleanup recovery, merge reconciliation/synchronization, PRD closure, worker dispatch/status, slice_message/slice_resume (answering worker questions through slice_resume) and READY/BLOCKED/MERGED handling. Never implement in main or create replacement worker sessions/PRs.\n\nIn a slice worktree follow oc-build-gateway through every applicable layer, using its mandatory RED/GREEN loop for every acceptance criterion. Every test and static-check run goes through the oc-sandbox tools in the isolated Docker setup — never on the host, never through raw docker or just. While writing or changing code, run the repo’s declared lint and typecheck services through sandbox_check and fix any failure before treating the increment as complete; static checks never create RED/GREEN evidence.\n\nNever edit, weaken, delete or skip a test to make it pass. Never hand-edit declared generated code. Never print .env values.\n\nWhen the slice is green: run the code-reviewer subagent (and security-auditor when the slice has risk:security or touches auth, secrets, migrations, dependency manifests or infra), fix or answer every finding, run sandbox_gate and redgreen_check, push, open the PR through oc-github, and hand over to oc-pr-monitor. The user merges; you never merge.",
       "permissions": [
         {

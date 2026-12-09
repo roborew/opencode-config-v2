@@ -247,19 +247,26 @@ export default Plugin.define({
     }
 
     /**
-     * Retire the worker session once its worktree is gone. Archived, not
-     * deleted: the transcript stays recoverable (unarchive in the UI) while the
-     * session drops out of the active list. Best effort — a failure never
-     * undoes a finished cleanup; it is reported instead.
+     * Delete the worker session once its worktree is gone. The slice issue and
+     * PR hold the history, so the transcript is not kept: archiving left every
+     * finished worker in clients that list archived sessions. Only called after
+     * the worktree has been removed, never for the session running this call.
+     * Best effort — a failure never undoes a finished cleanup; it is reported.
      */
-    const archiveWorker = async (record: SliceRecord): Promise<string> => {
+    const removeWorker = async (record: SliceRecord, callerSessionID?: string): Promise<string> => {
       if (!record.sessionID) return "no worker session recorded"
+      if (record.sessionID === callerSessionID) return `worker session ${record.sessionID} kept (it ran this finish)`
+      if (existsSync(record.directory)) return `worker session ${record.sessionID} kept (its worktree still exists)`
       try {
-        await ctx.session.update({ sessionID: record.sessionID, archived: true })
-        return `worker session ${record.sessionID} archived`
+        await ctx.session.remove({ sessionID: record.sessionID })
+        return `worker session ${record.sessionID} deleted`
       } catch (error: any) {
-        console.error(`[oc-worktree] could not archive worker ${record.sessionID} of slice #${record.issue}:`, error?.message ?? error)
-        return `worker session ${record.sessionID} could NOT be archived (${error?.message ?? error}) — archive it by hand`
+        // Already gone counts as done; a retry of a half-finished cleanup lands here.
+        if (error?.status === 404 || /not.?found/i.test(String(error?.message ?? ""))) {
+          return `worker session ${record.sessionID} already gone`
+        }
+        console.error(`[oc-worktree] could not delete worker ${record.sessionID} of slice #${record.issue}:`, error?.message ?? error)
+        return `worker session ${record.sessionID} could NOT be deleted (${error?.message ?? error}) — delete it by hand`
       }
     }
 
@@ -958,7 +965,7 @@ export default Plugin.define({
 
       tool(
         "finish",
-        "After the PR is merged: stop the worker, tear down its sandbox, verify the worktree is clean and pushed, remove the worktree and the local branch, then archive the worker session. Refuses to remove dirty or unpushed worktrees (the sandbox is still torn down); the device/inode guard protects the worktree root.",
+        "After the PR is merged: stop the worker, tear down its sandbox, verify the worktree is clean and pushed, remove the worktree and the local branch, then delete the worker session. Refuses to remove dirty or unpushed worktrees (the sandbox is still torn down); the device/inode guard protects the worktree root.",
         { issue: { type: "number" } },
         async (input: { issue: number }, context) => {
           const dir = await sessionDir(context.sessionID)
@@ -970,10 +977,10 @@ export default Plugin.define({
             } catch (error: any) {
               return { content: `refused: the worktree is removed but its sandbox could not be torn down — ${error?.message ?? error}; retry slice_finish (or sandbox_reap) so no containers are left behind` }
             }
-            const archived = await archiveWorker(record)
+            const retired = await removeWorker(record, context.sessionID)
             try {
               removeSlice(canonical, input.issue)
-              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed, the sandbox is gone, ${archived}` }
+              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed, the sandbox is gone, ${retired}` }
             } catch (error: any) {
               return { content: `refused: worktree is removed but the slice record could not be cleaned: ${error?.message ?? error}; retry slice_finish` }
             }
@@ -1032,7 +1039,7 @@ export default Plugin.define({
             if (current) current.cleanupComplete = true
             return current
           })
-          const archived = await archiveWorker(record)
+          const retired = await removeWorker(record, context.sessionID)
           try {
             removeSlice(canonical, input.issue)
           } catch (error: any) {
@@ -1040,7 +1047,7 @@ export default Plugin.define({
           }
 
           return {
-            content: `slice #${input.issue} finished: ${sandboxNote}, worktree and branch removed, ${archived}; issue and PRD closure recorded by status:cleanup-pending`,
+            content: `slice #${input.issue} finished: ${sandboxNote}, worktree and branch removed, ${retired}; issue and PRD closure recorded by status:cleanup-pending`,
           }
         },
       )

@@ -51,7 +51,7 @@ One slice = one issue = one worktree off `origin/main` on branch
   teardown fails), then refuses dirty or unpushed worktrees — the sandbox is
   already gone at that point, the worktree and session are kept — and
   otherwise removes the worktree and branch behind the device/inode guard and
-  archives the worker session (recoverable, not deleted). The one exception: with no recorded sandbox, no
+  deletes the worker session (the issue and PR keep the history; a session whose worktree survived, or that ran the finish, is kept). The one exception: with no recorded sandbox, no
   `OC_SANDBOX_BACKEND` override and no reachable Docker daemon, it finishes
   and says the old containers were not checked — report that to the user. Run `sandbox_reap` if a worktree was removed before its
   sandbox was torn down.

@@ -38,8 +38,8 @@ separately by the test contract in `docs/plan/blueprint.md` (§7.2, §9.2).
 2. `cd ~/.config/opencode && npm install` — installs `@opencode/plugin`, which the
    plugins in `plugins/` resolve at runtime.
 3. `opencode` (2.3.0 pinned) → `/connect` for **OpenCode** (Zen) and **OpenCode Go**, and
-   paste the API keys. In Go's **Settings › Privacy › Regions** choose **Global** —
-   DeepSeek V4.1 Flash needs it.
+   paste the API keys. Add billing credit on Zen: `build` runs DeepSeek V4.1 Flash
+   there, pay-as-you-go (ADR 0019). Go covers planning, exploration, review and titles.
 4. `gh auth login` — the flow creates issues, labels and PRs through `gh`.
 5. Optional: `OC_SANDBOX_BACKEND=docker` forces the local Docker backend (the default
    is auto-detect: sidecar → sysbox, local Docker → docker).

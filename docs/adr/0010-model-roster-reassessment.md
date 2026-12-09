@@ -1,6 +1,6 @@
 # 0010 — Model roster reassessment: Kimi K3.1 Pro plans, flash tiers explore and review
 
-Status: accepted (2026-11-16)
+Status: accepted (2026-11-16); `build` provider amended by [0019](0019-build-on-zen-deepseek.md) (2026-12-09)
 
 ## Context
 

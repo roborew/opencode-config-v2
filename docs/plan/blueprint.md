@@ -93,7 +93,7 @@ The shape below follows the 2.0 [config docs](https://opencode.ai/docs/config/).
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "opencode-go/deepseek-v4.1-flash",
+  "model": "opencode/deepseek-v4.1-flash",
   "default_agent": "build",
 
   // Only OpenCode Go and Zen
@@ -120,7 +120,7 @@ The shape below follows the 2.0 [config docs](https://opencode.ai/docs/config/).
       "permissions": [/* §4.1 */],
     },
     "build": {
-      "model": "opencode-go/deepseek-v4.1-flash",
+      "model": "opencode/deepseek-v4.1-flash",
       "system": "<§4.2>",
       "permissions": [/* §4.2 */],
     },
@@ -157,7 +157,7 @@ Markdown agents in `agents/` accept the same fields as `agents` entries (confirm
 | plan                      | `opencode-go/kimi-k3.1-pro`                                         | $2 / $10 ($0.20 cached read, $2 cached write)                                     |
 | matt, skill-admin         | `opencode-go/kimi-k3.1-pro`                                         | $2 / $10 ($0.20 cached read, $2 cached write)                                     |
 | explore, general          | `opencode-go/glm-5.3-flash`                                         | $0.15 / $0.50 ($0.03 cached read)                                                 |
-| build                     | `opencode-go/deepseek-v4.1-flash`                                   | $0.15/$0.60 off-peak; $0.30/$1.20 peak (01:00–04:00 and 06:00–10:00 UTC, Mon–Fri) |
+| build                     | `opencode/deepseek-v4.1-flash` (Zen)                                | $0.12/$0.48 ($0.0024 cached read; promo 60% off $0.30/$1.20)                      |
 | code-reviewer             | `opencode-go/minimax-m3.1-flash` (alt `opencode-go/kimi-k2.7-code`) | $0.15/$0.60 (alt $0.95/$4)                                                        |
 | security-auditor          | `opencode-go/qwen3.8-max`                                           | $2 / $6                                                                           |
 | UI/vision work (optional) | `opencode/gemini-3.8-flash`                                         | $0.75 / $3.75                                                                     |
@@ -167,10 +167,14 @@ Roster updated 2026-11-16 ([ADR 0010](../adr/0010-model-roster-reassessment.md))
 planning moved from Claude Opus 5.5 (Zen) to Kimi K3.1 Pro, exploration to
 GLM 5.3 Flash, and code review to MiniMax M3.1 Flash. Prices from the
 [Go docs](https://opencode.ai/docs/go/); Go Plus monthly limits: Kimi K3.1 Pro
-$60, GLM 5.3 Flash $180, MiniMax M3.1 Flash $80, Qwen3.8 Max $60, DeepSeek
-V4.1 Flash $200.
+$60, GLM 5.3 Flash $180, MiniMax M3.1 Flash $80, Qwen3.8 Max $60.
+On 2026-12-09 `build` (and the default model) moved from
+`opencode-go/deepseek-v4.1-flash` to Zen after repeated stalls on Go
+([ADR 0019](../adr/0019-build-on-zen-deepseek.md)); Zen is pay-as-you-go, so
+build spend no longer draws on the Go Plus allowance. Zen prices from the
+[Zen docs](https://opencode.ai/docs/zen/).
 
-**Manual setup:** run `/connect` for OpenCode Go and Zen. Then, in Go's **Settings › Privacy › Regions**, choose **Global**; DeepSeek V4.1 Flash needs this ([Go docs](https://opencode.ai/docs/go/)).
+**Manual setup:** run `/connect` for OpenCode Go and Zen, and add billing credit on Zen: `build` runs there pay-as-you-go. Zen hosts DeepSeek in the US and EU, so it needs no region opt-in. Go's **Settings › Privacy › Regions › Global** is only needed if a DeepSeek model is used through Go again ([Go docs](https://opencode.ai/docs/go/)).
 
 ## 4. Agents
 

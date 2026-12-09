@@ -51,15 +51,23 @@ One slice = one issue = one worktree off `origin/main` on branch
   teardown fails), then refuses dirty or unpushed worktrees — the sandbox is
   already gone at that point, the worktree and session are kept — and
   otherwise removes the worktree and branch behind the device/inode guard and
-  archives the worker session (recoverable, not deleted). The one exception: with no recorded sandbox, no
+  deletes the worker session (the issue and PR keep the history; a session whose worktree survived, or that ran the finish, is kept). The one exception: with no recorded sandbox, no
   `OC_SANDBOX_BACKEND` override and no reachable Docker daemon, it finishes
   and says the old containers were not checked — report that to the user. Run `sandbox_reap` if a worktree was removed before its
   sandbox was torn down.
+- `slice_cleanup({ apply?, olderThanDays? })` — the `/cleanup` command. Without
+  `apply` it only reports: merged slices to finish, other worktrees (merged and
+  clean, or holding work, with the reason), sandboxes whose worktree is gone,
+  and sessions to delete server-wide (folder gone, or a main-checkout session
+  idle for `olderThanDays`, default 7; the newest session per checkout,
+  running sessions and live-worktree sessions are kept). Show the report, get
+  the user's yes, then call it with `apply: true`. Merged slices go through
+  `slice_finish`; nothing with uncommitted or unpushed work is touched.
 
 ## Rules
 
-- `slice_start`, `slice_status`, `slice_message`, `slice_sync` and `slice_finish`
-  run from the main checkout only. `slice_block` is the exception: a worker calls
+- `slice_start`, `slice_status`, `slice_message`, `slice_sync`, `slice_finish` and
+  `slice_cleanup` run from the main checkout only. `slice_block` is the exception: a worker calls
   it only for its own slice. Never create worktrees by hand (`git worktree` is
   denied), and never start a slice from inside another slice worktree.
 - A slice worktree never waits on the human. The user-facing `question` tool is

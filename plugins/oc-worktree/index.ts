@@ -19,15 +19,22 @@ import {
   destroySandbox,
   explicitTeardownBackend,
   localDockerReachable,
+  runLocalArgv,
   sandboxId,
   sidecarFromEnv,
 } from "../oc-sandbox/lib"
-import { markSandboxTornDown, readSandboxRecord, removeSandboxRecord } from "../shared/sandbox-state"
+import {
+  listSandboxRecords,
+  markSandboxTornDown,
+  readSandboxRecord,
+  removeSandboxRecord,
+} from "../shared/sandbox-state"
+import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionPrune, summariseDeletions } from "./cleanup"
 import { listSlices, readSlice, removeSlice, updateSlice } from "../shared/slice-store"
 
 /**
  * oc-worktree — namespace "slice": slice_start, slice_status, slice_message,
- * slice_block, slice_sync and slice_finish (blueprint §7.1), plus the custom worktree strategy that gives
+ * slice_block, slice_sync, slice_finish (blueprint §7.1) and slice_cleanup (/cleanup), plus the custom worktree strategy that gives
  * slice worktrees their branch: `git worktree add -b slice/<N>-<slug> <dir>
  * origin/main` (checked out, not detached — the built-in strategy detaches,
  * ADR 0009).
@@ -247,19 +254,26 @@ export default Plugin.define({
     }
 
     /**
-     * Retire the worker session once its worktree is gone. Archived, not
-     * deleted: the transcript stays recoverable (unarchive in the UI) while the
-     * session drops out of the active list. Best effort — a failure never
-     * undoes a finished cleanup; it is reported instead.
+     * Delete the worker session once its worktree is gone. The slice issue and
+     * PR hold the history, so the transcript is not kept: archiving left every
+     * finished worker in clients that list archived sessions. Only called after
+     * the worktree has been removed, never for the session running this call.
+     * Best effort — a failure never undoes a finished cleanup; it is reported.
      */
-    const archiveWorker = async (record: SliceRecord): Promise<string> => {
+    const removeWorker = async (record: SliceRecord, callerSessionID?: string): Promise<string> => {
       if (!record.sessionID) return "no worker session recorded"
+      if (record.sessionID === callerSessionID) return `worker session ${record.sessionID} kept (it ran this finish)`
+      if (existsSync(record.directory)) return `worker session ${record.sessionID} kept (its worktree still exists)`
       try {
-        await ctx.session.update({ sessionID: record.sessionID, archived: true })
-        return `worker session ${record.sessionID} archived`
+        await ctx.session.remove({ sessionID: record.sessionID })
+        return `worker session ${record.sessionID} deleted`
       } catch (error: any) {
-        console.error(`[oc-worktree] could not archive worker ${record.sessionID} of slice #${record.issue}:`, error?.message ?? error)
-        return `worker session ${record.sessionID} could NOT be archived (${error?.message ?? error}) — archive it by hand`
+        // Already gone counts as done; a retry of a half-finished cleanup lands here.
+        if (error?.status === 404 || /not.?found/i.test(String(error?.message ?? ""))) {
+          return `worker session ${record.sessionID} already gone`
+        }
+        console.error(`[oc-worktree] could not delete worker ${record.sessionID} of slice #${record.issue}:`, error?.message ?? error)
+        return `worker session ${record.sessionID} could NOT be deleted (${error?.message ?? error}) — delete it by hand`
       }
     }
 
@@ -305,6 +319,213 @@ export default Plugin.define({
       return {}
     }
 
+    // ---- /cleanup: report first, act only on apply ----
+
+    /** slice_finish's execute, set when the tool is registered below. */
+    let finishSlice: ((input: { issue: number }, context: any) => Promise<{ content: string }>) | undefined
+
+    const prState = (cwd: string, branch: string): string => {
+      const pr = gh(cwd, `pr view ${JSON.stringify(branch)} --json state -q .state`)
+      return pr.code === 0 ? pr.out.trim().toUpperCase() : ""
+    }
+
+    /** A worktree with no slice record: FINISHABLE only when merged, clean and pushed. */
+    const classifyWorktree = (wt: string): { finishable: boolean; branch: string; reason: string } => {
+      const branch = gitIn(wt, "rev-parse --abbrev-ref HEAD").out.trim()
+      if (!branch || branch === "HEAD") return { finishable: false, branch, reason: "detached or unreadable" }
+      const status = gitIn(wt, "status --porcelain")
+      if (status.code !== 0) return { finishable: false, branch, reason: "git status failed" }
+      const dirty = status.out.split("\n").filter(Boolean).length
+      if (dirty) return { finishable: false, branch, reason: `${dirty} uncommitted change(s)` }
+      const remote = gitIn(wt, `ls-remote origin ${JSON.stringify(`refs/heads/${branch}`)}`)
+      const tip = remote.code === 0 ? remote.out.trim().split(/\s+/)[0] : ""
+      if (tip) {
+        const ahead = gitIn(wt, `rev-list --count ${tip}..HEAD`)
+        if (ahead.code !== 0 || ahead.out.trim() !== "0") {
+          return { finishable: false, branch, reason: ahead.code === 0 ? `${ahead.out.trim()} unpushed commit(s)` : "unpushed state unknown" }
+        }
+      } else if (!gitIn(wt, "branch -r --contains HEAD").out.trim()) {
+        return { finishable: false, branch, reason: "commits not on any remote branch" }
+      }
+      const state = prState(wt, branch)
+      if (state !== "MERGED") return { finishable: false, branch, reason: state ? `PR ${state.toLowerCase()}` : "no PR found" }
+      return { finishable: true, branch, reason: "PR merged, clean and pushed" }
+    }
+
+    const listAllSessions = async (): Promise<CleanupSession[]> => {
+      const seen = new Map<string, CleanupSession>()
+      for (const archived of [undefined, false, true]) {
+        let cursor: any = undefined
+        for (let page = 0; page < 1000; page++) {
+          const res: any = await (ctx.session as any).list({ limit: 1000, ...(archived === undefined ? {} : { archived }), ...(cursor ? { cursor } : {}) })
+          for (const s of res?.data ?? []) if (s?.id && !seen.has(s.id)) seen.set(s.id, s)
+          cursor = res?.cursor?.next
+          if (!cursor) break
+        }
+      }
+      return [...seen.values()]
+    }
+
+    const protectedSessions = async (callerSessionID?: string): Promise<Set<string>> => {
+      const ids = new Set<string>()
+      try {
+        const active: any = await (ctx.session as any).active?.()
+        for (const id of Object.keys(active ?? {})) ids.add(id)
+      } catch { }
+      // The caller and its parents (the coordinator running /cleanup).
+      let cur = callerSessionID
+      for (let i = 0; cur && i < 20; i++) {
+        ids.add(cur)
+        try {
+          cur = ((await ctx.session.get({ sessionID: cur as any })) as any)?.parentID ?? undefined
+        } catch {
+          cur = undefined
+        }
+      }
+      for (const s of listSlices<SliceRecord>(canonical)) {
+        if (s.sessionID) ids.add(s.sessionID)
+        if (s.coordinatorSessionID) ids.add(s.coordinatorSessionID)
+      }
+      return ids
+    }
+
+    const runCleanup = async (apply: boolean, olderThanDays: number, callerSessionID?: string): Promise<string> => {
+      const out: string[] = [apply ? "slice_cleanup APPLY" : "slice_cleanup REPORT (nothing changed yet)"]
+      const sidecar = sidecarFromEnv(process.env, ctx.options as Record<string, string | undefined>)
+
+      // 1. Slices with a record: merged ones go through slice_finish.
+      const slices = listSlices<SliceRecord>(canonical)
+      const sliceDirs = new Set(slices.map((s) => s.directory).filter(Boolean))
+      out.push("", `Slices (${slices.length}):`)
+      for (const s of slices) {
+        const merged = s.cleanupComplete || prState(s.directory && existsSync(s.directory) ? s.directory : canonical, s.branch) === "MERGED"
+        if (!merged) {
+          out.push(`  #${s.issue} ${s.branch}: keep (${s.state}, PR not merged)`)
+        } else if (apply) {
+          const r = await finishSlice!({ issue: s.issue }, { sessionID: callerSessionID })
+          out.push(`  #${s.issue}: ${r.content}`)
+        } else {
+          out.push(`  #${s.issue} ${s.branch}: FINISH (PR merged) — removes its worktree, sandbox and session`)
+        }
+      }
+
+      // 2. Worktrees with no slice record (left from before, or an interrupted finish).
+      const loose = listWorktrees(canonical).filter((w) => w.type === "worktree" && !sliceDirs.has(w.directory))
+      out.push("", `Other worktrees (${loose.length}):`)
+      for (const w of loose) {
+        const c = classifyWorktree(w.directory)
+        if (!c.finishable) {
+          out.push(`  ${w.directory} (${c.branch || "?"}): keep — ${c.reason}`)
+          continue
+        }
+        if (!apply) {
+          out.push(`  ${w.directory} (${c.branch}): REMOVE — ${c.reason}`)
+          continue
+        }
+        const guard = removalGuard(worktreeRoot, w.directory)
+        if (!guard.ok) {
+          out.push(`  ${w.directory}: skipped — ${guard.refused}`)
+          continue
+        }
+        let torn = true
+        for (const { sliceKey, record } of listSandboxRecords(canonical).filter((r) => r.record.worktree === w.directory)) {
+          const outcome = await destroySandbox(record, { cwd: w.directory, composeFile: "compose.yml", sidecar })
+          if (!outcome.ok) {
+            out.push(`  ${w.directory}: kept — sandbox ${record.id} teardown failed: ${outcome.detail}`)
+            torn = false
+            break
+          }
+          removeSandboxRecord(canonical, sliceKey)
+        }
+        if (!torn) continue
+        try {
+          await ctx.worktree.remove({ projectID, directory: w.directory, force: false })
+          gitIn(canonical, `branch -d ${JSON.stringify(c.branch)}`)
+          out.push(`  ${w.directory} (${c.branch}): removed`)
+        } catch (error: any) {
+          out.push(`  ${w.directory}: removal failed — ${error?.message ?? error}`)
+        }
+      }
+
+      // 3. Sandboxes whose worktree is gone: recorded ones, then unrecorded
+      //    s<N>-<hash> Compose projects on the Docker host.
+      const recorded = listSandboxRecords(canonical).filter((r) => !existsSync(r.record.worktree))
+      const recordedIDs = new Set(listSandboxRecords(canonical).map((r) => r.record.id))
+      let unrecorded: { id: string; worktree: string; status: string }[] = []
+      if (localDockerReachable()) {
+        const ls = await runLocalArgv(["docker", "compose", "ls", "--all", "--format", "json"], canonical, 60_000)
+        if (ls.exitCode === 0) {
+          try {
+            unrecorded = orphanSandboxes(JSON.parse(ls.output.trim() || "[]") as ComposeProject[]).filter((o) => !recordedIDs.has(o.id))
+          } catch { }
+        }
+      }
+      out.push("", `Sandboxes with no worktree (${recorded.length + unrecorded.length}):`)
+      for (const { sliceKey, record } of recorded) {
+        if (!apply) {
+          out.push(`  ${record.id}: REMOVE (worktree ${record.worktree} is gone)`)
+          continue
+        }
+        const outcome = await destroySandbox(record, { cwd: canonical, composeFile: "compose.yml", sidecar })
+        if (outcome.ok) removeSandboxRecord(canonical, sliceKey)
+        out.push(`  ${record.id}: ${outcome.ok ? "removed" : "FAILED"} — ${outcome.detail}`)
+      }
+      for (const o of unrecorded) {
+        if (!apply) {
+          out.push(`  ${o.id} [${o.status}]: REMOVE (worktree ${o.worktree} is gone)`)
+          continue
+        }
+        const outcome = await destroySandbox({ id: o.id, backend: "docker" }, { cwd: canonical, composeFile: "compose.yml" })
+        out.push(`  ${o.id}: ${outcome.ok ? "removed" : "FAILED"} — ${outcome.detail}`)
+      }
+
+      // 4. Sessions, server-wide, re-read after the steps above.
+      let sessions: CleanupSession[]
+      try {
+        sessions = await listAllSessions()
+      } catch (error: any) {
+        out.push("", `Sessions: could not list sessions (${error?.message ?? error}); nothing deleted`)
+        return out.join("\n")
+      }
+      const plan = planSessionPrune(sessions, {
+        now: Date.now(),
+        olderThanMs: olderThanDays * 86_400_000,
+        protectedIDs: await protectedSessions(callerSessionID),
+      })
+      const subs = plan.delete.reduce((n, d) => n + d.children.length, 0)
+      const k = plan.kept
+      out.push(
+        "",
+        `Sessions: ${plan.delete.length} to delete (+${subs} sub-sessions) of ${sessions.length}; ` +
+        `kept ${k.inWorktree} in live worktrees, ${k.recent} recent, ${k.newest} newest-per-checkout, ${k.protected} running or in use`,
+        ...summariseDeletions(plan.delete),
+      )
+      if (apply) {
+        let deleted = 0
+        const failed: string[] = []
+        for (const d of plan.delete) {
+          try {
+            for (const child of d.children) {
+              try {
+                await ctx.session.remove({ sessionID: child as any })
+              } catch (error: any) {
+                if (!(error?.status === 404 || /not.?found/i.test(String(error?.message ?? "")))) throw error
+              }
+            }
+            await ctx.session.remove({ sessionID: d.id as any })
+            deleted++
+          } catch (error: any) {
+            if (error?.status === 404 || /not.?found/i.test(String(error?.message ?? ""))) deleted++
+            else failed.push(`${d.id} (${error?.message ?? error})`)
+          }
+        }
+        out.push(`  deleted ${deleted} session(s)${failed.length ? `; FAILED: ${failed.join(", ")}` : ""}`)
+      } else if (plan.delete.length || slices.length || loose.length || recorded.length || unrecorded.length) {
+        out.push("", `Ask the user to confirm, then call slice_cleanup with apply: true${olderThanDays !== 7 ? ` and olderThanDays: ${olderThanDays}` : ""}.`)
+      }
+      return out.join("\n")
+    }
+
     await ctx.tool.transform((editor: any) => {
       editor.namespace({ name: "slice", description: "Slice worktrees and sessions (blueprint §7.1)" })
 
@@ -321,6 +542,7 @@ export default Plugin.define({
           options: { namespace: "slice", codemode: true },
           execute,
         })
+        return execute
       }
 
       tool(
@@ -956,9 +1178,9 @@ export default Plugin.define({
         },
       )
 
-      tool(
+      finishSlice = tool(
         "finish",
-        "After the PR is merged: stop the worker, tear down its sandbox, verify the worktree is clean and pushed, remove the worktree and the local branch, then archive the worker session. Refuses to remove dirty or unpushed worktrees (the sandbox is still torn down); the device/inode guard protects the worktree root.",
+        "After the PR is merged: stop the worker, tear down its sandbox, verify the worktree is clean and pushed, remove the worktree and the local branch, then delete the worker session. Refuses to remove dirty or unpushed worktrees (the sandbox is still torn down); the device/inode guard protects the worktree root.",
         { issue: { type: "number" } },
         async (input: { issue: number }, context) => {
           const dir = await sessionDir(context.sessionID)
@@ -970,10 +1192,10 @@ export default Plugin.define({
             } catch (error: any) {
               return { content: `refused: the worktree is removed but its sandbox could not be torn down — ${error?.message ?? error}; retry slice_finish (or sandbox_reap) so no containers are left behind` }
             }
-            const archived = await archiveWorker(record)
+            const retired = await removeWorker(record, context.sessionID)
             try {
               removeSlice(canonical, input.issue)
-              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed, the sandbox is gone, ${archived}` }
+              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed, the sandbox is gone, ${retired}` }
             } catch (error: any) {
               return { content: `refused: worktree is removed but the slice record could not be cleaned: ${error?.message ?? error}; retry slice_finish` }
             }
@@ -1032,7 +1254,7 @@ export default Plugin.define({
             if (current) current.cleanupComplete = true
             return current
           })
-          const archived = await archiveWorker(record)
+          const retired = await removeWorker(record, context.sessionID)
           try {
             removeSlice(canonical, input.issue)
           } catch (error: any) {
@@ -1040,8 +1262,25 @@ export default Plugin.define({
           }
 
           return {
-            content: `slice #${input.issue} finished: ${sandboxNote}, worktree and branch removed, ${archived}; issue and PRD closure recorded by status:cleanup-pending`,
+            content: `slice #${input.issue} finished: ${sandboxNote}, worktree and branch removed, ${retired}; issue and PRD closure recorded by status:cleanup-pending`,
           }
+        },
+      )
+
+      tool(
+        "cleanup",
+        "Tidy up what finished work left behind (the /cleanup command). Without apply it only REPORTS: slices whose PR is merged, other worktrees (merged and clean, or holding work), sandboxes whose worktree is gone, and sessions to delete (folder gone, or a main-checkout session idle for olderThanDays). Show the report to the user and call again with apply: true only after they confirm. Apply finishes merged slices through slice_finish, removes merged clean worktrees, tears down orphaned sandboxes and deletes the listed sessions. Never touches uncommitted or unpushed work, running sessions or the newest session in each checkout.",
+        {
+          apply: { type: "boolean", description: "false (default) reports only; true acts on the report, after the user confirmed" },
+          olderThanDays: { type: "number", description: "main-checkout sessions idle this many days are deleted (default 7)" },
+        },
+        async (input: { apply?: boolean; olderThanDays?: number }, context) => {
+          const dir = await sessionDir(context.sessionID)
+          if (dir !== canonical) {
+            return { content: `BLOCKED: run /cleanup from the main checkout (${canonical}), not from ${dir}` }
+          }
+          const days = Number.isFinite(input.olderThanDays) && (input.olderThanDays as number) >= 0 ? (input.olderThanDays as number) : 7
+          return { content: await runCleanup(Boolean(input.apply), days, context.sessionID) }
         },
       )
     })

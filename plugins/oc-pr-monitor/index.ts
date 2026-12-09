@@ -531,7 +531,7 @@ export default Plugin.define({
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
         const delivery = await notifyCoordinator(
           watch,
-          `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Wait for the user's instruction, then run the main-checkout reconciliation: slice_finish, slice_sync, close the PRD if complete, and start newly unblocked slices.`,
+          `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and archives the worker session, and refuses to remove dirty or unpushed work. Report the result, then wait for the user's instruction before the rest of the reconciliation: slice_sync, closing the PRD if complete, and starting newly unblocked slices.`,
         )
         if (!isCurrent(watch)) return
         if (delivery === "delivered") await stop(watch)

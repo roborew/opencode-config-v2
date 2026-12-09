@@ -28,6 +28,7 @@ import {
 } from "./lib"
 import {
   type SandboxRecord,
+  consumeSandboxTornDown,
   listSandboxRecords,
   readSandboxRecord,
   removeSandboxRecord,
@@ -178,7 +179,14 @@ export default Plugin.define({
     ): Promise<{ ok: true; state: SandboxState } | { ok: false; blocked: string; reason: EnsureReason }> => {
       const sliceKey = sliceKeyOf(worktree)
       const stateKey = `sandboxes/${sliceKey}`
-      const existing = (await ctx.storage.get(stateKey)) as SandboxState | undefined
+      let existing = (await ctx.storage.get(stateKey)) as SandboxState | undefined
+      // slice_finish tears the sandbox down before it checks the worktree, and
+      // keeps a dirty one with its session. Its tombstone says this warm state
+      // now points at a destroyed stack: drop it and start cold.
+      if (existing && consumeSandboxTornDown(canonical, sliceKey, existing.id)) {
+        await ctx.storage.remove(stateKey)
+        existing = undefined
+      }
 
       // Cold and warm paths agree: the current contract is assessed before
       // cached sandbox state is reused, so a contract emptied or removed after

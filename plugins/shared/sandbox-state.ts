@@ -103,3 +103,31 @@ export function listSandboxRecords(canonical: string): { sliceKey: string; recor
   }
   return out.sort((a, b) => a.sliceKey.localeCompare(b.sliceKey))
 }
+
+/**
+ * Tombstone left when a sandbox is torn down by another plugin (slice_finish).
+ * oc-sandbox keeps its warm state in plugin-private storage that oc-worktree
+ * cannot clear, so a retained worktree's next sandbox_* call would otherwise
+ * reuse a cache that points at a destroyed stack. The tombstone names the id
+ * it invalidates, so it can never drop the cache of a newer sandbox.
+ */
+const tombstonePath = (canonical: string, sliceKey: string) => join(storeDir(canonical), `${sliceKey}.down`)
+
+export function markSandboxTornDown(canonical: string, sliceKey: string, id: string): void {
+  mkdirSync(storeDir(canonical), { recursive: true })
+  writeFileSync(tombstonePath(canonical, sliceKey), id)
+}
+
+/** True (and the tombstone is consumed) when `id` was torn down outside oc-sandbox. */
+export function consumeSandboxTornDown(canonical: string, sliceKey: string, id: string): boolean {
+  let marked: string
+  try {
+    marked = readFileSync(tombstonePath(canonical, sliceKey), "utf8").trim()
+  } catch {
+    return false
+  }
+  try {
+    unlinkSync(tombstonePath(canonical, sliceKey))
+  } catch { }
+  return marked === id
+}

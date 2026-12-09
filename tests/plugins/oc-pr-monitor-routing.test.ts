@@ -176,6 +176,10 @@ describe("PR monitor coordinator lifecycle", () => {
       sessionID: "coordinator",
       text: expect.stringContaining("MERGED"),
     }))
+    // Cleanup is not gated on the user: the coordinator finishes the slice now.
+    expect(prompt).toHaveBeenCalledWith(expect.objectContaining({
+      text: expect.stringContaining("Run slice_finish for slice #7 now"),
+    }))
   })
 
   it("reports the round-cap BLOCKED state to the coordinator", async () => {

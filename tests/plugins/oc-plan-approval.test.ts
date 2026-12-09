@@ -111,9 +111,9 @@ describe("requests and pending selection", () => {
   })
 
   it("hashes lines exactly as displayed, trailing spaces included", () => {
-    const lines = ["1 | Title with trailing space  | - | area:web"]
+    const lines = ["1 | Login form | - | area:web  "]
     expect(parseRequest(breakdownRequest(6, lines, breakdownDigest(lines)).body)?.lines).toEqual(lines)
-    expect(breakdownDigest(lines)).not.toBe(breakdownDigest(["1 | Title with trailing space | - | area:web"]))
+    expect(breakdownDigest(lines)).not.toBe(breakdownDigest(["1 | Login form | - | area:web"]))
   })
 
   it("asks the user to name a gate when several are open", () => {

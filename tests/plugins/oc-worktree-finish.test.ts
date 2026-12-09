@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
@@ -53,7 +53,7 @@ afterAll(() => {
 async function setup(canonical: string, worktreeRoot: string, record: SliceRecord) {
   const tools = new Map<string, any>()
   writeSlice(canonical, record)
-  const remove = vi.fn(async () => undefined)
+  const remove = vi.fn(async (_input: any): Promise<void> => undefined)
   const ctx = {
     options: { worktreeRoot },
     location: { directory: canonical, project: { id: "project", canonical } },
@@ -75,12 +75,12 @@ async function setup(canonical: string, worktreeRoot: string, record: SliceRecor
       prompt: vi.fn(async () => undefined),
       create: vi.fn(async () => ({ id: "recovered" })),
       command: vi.fn(async () => undefined),
-      update: vi.fn(async () => undefined),
-      interrupt: vi.fn(async () => ({ interrupted: false })),
+      update: vi.fn(async (_input: any): Promise<void> => undefined),
+      interrupt: vi.fn(async (_input: any) => ({ interrupted: false })),
     },
   }
   await worktreePlugin.setup(ctx as any)
-  return { tools, remove }
+  return { tools, remove, session: ctx.session }
 }
 
 describe("slice_finish teardown ordering", () => {
@@ -201,6 +201,129 @@ describe("slice_finish teardown ordering", () => {
 
       expect(result.content).toContain("refused: sandbox teardown failed")
       expect(remove).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  /** A merged slice with a recorded docker sandbox and a docker CLI that logs every call. */
+  const recordedDockerSlice = (issue: number) => {
+    const canonical = tmp("finish-canonical-")
+    const root = tmp("finish-root-")
+    const directory = join(root, `slice-${issue}-recorded`)
+    mkdirSync(directory, { recursive: true })
+    const bin = tmp("finish-bin-")
+    const log = join(bin, "calls.log")
+    writeFileSync(join(bin, "docker"), `#!/bin/sh\necho "$@" >> ${log}\nexit 0\n`)
+    chmodSync(join(bin, "docker"), 0o755)
+    writeSandboxRecord(canonical, String(issue), {
+      id: `s${issue}-abc123`,
+      backend: "docker",
+      worktree: directory,
+      createdAt: 1,
+    })
+    const record: SliceRecord = {
+      issue,
+      title: "Recorded",
+      labels: ["slice"],
+      branch: `slice/${issue}-recorded`,
+      directory,
+      sessionID: `worker-${issue}`,
+      coordinatorSessionID: "coordinator",
+      state: "ready",
+      createdAt: 1,
+    }
+    return { canonical, root, record, bin, log }
+  }
+
+  const calls = (log: string) => {
+    try {
+      return readFileSync(log, "utf8")
+    } catch {
+      return ""
+    }
+  }
+
+  it("tears the sandbox down even when the worktree is dirty, and keeps the worktree and session", async () => {
+    const { canonical, root, record, bin, log } = recordedDockerSlice(11)
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view")) {
+        return Buffer.from(JSON.stringify({ state: "MERGED", url: "https://github.com/example/app/pull/12" }))
+      }
+      if (command.includes("status --porcelain")) return Buffer.from("?? coverage/\n")
+      return Buffer.from("")
+    })
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`)
+    try {
+      const { tools, remove, session } = await setup(canonical, root, record)
+      const result = await tools.get("finish").execute({ issue: 11 }, { sessionID: "coordinator" })
+
+      expect(result.content).toContain("is dirty")
+      expect(result.content).toContain("sandbox torn down")
+      expect(calls(log)).toContain("compose -p s11-abc123")
+      expect(existsSync(join(canonical, ".git", "opencode", "sandboxes", "11.json"))).toBe(false)
+      expect(remove).not.toHaveBeenCalled()
+      expect(session.update).not.toHaveBeenCalledWith(expect.objectContaining({ archived: true }))
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it("stops the worker, tears down, removes the worktree and archives the session, in that order", async () => {
+    const { canonical, root, record, bin, log } = recordedDockerSlice(12)
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`)
+    try {
+      const { tools, remove, session } = await setup(canonical, root, record)
+      const order: string[] = []
+      session.interrupt.mockImplementation(async () => {
+        order.push(`interrupt (sandbox calls so far: ${calls(log).length})`)
+        return { interrupted: true }
+      })
+      remove.mockImplementation(async () => {
+        order.push("remove worktree")
+      })
+      session.update.mockImplementation(async (input: any) => {
+        if (input.archived) order.push(`archive ${input.sessionID}`)
+      })
+      const result = await tools.get("finish").execute({ issue: 12 }, { sessionID: "coordinator" })
+
+      expect(result.content).toContain("finished")
+      expect(result.content).toContain("worker session worker-12 archived")
+      expect(session.interrupt).toHaveBeenCalledWith({ sessionID: "worker-12", resume: false })
+      expect(order).toEqual(["interrupt (sandbox calls so far: 0)", "remove worktree", "archive worker-12"])
+      expect(calls(log)).toContain("compose -p s12-abc123")
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it("never interrupts or archives the session that runs slice_finish", async () => {
+    const { canonical, root, record, bin } = recordedDockerSlice(13)
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`)
+    try {
+      const { tools, session } = await setup(canonical, root, record)
+      const result = await tools.get("finish").execute({ issue: 13 }, { sessionID: "worker-13" })
+
+      expect(result.content).toContain("finished")
+      expect(session.interrupt).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it("reports, but is not blocked by, a session that cannot be archived", async () => {
+    const { canonical, root, record, bin } = recordedDockerSlice(14)
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`)
+    try {
+      const { tools, remove, session } = await setup(canonical, root, record)
+      session.update.mockImplementation(async (input: any) => {
+        if (input.archived) throw new Error("session not found")
+      })
+      const result = await tools.get("finish").execute({ issue: 14 }, { sessionID: "coordinator" })
+
+      expect(result.content).toContain("finished")
+      expect(result.content).toContain("could NOT be archived")
+      expect(remove).toHaveBeenCalled()
     } finally {
       vi.unstubAllEnvs()
     }

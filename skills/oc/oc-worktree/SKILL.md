@@ -45,10 +45,13 @@ One slice = one issue = one worktree off `origin/main` on branch
   work. READY and BLOCKED slices are excluded. Conflicts come back as BLOCKED
   and are never forced. When the merge changes an in-review branch, the worker is
   woken to verify and push it, and READY stays deferred until the push lands.
-- `slice_finish({ issue })` — only after the PR is merged. Refuses dirty or
-  unpushed worktrees; tears the sandbox down first and refuses (keeping the
-  worktree) if teardown fails; removes the worktree and branch behind the
-  device/inode guard. The one exception: with no recorded sandbox, no
+- `slice_finish({ issue })` — only after the PR is merged, and as soon as the
+  merge is reported (no need to wait for the user). In order: stops the worker
+  session, tears the sandbox down (refusing, and keeping the worktree, if
+  teardown fails), then refuses dirty or unpushed worktrees — the sandbox is
+  already gone at that point, the worktree and session are kept — and
+  otherwise removes the worktree and branch behind the device/inode guard and
+  archives the worker session (recoverable, not deleted). The one exception: with no recorded sandbox, no
   `OC_SANDBOX_BACKEND` override and no reachable Docker daemon, it finishes
   and says the old containers were not checked — report that to the user. Run `sandbox_reap` if a worktree was removed before its
   sandbox was torn down.

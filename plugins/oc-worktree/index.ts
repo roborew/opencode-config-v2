@@ -231,6 +231,38 @@ export default Plugin.define({
      * compose.yml is gone orphans every container. A failure is thrown so the
      * caller keeps the worktree and can retry, instead of losing the handle.
      */
+    /**
+     * Stop the worker before its sandbox goes: an idle worker that is woken
+     * (late feedback, a queued prompt) would otherwise re-create the sandbox
+     * through sandbox_* while the coordinator is removing it. Best effort.
+     */
+    const stopWorker = async (record: SliceRecord, callerSessionID?: string): Promise<void> => {
+      // Never interrupt the session running this tool call.
+      if (!record.sessionID || record.sessionID === callerSessionID) return
+      try {
+        await ctx.session.interrupt({ sessionID: record.sessionID, resume: false })
+      } catch (error: any) {
+        console.error(`[oc-worktree] could not interrupt worker ${record.sessionID} of slice #${record.issue}:`, error?.message ?? error)
+      }
+    }
+
+    /**
+     * Retire the worker session once its worktree is gone. Archived, not
+     * deleted: the transcript stays recoverable (unarchive in the UI) while the
+     * session drops out of the active list. Best effort — a failure never
+     * undoes a finished cleanup; it is reported instead.
+     */
+    const archiveWorker = async (record: SliceRecord): Promise<string> => {
+      if (!record.sessionID) return "no worker session recorded"
+      try {
+        await ctx.session.update({ sessionID: record.sessionID, archived: true })
+        return `worker session ${record.sessionID} archived`
+      } catch (error: any) {
+        console.error(`[oc-worktree] could not archive worker ${record.sessionID} of slice #${record.issue}:`, error?.message ?? error)
+        return `worker session ${record.sessionID} could NOT be archived (${error?.message ?? error}) — archive it by hand`
+      }
+    }
+
     const teardownSandbox = async (record: SliceRecord): Promise<{ skipped?: string }> => {
       const sliceKey = String(record.issue)
       const mirrored = readSandboxRecord(canonical, sliceKey)
@@ -923,7 +955,7 @@ export default Plugin.define({
 
       tool(
         "finish",
-        "After the user merges the PR: verify the worktree is clean and pushed, tear down its sandbox, remove the worktree and the local branch. Refuses dirty or unpushed worktrees; the device/inode guard protects the worktree root.",
+        "After the PR is merged: stop the worker, tear down its sandbox, verify the worktree is clean and pushed, remove the worktree and the local branch, then archive the worker session. Refuses to remove dirty or unpushed worktrees (the sandbox is still torn down); the device/inode guard protects the worktree root.",
         { issue: { type: "number" } },
         async (input: { issue: number }, context) => {
           const dir = await sessionDir(context.sessionID)
@@ -935,9 +967,10 @@ export default Plugin.define({
             } catch (error: any) {
               return { content: `refused: the worktree is removed but its sandbox could not be torn down — ${error?.message ?? error}; retry slice_finish (or sandbox_reap) so no containers are left behind` }
             }
+            const archived = await archiveWorker(record)
             try {
               removeSlice(canonical, input.issue)
-              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed and the sandbox is gone` }
+              return { content: `slice #${input.issue} record cleanup completed; worktree was already removed, the sandbox is gone, ${archived}` }
             } catch (error: any) {
               return { content: `refused: worktree is removed but the slice record could not be cleaned: ${error?.message ?? error}; retry slice_finish` }
             }
@@ -953,19 +986,13 @@ export default Plugin.define({
             return { content: `refused: the merge is verified but status:cleanup-pending could not be set; slice record retained for retry` }
           }
 
-          const status = gitIn(record.directory, "status --porcelain")
-          if (status.out.trim()) {
-            return { content: `refused: worktree ${record.directory} is dirty — commit or stash first (unpushed work is never lost)` }
-          }
-          gitIn(record.directory, `fetch origin ${JSON.stringify(record.branch)}`)
-          const unpushed = gitIn(record.directory, `log origin/${record.branch}..HEAD --oneline`)
-          if (unpushed.out.trim()) {
-            return { content: `refused: ${record.directory} has unpushed commits (${unpushed.out.trim().split("\n").length})` }
-          }
-
-          const guard = removalGuard(worktreeRoot, record.directory)
-          if (!guard.ok) return { content: `refused: ${guard.refused}` }
-
+          // The PR is merged, so the sandbox holds nothing the user still needs:
+          // it is rebuilt from the worktree and its volumes are test state. Tear
+          // it down first, before the dirty/unpushed checks — those protect the
+          // worktree, and when they refuse (a stray generated file is enough)
+          // they must not keep a whole Compose stack running until someone
+          // notices. Stop the worker first so it cannot re-create the sandbox.
+          await stopWorker(record, context.sessionID)
           let teardown: { skipped?: string }
           try {
             teardown = await teardownSandbox(record)
@@ -976,6 +1003,20 @@ export default Plugin.define({
                 `The worktree is kept so the sandbox can be retried: run sandbox_down in the slice, then slice_finish.`,
             }
           }
+          const sandboxNote = teardown.skipped ?? "sandbox torn down"
+
+          const status = gitIn(record.directory, "status --porcelain")
+          if (status.out.trim()) {
+            return { content: `refused: worktree ${record.directory} is dirty — commit or stash first (unpushed work is never lost); ${sandboxNote}, worktree and session kept` }
+          }
+          gitIn(record.directory, `fetch origin ${JSON.stringify(record.branch)}`)
+          const unpushed = gitIn(record.directory, `log origin/${record.branch}..HEAD --oneline`)
+          if (unpushed.out.trim()) {
+            return { content: `refused: ${record.directory} has unpushed commits (${unpushed.out.trim().split("\n").length}); ${sandboxNote}, worktree and session kept` }
+          }
+
+          const guard = removalGuard(worktreeRoot, record.directory)
+          if (!guard.ok) return { content: `refused: ${guard.refused}; ${sandboxNote}` }
 
           try {
             await ctx.worktree.remove({ projectID, directory: record.directory, force: false })
@@ -988,6 +1029,7 @@ export default Plugin.define({
             if (current) current.cleanupComplete = true
             return current
           })
+          const archived = await archiveWorker(record)
           try {
             removeSlice(canonical, input.issue)
           } catch (error: any) {
@@ -995,7 +1037,7 @@ export default Plugin.define({
           }
 
           return {
-            content: `slice #${input.issue} finished: worktree and branch removed, ${teardown.skipped ?? "sandbox torn down"}; issue and PRD closure recorded by status:cleanup-pending`,
+            content: `slice #${input.issue} finished: ${sandboxNote}, worktree and branch removed, ${archived}; issue and PRD closure recorded by status:cleanup-pending`,
           }
         },
       )

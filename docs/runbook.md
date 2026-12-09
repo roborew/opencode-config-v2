@@ -53,8 +53,11 @@ between worktrees.
    monitor, and reports READY again. Do not create a replacement worktree,
    session or PR.
 7. **If the PR is acceptable, merge it in GitHub.** Agents never merge.
-8. **Tell central build "I merged #N"** (or run `/build` again). Build verifies
-   the merge, calls `slice_finish`, confirms the `Closes #N` issue is closed,
+8. **Central build cleans up on its own.** The PR monitor tells it the PR is
+   MERGED and it calls `slice_finish` straight away: worker stopped, sandbox
+   torn down, worktree and branch removed, worker session archived. Then tell
+   central build "I merged #N" (or run `/build` again) for the rest: it
+   verifies the merge, confirms the `Closes #N` issue is closed,
    retries any pending `slice_sync`, closes every affected PRD whose last slice
    has merged, then starts newly unblocked slices and reports `slice_status`. If
    cleanup is refused, the dirty worktree and edits are retained and reported.
@@ -128,9 +131,11 @@ by the phase table, permissions or command templates.
 
 ## Cleanup
 
-- Merged slices: `slice_finish` refuses dirty or unpushed worktrees, tears down
-  the sandbox (volumes included) through the same backend-aware path as
-  `sandbox_down`, and only then removes the worktree and branch. If teardown
+- Merged slices: `slice_finish` stops the worker session, tears down the
+  sandbox (volumes included) through the same backend-aware path as
+  `sandbox_down`, then refuses dirty or unpushed worktrees (the sandbox is gone
+  by then; worktree and session are kept), and otherwise removes the worktree
+  and branch and archives the worker session. If teardown
   fails it refuses and keeps the worktree, so a recorded stack is never
   orphaned. With no record, no `OC_SANDBOX_BACKEND` override and no reachable
   Docker daemon there is nothing to check against: it finishes and says so (use

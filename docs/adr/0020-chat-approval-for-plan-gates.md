@@ -28,8 +28,10 @@ model-written subagent prompt), its `prompt` hook recognises a short, unhedged
 user reply such as "approve", "approve spec", "approve the PR", "approve PRD"
 or "approve #12". Plugin code, not the model, then:
 
-- finds the newest pending `*-APPROVAL-REQUEST` comment in the repo from the
-  last 7 days, or refuses when several are open and the reply names none;
+- reads every repo comment from the last 7 days (all pages) and finds the
+  pending `*-APPROVAL-REQUEST`, counting only comments by the user's own gh
+  login, so another commenter can neither swap in a request nor hide one; it
+  refuses when several are open and the reply names none;
 - checks it is current: the spec PR is open and its head is the requested SHA,
   or the breakdown lines in the request hash to the stated digest;
 - posts the canonical record with the user's gh login; and

@@ -67,7 +67,7 @@ const gate = (id: GateID) => PLAN_APPROVAL_GATES.find((g) => g.id === id)!
 
 /** Canonical breakdown digest: SHA-256 hex of the ordered lines joined by "\n". */
 export function breakdownDigest(lines: readonly string[]): string {
-  return createHash("sha256").update(lines.map((l) => l.trimEnd()).join("\n")).digest("hex")
+  return createHash("sha256").update(lines.join("\n")).digest("hex")
 }
 
 /** Parses an agent-posted request comment; null when the body is not one. */
@@ -93,6 +93,7 @@ export interface IssueComment {
   readonly created_at: string
   readonly issue_url: string
   readonly html_url?: string
+  readonly user?: { readonly login: string }
 }
 
 export interface PendingRequest extends ApprovalRequest {
@@ -105,9 +106,15 @@ const issueNumber = (c: IssueComment) => Number(c.issue_url.split("/").pop())
 /**
  * The newest request per issue and gate that has no matching approval after
  * it. Older requests on the same issue are superseded. Newest first.
+ *
+ * Only comments by `owner` count, for requests and approvals alike: Plan posts
+ * requests with the user's own gh login, so a request or "approval" from any
+ * other commenter can neither replace a request nor hide it.
  */
-export function pendingRequests(comments: readonly IssueComment[]): PendingRequest[] {
-  const sorted = [...comments].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id)
+export function pendingRequests(comments: readonly IssueComment[], owner: string): PendingRequest[] {
+  const sorted = comments
+    .filter((c) => c.user?.login === owner)
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id)
   const latest = new Map<string, PendingRequest>()
   for (const comment of sorted) {
     const request = parseRequest(comment.body)

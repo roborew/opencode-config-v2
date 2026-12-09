@@ -16,23 +16,29 @@ const LINES = ["1 | Add login form | - | area:web", "2 | Session API | 1 | area:
 const DIGEST = breakdownDigest(LINES)
 
 let nextId = 1
-const comment = (issue: number, body: string, at: string): IssueComment => ({
+const comment = (issue: number, body: string, at: string, login = "roborew"): IssueComment => ({
   id: nextId++,
   body,
   created_at: at,
   issue_url: `https://api.github.com/repos/${REPO}/issues/${issue}`,
+  user: { login },
 })
 const specRequest = (issue = 5, sha = SPEC_SHA, at = "2026-12-09T10:00:00Z") =>
   comment(issue, `SPEC-APPROVAL-REQUEST: docs/spec/login.md @ ${sha}\n\nPlease review.`, at)
 const breakdownRequest = (issue = 6, lines = LINES, digest = DIGEST, at = "2026-12-09T11:00:00Z") =>
   comment(issue, `BREAKDOWN-APPROVAL-REQUEST: ${digest} @ ${SPEC_SHA}\n\n\`\`\`text\n${lines.join("\n")}\n\`\`\``, at)
 
-function fakeGh(comments: IssueComment[], prHead = `open ${SPEC_SHA}`) {
+function fakeGh(comments: IssueComment[], prHead = `open ${SPEC_SHA}`, perPage = 100) {
   const posted: { path: string; body: string }[] = []
   const gh: Gh = vi.fn(async (args: string[]) => {
     if (args[0] === "repo") return `${REPO}\n`
     if (args[1] === "user") return "roborew\n"
-    if (args[1].startsWith(`repos/${REPO}/issues/comments`)) return JSON.stringify(comments)
+    if (args[1].startsWith(`repos/${REPO}/issues/comments`)) {
+      const page = Number(/[?&]page=(\d+)/.exec(args[1])![1])
+      // newest first, as the API returns with direction=desc
+      const all = [...comments].sort((a, b) => b.created_at.localeCompare(a.created_at))
+      return JSON.stringify(all.slice((page - 1) * perPage, page * perPage))
+    }
     if (args[1].startsWith(`repos/${REPO}/pulls/`)) return `${prHead}\n`
     if (args[1].endsWith("/comments") && args[2] === "-f") {
       posted.push({ path: args[1], body: args[3].slice("body=".length) })
@@ -91,12 +97,27 @@ describe("requests and pending selection", () => {
     const current = specRequest(5)
     const approvedBreakdown = breakdownRequest(6)
     const approval = comment(6, `BREAKDOWN-APPROVED: ${DIGEST} @ ${SPEC_SHA} — roborew`, "2026-12-09T12:00:00Z")
-    const pending = pendingRequests([approval, approvedBreakdown, current, old])
+    const pending = pendingRequests([approval, approvedBreakdown, current, old], "roborew")
     expect(pending.map((r) => [r.number, r.gate, r.sha])).toEqual([[5, "spec", SPEC_SHA]])
   })
 
+  it("ignores requests and approvals from anyone but the owner", () => {
+    const real = specRequest(5)
+    const foreignRequest = comment(5, `SPEC-APPROVAL-REQUEST: docs/spec/other.md @ ${SPEC_SHA}`, "2026-12-09T10:30:00Z", "mallory")
+    const foreignApproval = comment(5, `SPEC-APPROVED: docs/spec/login.md @ ${SPEC_SHA}`, "2026-12-09T10:40:00Z", "mallory")
+    const pending = pendingRequests([real, foreignRequest, foreignApproval], "roborew")
+    expect(pending).toHaveLength(1)
+    expect(pending[0].subject).toBe("docs/spec/login.md")
+  })
+
+  it("hashes lines exactly as displayed, trailing spaces included", () => {
+    const lines = ["1 | Title with trailing space  | - | area:web"]
+    expect(parseRequest(breakdownRequest(6, lines, breakdownDigest(lines)).body)?.lines).toEqual(lines)
+    expect(breakdownDigest(lines)).not.toBe(breakdownDigest(["1 | Title with trailing space | - | area:web"]))
+  })
+
   it("asks the user to name a gate when several are open", () => {
-    const pending = pendingRequests([specRequest(5), breakdownRequest(9)])
+    const pending = pendingRequests([specRequest(5), breakdownRequest(9)], "roborew")
     expect(selectRequest(pending, { gate: null, number: null })).toMatchObject({ reason: expect.stringContaining("approve #") })
     expect(selectRequest(pending, { gate: "breakdown", number: null })).toMatchObject({ request: { number: 9 } })
     expect(selectRequest(pending, { gate: null, number: 5 })).toMatchObject({ request: { number: 5 } })
@@ -136,6 +157,21 @@ describe("handleChatApproval", () => {
     const busy = fakeGh([breakdownRequest()])
     expect(await handleChatApproval("approve but split slice 2", "/repo", busy.gh)).toBeNull()
     expect(busy.gh).not.toHaveBeenCalled()
+  })
+
+  it("reads every page, so a request beyond the first page still forces a choice", async () => {
+    const older = breakdownRequest(9, LINES, DIGEST, "2026-12-08T09:00:00Z")
+    const filler = Array.from({ length: 3 }, (_, i) => comment(20 + i, "chatter", `2026-12-09T12:0${i}:00Z`))
+    const { gh, posted } = fakeGh([specRequest(5), older, ...filler], `open ${SPEC_SHA}`, 2)
+    expect(await handleChatApproval("approve", "/repo", gh, { perPage: 2 })).toContain("more than one approval request")
+    expect(posted).toHaveLength(0)
+  })
+
+  it("refuses rather than guess when there are too many pages", async () => {
+    const many = Array.from({ length: 30 }, (_, i) => comment(30, "chatter", `2026-12-09T13:${String(i).padStart(2, "0")}:00Z`))
+    const { gh, posted } = fakeGh([specRequest(5), ...many], `open ${SPEC_SHA}`, 2)
+    expect(await handleChatApproval("approve", "/repo", gh, { perPage: 2 })).toContain("could not all be read")
+    expect(posted).toHaveLength(0)
   })
 
   it("reports a gh failure as not recorded", async () => {

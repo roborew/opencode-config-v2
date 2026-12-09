@@ -30,6 +30,8 @@ import { PLAN_APPROVAL_RULES } from "../shared/lifecycle-policy"
 export type Gh = (args: string[], cwd: string) => Promise<string>
 
 const LOOKBACK_DAYS = PLAN_APPROVAL_RULES.chatApproval.lookbackDays
+const PER_PAGE = 100
+const MAX_PAGES = 10
 const NOTE = PLAN_APPROVAL_RULES.chatApproval.note
 
 const defaultGh: Gh = (args, cwd) =>
@@ -41,18 +43,30 @@ const defaultGh: Gh = (args, cwd) =>
   })
 
 /** Returns the note to append to the prompt, or null when the text is not an approval. */
-export async function handleChatApproval(text: string, directory: string, gh: Gh, now = new Date()): Promise<string | null> {
+export async function handleChatApproval(
+  text: string,
+  directory: string,
+  gh: Gh,
+  { now = new Date(), perPage = PER_PAGE }: { now?: Date; perPage?: number } = {},
+): Promise<string | null> {
   const approval = parseChatApproval(text)
   if (!approval) return null
   const notRecorded = (why: string) =>
     `${NOTE} The user's chat approval was NOT recorded: ${why}. Do not treat it as approval; tell the user, and post or refresh the approval request if needed.`
   try {
     const repo = (await gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], directory)).trim()
+    const login = (await gh(["api", "user", "--jq", ".login"], directory)).trim()
     const since = new Date(now.getTime() - LOOKBACK_DAYS * 86_400_000).toISOString()
-    const comments = JSON.parse(
-      await gh(["api", `repos/${repo}/issues/comments?sort=created&direction=desc&per_page=100&since=${since}`], directory),
-    ) as IssueComment[]
-    const pending = pendingRequests(comments)
+    const comments: IssueComment[] = []
+    for (let page = 1; ; page++) {
+      if (page > MAX_PAGES) return notRecorded(`more than ${MAX_PAGES * perPage} recent comments, so the open requests could not all be read`)
+      const batch = JSON.parse(
+        await gh(["api", `repos/${repo}/issues/comments?sort=created&direction=desc&per_page=${perPage}&page=${page}&since=${since}`], directory),
+      ) as IssueComment[]
+      comments.push(...batch)
+      if (batch.length < perPage) break
+    }
+    const pending = pendingRequests(comments, login)
     if (pending.length === 0) return null // nothing awaits approval: an ordinary chat reply
     const picked = selectRequest(pending, approval)
     if ("reason" in picked) return notRecorded(picked.reason)
@@ -66,7 +80,6 @@ export async function handleChatApproval(text: string, directory: string, gh: Gh
       return notRecorded(`the breakdown request on #${request.number} has lines that do not hash to its digest`)
     }
 
-    const login = (await gh(["api", "user", "--jq", ".login"], directory)).trim()
     const record = approvalRecord(request, login)
     const body = `${record}\n\n<sub>Approved by ${login} in chat; posted by oc-plan-approval.</sub>`
     await gh(["api", `repos/${repo}/issues/${request.number}/comments`, "-f", `body=${body}`], directory)

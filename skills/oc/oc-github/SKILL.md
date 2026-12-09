@@ -28,7 +28,8 @@ PRD contains the user's current
 `BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>` comment with the
 correct digest and spec revision. GitHub's `created_at` on that comment is the
 authoritative timestamp; the record carries no typed timestamp. Accept any
-owner-authored comment containing the keyword and matching digest. Agents may
+owner-authored comment containing the keyword and matching digest, including
+one `oc-plan-approval` posted when the user replied "approve" in chat. Agents may
 post the labelled `BREAKDOWN-APPROVAL-REQUEST` record, but it is never approval
 evidence: never post or edit the approval record, and reject a missing, stale,
 superseded or bot-authored one. Standalone maintenance slices are exempt from

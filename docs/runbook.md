@@ -20,17 +20,20 @@ between worktrees.
    the spec PR as the review surface, posts the labelled approval request, and
    starts the read-only watcher. The spec PR may be opened before approval; it is
    never merged by an agent.
-2. **Approve the spec on its PR** — add the single
-   `SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>` comment; GitHub's
-   `created_at` is the timestamp. Plan reads it back, creates the PRD immediately
+2. **Approve the spec** — reply **approve** in the Plan chat. The
+   `oc-plan-approval` plugin posts the single
+   `SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>` comment on the PR for
+   you (you can still type it on GitHub yourself); GitHub's `created_at` is the
+   timestamp. Plan reads it back, creates the PRD immediately
    (the PRD is not a gate), then proposes vertical slices through every applicable
    layer, skipping layers the repo does not have. It posts the canonical breakdown
-   lines and digest on the PRD and watches for your one `BREAKDOWN-APPROVED`
-   comment. On that approval it creates sub-issues with `area:*` labels, blockers
+   lines and digest on the PRD; reply **approve** (or "approve PRD") in chat and the
+   plugin posts the `BREAKDOWN-APPROVED` comment. On that approval it creates sub-issues with `area:*` labels, blockers
    and `status:ready`. A PRD with verified linked-spec approval can also be passed
    as `/plan <PRD>` to resume here. Plan owns these outputs; switching to Build is
-   not needed for file writes or GitHub issue creation. Hedged chat replies are
-   not approval.
+   not needed for file writes or GitHub issue creation. Hedged or conditional
+   replies ("approve but…", "approve?") are not approval; if two requests are
+   open, say which one ("approve #12").
 3. **Switch to Build** — this central session is now your persistent build
    coordinator. It starts up to 3 unblocked slices. Each gets a worktree off
    `origin/main` (`slice/<N>-<slug>`) and a session already running `/build #N`.

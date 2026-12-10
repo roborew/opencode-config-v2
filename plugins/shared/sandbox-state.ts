@@ -131,3 +131,30 @@ export function consumeSandboxTornDown(canonical: string, sliceKey: string, id: 
   } catch { }
   return marked === id
 }
+
+/**
+ * The commit sandbox_gate last passed on, mirrored for oc-worktree's slot
+ * accounting (ADR 0021): a slice stops holding a parallel slot once its PR is
+ * open and the gate passed on a commit the PR head contains.
+ */
+const gatePath = (canonical: string, sliceKey: string) => join(storeDir(canonical), `${sliceKey}.gate`)
+
+export function markGatePassed(canonical: string, sliceKey: string, sha: string): void {
+  if (!/^[0-9a-f]{7,40}$/i.test(sha)) return
+  mkdirSync(storeDir(canonical), { recursive: true })
+  writeFileSync(gatePath(canonical, sliceKey), sha)
+}
+
+export function readGatePassed(canonical: string, sliceKey: string): string | undefined {
+  try {
+    return readFileSync(gatePath(canonical, sliceKey), "utf8").trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function clearGatePassed(canonical: string, sliceKey: string): void {
+  try {
+    unlinkSync(gatePath(canonical, sliceKey))
+  } catch { }
+}

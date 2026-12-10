@@ -158,6 +158,37 @@ export type SliceRecord = {
   pushCommit?: string
   cleanupComplete?: boolean
   createdAt: number
+  // ---- the slice tick (ADR 0021) ----
+  /** review rounds used, counted across sessions by the monitor and the tick */
+  rounds?: number
+  /** keys whose round has been counted, newest last (bounded) */
+  roundKeys?: string[]
+  /** follow-up work the tick dispatched, by key: claimed first, then confirmed sent */
+  followUps?: FollowUp[]
+  /** the tick's memory of the Claude stage (the monitor keeps its own) */
+  claude?: { since?: number; phase?: "review" | "verify"; closedAt?: number; note?: string; wokenFor?: string }
+  /** overlay labels the tick applied, so it only removes labels it knows exist */
+  overlays?: string[]
+  /** sessions the tick created for this slice when the worker was gone */
+  extraSessions?: string[]
+  /** last time the in-session monitor polled this slice */
+  monitorAt?: number
+  /** feedback keys the monitor already sent to the worker */
+  monitorSent?: string[]
+  /** what the tick last saw, to tell a stuck slice from a moving one */
+  progress?: { sig: string; at: number; stuckNoted?: string }
+  /** merge-watch claims, so a re-run never repeats a notice */
+  terminal?: { kind: "merged" | "closed"; notified?: boolean; commented?: string }
+}
+
+/** One dispatch of follow-up work to a slice's worker. */
+export type FollowUp = {
+  kind: "claude" | "feedback" | "conflict"
+  key: string
+  sessionID?: string
+  claimedAt: number
+  /** set once the prompt was accepted; an unsent claim is retried */
+  sentAt?: number
 }
 
 /**

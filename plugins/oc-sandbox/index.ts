@@ -33,6 +33,7 @@ import {
   readSandboxRecord,
   removeSandboxRecord,
   writeSandboxRecord,
+  markGatePassed,
 } from "../shared/sandbox-state"
 
 /**
@@ -619,6 +620,14 @@ export default Plugin.define({
           }
 
           const passed = steps.every((s) => s.passed)
+          // A passed gate frees the slice's parallel slot once its PR is open (ADR 0021).
+          if (passed) {
+            try {
+              markGatePassed(canonical, sliceKeyOf(wt), gitIn(wt, "rev-parse HEAD"))
+            } catch (error: any) {
+              console.error(`[oc-sandbox] could not record the gate pass: ${error?.message ?? error}`)
+            }
+          }
           const report = steps.map((s) => `  ${s.passed ? "✓" : "✗"} ${s.step}${s.detail ? ` — ${s.detail}` : ""}`).join("\n")
           return { content: `sandbox_gate ${passed ? "PASSED" : "FAILED"}:\n${report}` }
         },

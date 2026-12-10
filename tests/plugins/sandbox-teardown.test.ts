@@ -36,6 +36,8 @@ function runner(replies: {
   containers?: Reply
   volumes?: Reply
   networks?: Reply
+  images?: Reply
+  imageRm?: Reply
   rm?: Reply
   volumeRm?: Reply
   networkRm?: Reply
@@ -48,6 +50,8 @@ function runner(replies: {
     if (line.startsWith("docker ps ")) return replies.containers ?? ok()
     if (line.startsWith("docker volume ls ")) return replies.volumes ?? ok()
     if (line.startsWith("docker network ls ")) return replies.networks ?? ok()
+    if (line.startsWith("docker image ls ")) return replies.images ?? ok()
+    if (line.startsWith("docker image rm ")) return replies.imageRm ?? ok()
     if (line.startsWith("docker rm ")) return replies.rm ?? ok()
     if (line.startsWith("docker volume rm ")) return replies.volumeRm ?? ok()
     if (line.startsWith("docker network rm ")) return replies.networkRm ?? ok()
@@ -143,8 +147,8 @@ describe("destroySandbox — docker", () => {
       { cwd: tmp(), composeFile: "compose.yml", deps: { runLocal: run } },
     )
     expect(outcome.ok).toBe(true)
-    // down + the three label lookups (no removals when nothing is left)
-    expect(calls).toHaveLength(4)
+    // down + the four label lookups (no removals when nothing is left)
+    expect(calls).toHaveLength(5)
     expect(calls[0]).toContain("down")
     expect(calls[0]).toContain("--remove-orphans")
     expect(calls[0]).toContain("-v")
@@ -184,6 +188,28 @@ describe("destroySandbox — docker", () => {
     expect(lines).toContain("docker rm -f -v c1 c2")
     expect(lines).toContain("docker volume rm v1")
     expect(lines).toContain("docker network rm n1")
+  })
+
+  it("removes the images built for the project, after its containers", async () => {
+    const { run, calls } = runner({ down: ok(), containers: ok("c1\n"), images: ok("i1\ni1\ni2\n") })
+    const outcome = await destroySandbox(
+      { id: "s7-abc123", backend: "docker" },
+      { cwd: tmp(), composeFile: "compose.yml", deps: { runLocal: run } },
+    )
+    expect(outcome.ok).toBe(true)
+    const lines = calls.map((c) => c.join(" "))
+    expect(lines).toContain("docker image ls -q --filter label=com.docker.compose.project=s7-abc123")
+    expect(lines).toContain("docker image rm -f i1 i2")
+    expect(lines.indexOf("docker image rm -f i1 i2")).toBeGreaterThan(lines.indexOf("docker rm -f -v c1"))
+  })
+
+  it("reports, but does not fail on, an image that cannot be removed", async () => {
+    const { run } = runner({ down: ok(), images: ok("i1\n"), imageRm: failed("image is in use") })
+    const outcome = await destroySandbox(
+      { id: "s7-abc123", backend: "docker" },
+      { cwd: tmp(), composeFile: "compose.yml", deps: { runLocal: run } },
+    )
+    expect(outcome.ok).toBe(true)
   })
 
   it("fails when both compose down and the label reap fail", async () => {

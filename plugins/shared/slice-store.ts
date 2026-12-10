@@ -218,3 +218,85 @@ export function removeSlice(canonical: string, issue: number): void {
     }
   })
 }
+
+// ---- Project-wide autopilot state (ADR 0021) ----
+
+/**
+ * Per-project state the slice tick keeps beside the slice records: the pause
+ * flag, the coordinator session to tell, and the last tick's outcome.
+ */
+export interface AutopilotState {
+  paused?: boolean
+  pausedAt?: number
+  coordinatorSessionID?: string
+  lastTick?: { at: number; outcome: string }
+}
+
+const autopilotPath = (canonical: string) => join(storeDir(canonical), "..", "autopilot.json")
+const tickLockPath = (canonical: string) => join(storeDir(canonical), "..", "tick.lock")
+
+export function readAutopilot(canonical: string): AutopilotState {
+  try {
+    return JSON.parse(readFileSync(autopilotPath(canonical), "utf8")) as AutopilotState
+  } catch {
+    return {}
+  }
+}
+
+/** Serialised through a reserved record lock (issue 0 is never a slice). */
+export function updateAutopilot(canonical: string, mutate: (current: AutopilotState) => AutopilotState): AutopilotState {
+  return withLock(canonical, 0, () => {
+    const next = mutate(readAutopilot(canonical))
+    const target = autopilotPath(canonical)
+    const temp = `${target}.${process.pid}.${randomUUID()}.tmp`
+    writeFileSync(temp, JSON.stringify(next, null, 2))
+    renameSync(temp, target)
+    return next
+  })
+}
+
+/** A tick that has held the lock this long has died inside a live process. */
+export const TICK_LOCK_STALE_MS = 30 * 60_000
+
+/**
+ * Take the project's tick lock without waiting. Returns a release function,
+ * or undefined when another tick holds it. A lock left by a dead process, or
+ * one older than TICK_LOCK_STALE_MS, is taken over.
+ */
+export function tryTickLock(canonical: string, now = Date.now()): (() => void) | undefined {
+  ensureDir(canonical)
+  const lock = tickLockPath(canonical)
+  const token = `${process.pid} ${randomUUID()}`
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lock, "wx")
+      try {
+        writeSync(fd, token)
+      } finally {
+        closeSync(fd)
+      }
+      return () => {
+        try {
+          if (readFileSync(lock, "utf8") === token) unlinkSync(lock)
+        } catch { }
+      }
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") throw error
+      let contents = ""
+      let age = 0
+      try {
+        contents = readFileSync(lock, "utf8")
+        age = now - statSync(lock).mtimeMs
+      } catch {
+        continue // released between the open and the read: try once more
+      }
+      const pid = Number(contents.split(" ")[0])
+      const dead = !(Number.isInteger(pid) && pid > 0 && processAlive(pid))
+      if (!dead && age < TICK_LOCK_STALE_MS) return undefined
+      try {
+        unlinkSync(lock)
+      } catch { }
+    }
+  }
+  return undefined
+}

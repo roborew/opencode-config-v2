@@ -1,6 +1,6 @@
 # 0021 — Slices keep moving on schedules, with GitHub as the source of truth
 
-Status: proposed (2026-12-10)
+Status: accepted (2026-12-10)
 
 ## Context
 
@@ -97,6 +97,11 @@ host. Calling the RPC for a location also sets that location's plugins up, so
 within one interval every project's monitor is running again. The
 tick itself needs no timer to survive, so cause (1) no longer matters for
 correctness.
+
+The tick only runs in an instance whose location is the project's main
+checkout, so the anti-cascade rule (ADR 0009) still holds: worktrees are
+created only from calls targeted at the canonical checkout, never from a
+worktree's instance or from plugin setup.
 
 A project-wide lock in the slice store (the same pid-checked lock files the
 store already uses) lets only one tick run per project at a time. A second
@@ -208,8 +213,8 @@ still goes).
   BLOCKED or closed. Waiting for CI, for reviewers, for Claude or for a merge
   never holds a slot. Follow-up work the reconciler dispatches doesn't take a
   slot either: finishing work in flight comes first.
-  - `oc-sandbox` mirrors "gate passed at `<sha>`" into the shared sandbox
-    record, so `oc-worktree` can read it.
+  - `oc-sandbox` mirrors "gate passed at `<sha>`" into a small file beside
+    the shared sandbox records, so `oc-worktree` can read it.
 - **Picking.** Open issues labelled `status:ready` that have no slice record
   and no open PR from a `slice/<N>-` branch. Order: `priority:high` first,
   then issue number.

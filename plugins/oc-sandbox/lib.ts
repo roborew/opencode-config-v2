@@ -288,9 +288,12 @@ export function buildProjectReapPlan(id: string) {
     listContainers: ["docker", "ps", "-aq", "--filter", filter],
     listVolumes: ["docker", "volume", "ls", "-q", "--filter", filter],
     listNetworks: ["docker", "network", "ls", "-q", "--filter", filter],
+    /** images Compose built for this project carry its label too (ADR 0021) */
+    listImages: ["docker", "image", "ls", "-q", "--filter", filter],
     removeContainers: (ids: string[]) => ["docker", "rm", "-f", "-v", ...ids],
     removeVolumes: (names: string[]) => ["docker", "volume", "rm", ...names],
     removeNetworks: (names: string[]) => ["docker", "network", "rm", ...names],
+    removeImages: (ids: string[]) => ["docker", "image", "rm", "-f", ...ids],
   }
 }
 
@@ -398,9 +401,20 @@ async function reapByProjectLabel(
     if (removed.exitCode !== 0)
       return { ok: false, detail: `docker network rm failed (${failureTail(removed.output, removed.exitCode)})` }
   }
+  // Images last, once no container uses them. A failure here is reported but
+  // does not keep the worktree: an image holds no work, and a later reap or
+  // `docker image prune` can still remove it.
+  let images = ""
+  const listed = await runLocal(plan.listImages, cwd, timeoutMs)
+  const imageIds = listed.exitCode === 0 ? [...new Set(outputLines(listed.output))] : []
+  if (listed.exitCode !== 0) images = `, images not checked (${failureTail(listed.output, listed.exitCode)})`
+  else if (imageIds.length) {
+    const removed = await runLocal(plan.removeImages(imageIds), cwd, timeoutMs)
+    images = removed.exitCode === 0 ? `, ${imageIds.length} image(s)` : `, images NOT removed (${failureTail(removed.output, removed.exitCode)})`
+  }
   return {
     ok: true,
-    detail: `removed ${ids.length} container(s), ${vols.length} volume(s), ${nets.length} network(s) by project label`,
+    detail: `removed ${ids.length} container(s), ${vols.length} volume(s), ${nets.length} network(s)${images} by project label`,
   }
 }
 

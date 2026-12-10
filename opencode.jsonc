@@ -540,8 +540,12 @@
     {
       "package": "./plugins/oc-worktree",
       "options": {
-        "maxParallel": 3,
-        "worktreeRoot": "{env:OPENCODE_WORKTREES_DIR}"
+        // Slices built at once by the slice tick (ADR 0021). Waiting for review or merge never holds a slot.
+        "maxParallel": 4,
+        "worktreeRoot": "{env:OPENCODE_WORKTREES_DIR}",
+        "maxRounds": 5,
+        // The tick comments on a slice that has not moved for this long.
+        "stuckHours": 3
       }
     },
     {

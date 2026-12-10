@@ -16,6 +16,8 @@ import {
   statusRemovals,
   issueStatus,
   holdsSlotFromRecord,
+  readNativeBlockers,
+  NATIVE_PAGE_SIZE,
 } from "./lib"
 import {
   destroySandbox,
@@ -1669,6 +1671,32 @@ export default Plugin.define({
         if (d.error) return { state: "error", why: d.why }
         return { state: "open" }
       },
+      blockedIssues: () => {
+        const res = gh(canonical, "issue list --state open --label slice --label status:blocked --limit 200 --json number,title,labels,state,body")
+        if (res.code !== 0) return "error"
+        try {
+          return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
+            number: raw.number,
+            title: raw.title ?? "",
+            labels: (raw.labels ?? []).map((l: any) => (typeof l === "string" ? l : l.name)),
+            state: raw.state ?? "OPEN",
+            body: raw.body ?? "",
+          }))
+        } catch {
+          return "error"
+        }
+      },
+      nativeBlockers: (issue) =>
+        // Page by page, so a failure on any later page is an error, never a
+        // shorter list (a blocker past page one must still hold the issue).
+        readNativeBlockers(
+          (page) => gh(canonical, `api 'repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by?per_page=${NATIVE_PAGE_SIZE}&page=${page}'`),
+          `/repos/${slug.owner}/${slug.name}`,
+        ),
+      unblock: (issue) => {
+        ensureLabel(canonical, "status:ready")
+        return gh(canonical, `issue edit ${issue} --remove-label status:blocked --add-label status:ready`).code === 0
+      },
       readyIssues: () => {
         const res = gh(canonical, "issue list --state open --label status:ready --limit 200 --json number,title,labels,state,body")
         if (res.code !== 0) return "error"
@@ -1831,9 +1859,18 @@ export default Plugin.define({
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
           return outcome
         }
-        if (!/^[1-9]/.test(ready.out.trim())) {
+        // Blocked slices are work too: the pass may unblock them.
+        const blocked = /^[1-9]/.test(ready.out.trim())
+          ? ready
+          : gh(canonical, "issue list --state open --label slice --label status:blocked --limit 1 --json number -q length")
+        if (blocked.code !== 0) {
+          const outcome = `failed: could not list blocked issues (${blocked.out.trim().slice(0, 200)})`
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
+          return outcome
+        }
+        if (!/^[1-9]/.test(blocked.out.trim())) {
           const labels = await pipelineOnly()
-          const outcome = `idle: no slices and nothing ready${labels ? `; ${labels}` : ""}`
+          const outcome = `idle: no slices and nothing ready or blocked${labels ? `; ${labels}` : ""}`
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: outcome.slice(0, 2000) } }))
           return outcome
         }

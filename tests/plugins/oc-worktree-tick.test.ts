@@ -775,6 +775,60 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.record(207)?.terminal).toBeUndefined()
   })
 
+  it("unblocks a slice whose blockers merged, starts it in the same pass, and never flips twice", async () => {
+    // fatebox, 10 Dec: #117 merged but #164 stayed status:blocked; #159 waits on #156.
+    const h = harness({ records: [] })
+    const body = (...n: number[]) => `## Blocked by\n\n${n.map((x) => `- #${x}`).join("\n")}\n`
+    const issues = new Map<number, IssueInfo>([
+      [164, { number: 164, title: "A", labels: ["slice", "status:blocked"], state: "OPEN", body: body(117) }],
+      [159, { number: 159, title: "B", labels: ["slice", "status:blocked"], state: "OPEN", body: body(156) }],
+      [160, { number: 160, title: "C", labels: ["slice", "status:blocked"], state: "OPEN", body: "## Blocked by\n\n- External: vendor\n" }],
+    ])
+    h.world.items.set(117, "CLOSED")
+    h.world.items.set(156, "OPEN")
+    const flips: number[] = []
+    const deps = () => ({
+      ...h.deps(),
+      blockedIssues: () => [...issues.values()].filter((i) => i.labels.includes("status:blocked")),
+      unblock: (n: number) => {
+        flips.push(n)
+        const i = issues.get(n)!
+        i.labels = ["slice", "status:ready"]
+        return true
+      },
+      readyIssues: () => [...issues.values()].filter((i) => i.labels.includes("status:ready")),
+    })
+    const first = await runTick(deps())
+    expect(flips).toEqual([164])
+    expect(first.lines).toContain("unblocked: #164 (blockers #117 closed/merged)")
+    expect(first.lines.find((l) => l.startsWith("still blocked:"))).toContain("#159 (blocked by #156)")
+    expect(h.world.started).toEqual([164])
+
+    await runTick(deps())
+    expect(flips).toEqual([164])
+    expect(h.world.started).toEqual([164])
+    expect(h.world.comments.filter((c) => c.number === 164).map((c) => c.body)).toEqual(["Unblocked: blockers #117 are closed/merged (automated, slice tick)."])
+  })
+
+  it("owes an unblock comment that failed instead of flipping the label again", async () => {
+    const h = harness({ records: [] })
+    const i: IssueInfo = { number: 164, title: "A", labels: ["slice", "status:blocked"], state: "OPEN", body: "## Blocked by\n\n- #117\n" }
+    h.world.items.set(117, "CLOSED")
+    h.world.failComment = 1
+    let flips = 0
+    await runTick({ ...h.deps(), blockedIssues: () => (i.labels.includes("status:blocked") ? [i] : []), unblock: () => { flips++; i.labels = ["slice", "status:ready"]; return true } })
+    expect(flips).toBe(1)
+    expect(h.world.owed).toEqual([{ issue: 164, comment: "Unblocked: blockers #117 are closed/merged (automated, slice tick)." }])
+  })
+
+  it("never starts a ready issue with a free-text gate", async () => {
+    const h = harness({ records: [] })
+    h.world.ready = [{ number: 74, title: "Gated", labels: ["status:ready"], state: "OPEN", body: "## Blocked by\n\n- External: vendor sign-off\n" }]
+    const report = await h.tick()
+    expect(h.world.started).toEqual([])
+    expect(report.lines).toContainEqual(expect.stringContaining("#74 waits: gate not checkable: External: vendor sign-off"))
+  })
+
   it("starts nothing while there is no coordinator to report to", async () => {
     const h = harness({ records: [slice(73)] })
     h.world.ready = [74, 75].map((number) => ({ number, title: `Issue ${number}`, labels: ["status:ready"], state: "OPEN", body: "" }))

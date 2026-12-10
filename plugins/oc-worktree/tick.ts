@@ -12,7 +12,7 @@ import {
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import { pipelinePass, type PipelineDeps } from "./pipeline"
-import { isClaimed, parseBlockers, sameClaudeMemory, type FollowUp, type IssueInfo, type SliceRecord } from "./lib"
+import { isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
  * The slice tick (ADR 0021): one idempotent pass over a project that keeps
@@ -22,8 +22,10 @@ import { isClaimed, parseBlockers, sameClaudeMemory, type FollowUp, type IssueIn
  *   2. reconcile each open slice PR: conflicts, missed CI and threads, the
  *      Claude stage, READY; then label the open PRs no slice record owns
  *      (pipeline.ts, ADR 0022)
- *   3. dispatch ready issues into free slots
- *   4. heartbeat: note slices that stopped moving
+ *   3. unblock: status:blocked slices whose blockers are all closed or merged
+ *      go back to status:ready (the label is a cache of the dependency graph)
+ *   4. dispatch ready issues into free slots
+ *   5. heartbeat: note slices that stopped moving
  *
  * Everything is rebuilt from GitHub and the slice records on every run. Every
  * outward step is claimed in the slice record before it is sent, so a crash
@@ -89,6 +91,12 @@ export interface TickDeps {
   delivered?(record: SliceRecord): { state: "delivered" } | { state: "ahead"; why: string } | { state: "open" } | { state: "error"; why: string }
   /** open issues labelled status:ready */
   readyIssues(): IssueInfo[] | "error"
+  /** open issues labelled slice and status:blocked */
+  blockedIssues?(): IssueInfo[] | "error"
+  /** GitHub's native blocked-by relationships of an issue */
+  nativeBlockers?(issue: number): NativeBlocker[] | "error"
+  /** status:blocked → status:ready; false when the label edit failed */
+  unblock?(issue: number): boolean
   /** head branch names of the project's PRs in any state, or "error" */
   prBranches(): string[] | "error"
   /**
@@ -159,6 +167,8 @@ export function pickIssues(input: {
   prBranches: string[]
   free: number
   itemState: (n: number) => string | undefined
+  /** GitHub's native blocked-by relationships, when they can be read */
+  native?: (n: number) => NativeBlocker[] | "error"
 }): { start: IssueInfo[]; skipped: { issue: number; why: string }[] } {
   const skipped: { issue: number; why: string }[] = []
   const known = new Set(input.records.map((r) => r.issue))
@@ -173,14 +183,24 @@ export function pickIssues(input: {
     })
   const start: IssueInfo[] = []
   for (const issue of candidates) {
-    const open = parseBlockers(issue.body).filter((n) => {
+    const unresolved = (n: number) => {
       const state = input.itemState(n)
       // Unknown counts as unmerged: never start on a dependency we can't see.
       // A closed issue or a merged PR is done; a PR closed unmerged is not.
       return state === undefined || (state !== "CLOSED" && state !== "MERGED")
-    })
+    }
+    const section = parseBlockedBySection(issue.body ?? "")
+    if (section.gates.length) {
+      // A free-text gate (an external sign-off, a date) is the user's call.
+      skipped.push({ issue: issue.number, why: `gate not checkable: ${section.gates[0].slice(0, 80)}` })
+      continue
+    }
+    const open = [...new Set([...parseBlockers(issue.body), ...section.numbers])].filter(unresolved).map((n) => `#${n}`)
+    const native = input.native?.(issue.number) ?? []
+    if (native === "error") open.push("blocked-by relationships unreadable")
+    else for (const b of native) if (b.sameRepo ? unresolved(b.number) && !open.includes(`#${b.number}`) : !b.closed) open.push(b.sameRepo ? `#${b.number}` : `another repo's #${b.number}`)
     if (open.length) {
-      skipped.push({ issue: issue.number, why: `blocked by ${open.map((n) => `#${n}`).join(", ")}` })
+      skipped.push({ issue: issue.number, why: `blocked by ${open.join(", ")}` })
       continue
     }
     if (start.length >= input.free) break
@@ -470,6 +490,8 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   // Dispatch into free slots. Records may have changed above (teardown), and a
   // manual slice_start may land while this pass runs: count again before each
   // start, and count a slice without a PR read (a new one) as busy.
+  await unblockPass(deps, report)
+
   const busyNow = () => deps.records().filter((r) => holdsSlot(r, views.get(r.issue) ?? "error", (head) => deps.gatePassed(r, head)))
   const records = deps.records()
   const busy = busyNow()
@@ -483,7 +505,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
     if (issues === "error" || branches === "error") {
       report.lines.push("dispatch skipped: GitHub could not be read")
     } else {
-      const { start, skipped } = pickIssues({ issues, records, prBranches: branches, free, itemState: (n) => deps.itemState(n) })
+      const { start, skipped } = pickIssues({ issues, records, prBranches: branches, free, itemState: (n) => deps.itemState(n), native: deps.nativeBlockers ? (n) => deps.nativeBlockers!(n) : undefined })
       for (const s of skipped) report.lines.push(`#${s.issue} waits: ${s.why}`)
       for (const issue of start) {
         if (deps.paused()) {
@@ -637,6 +659,50 @@ async function announceReady(deps: TickDeps, record: SliceRecord, pr: PRView, no
     const told = await deps.notify(`Slice #${record.issue} / PR #${pr.number} is READY for user review and testing: ${pr.url}. All review threads are resolved and ci-ok is green.${noted} If the user finds a problem, use slice_message; never merge.`)
     settle("coordinator", told)
     if (told) report.lines.push(`#${record.issue}: READY announced`)
+  }
+}
+
+/**
+ * Flip status:blocked slices whose recorded blockers are all closed or merged
+ * back to status:ready, so the dispatch below can start them. Plan writes the
+ * label once; nothing else recomputes it when a blocker lands.
+ */
+async function unblockPass(deps: TickDeps, report: TickReport) {
+  if (!deps.blockedIssues || !deps.unblock) return
+  const issues = deps.blockedIssues()
+  if (issues === "error") {
+    report.lines.push("unblock skipped: blocked issues could not be read")
+    return
+  }
+  if (!issues.length) return
+  const branches = deps.prBranches()
+  if (branches === "error") {
+    report.lines.push("unblock skipped: GitHub could not be read")
+    return
+  }
+  const { flip, keep } = planUnblocks({
+    issues,
+    records: deps.records(),
+    prBranches: branches,
+    itemState: (n) => deps.itemState(n),
+    native: (n) => (deps.nativeBlockers ? deps.nativeBlockers(n) : []),
+  })
+  for (const { issue, blockers } of flip) {
+    if (deps.paused()) return
+    const list = blockers.map((n) => `#${n}`).join(", ")
+    if (!deps.unblock(issue)) {
+      report.lines.push(`#${issue}: unblock failed (labels could not be changed); retried next tick`)
+      continue
+    }
+    report.lines.push(`unblocked: #${issue}${list ? ` (blockers ${list} closed/merged)` : ""}`)
+    const body = `Unblocked: ${list ? `blockers ${list} are closed/merged` : "every blocker is closed"} (automated, slice tick).`
+    // The label moved, so this issue is no candidate next time: a comment
+    // that failed is owed and retried, never the label change.
+    if (!deps.comment("issue", issue, body)) deps.setOwed([...deps.owed(), { issue, comment: body }])
+  }
+  if (keep.length) {
+    const shown = keep.slice(0, 10).map((k) => `#${k.issue} (${k.why})`).join(", ")
+    report.lines.push(`still blocked: ${shown}${keep.length > 10 ? ` and ${keep.length - 10} more` : ""}`)
   }
 }
 

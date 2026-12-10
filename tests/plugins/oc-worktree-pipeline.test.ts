@@ -371,3 +371,22 @@ describe("a rate-limited CodeRabbit on a PR no record owns (ADR 0023)", () => {
     expect(planPipeline(pr, withRabbit, T0 + 0.9 * HOUR).requests).toEqual([{ key: `coderabbit@${T0 + 0.5 * HOUR}`, body: "@coderabbitai review" }])
   })
 })
+
+describe("CodeRabbit review of PR 31: hand-offs and timeouts", () => {
+  const now = T0 + 9 * HOUR
+  it("a timeout whose sign-off is for an older head goes to the owner, not the merge gate", () => {
+    // Verified REVIEWED; HEAD pushed; the verification of HEAD timed out.
+    const memory = { since: T0 + 3 * HOUR, phase: "verify" as const }
+    expect(planPipeline(view(HEAD, fatebox), config, T0 + 7 * HOUR, memory)).toMatchObject({ stage: "owner", add: ["claude:needs-human"] })
+  })
+  it("the newest hand-off decides: an open-items verification of the head outlives an older merge-gate decision", () => {
+    const comments = [review(0.1), response(0.5), gateComment(1, "human", RETRIGGER), verify(2.5, HEAD, "open-items")]
+    const pr = view(HEAD, comments, { labels: ["claude:needs-human"], checks: [{ name: "ci-ok", state: "pending" }] })
+    expect(planPipeline(pr, config, now)).toMatchObject({ stage: "ci", add: ["status:in-review"], remove: [] })
+  })
+  it("a timeout hand-off is cleared by new commits, from the slice's memory", () => {
+    const memory = { closedAt: T0 + 4 * HOUR, closedHead: REVIEWED, note: "Claude review not received within 3 h" }
+    const pr = view(HEAD, [], { labels: ["claude:needs-human"] })
+    expect(planPipeline(pr, config, now, memory)).toMatchObject({ stage: "review", add: ["status:claude-review"], remove: ["claude:needs-human"] })
+  })
+})

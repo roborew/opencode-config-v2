@@ -108,7 +108,7 @@ held back, not refused:
   edits its notice again, and the next ask waits for that time.
 - A notice after an earlier review means the new commits wait for that
   review too.
-- It is given up on an hour after the limit lifted with no review, or
+- It is given up on `timeout_hours` (default 1 hour) after the limit lifted with no review, or
   `rate_limit_max_hours` (default 6) after the PR opened or its last review,
   with a note on READY; Kilo and Claude still review.
 
@@ -144,7 +144,7 @@ stage is set up.
   hour later.
 - The Claude merge gate task must remove `status:merge-gate` when it adds
   `claude:needs-human` (a prompt change outside this repo).
-- A label the owner adds by hand is kept until he removes it; use
+- A `claude:needs-human` the owner adds by hand is kept until he removes it, as long as no hand-off for an older version is on record (a merge gate `decision=human`, an open-items verification, or a Claude timeout): new commits clear that one. Use
   `claude:no-automerge` to stop the merge gate from merging.
 - Bot PRs (Dependabot) are still not labelled: labelling them
   `status:claude-review` would start Claude reviews nobody asked for.

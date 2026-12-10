@@ -5,6 +5,7 @@ import {
   isReady,
   parseClaudeComment,
   rereviewTime,
+  signedOffSha,
   threadGate,
   type ClaudeComment,
   type ClaudeDecision,
@@ -135,7 +136,7 @@ export function closedIssues(pr: Pick<OpenPR, "body" | "headRefName">): number[]
 export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}): PipelinePlan {
   const labels = new Set(pr.labels ?? [])
   const target = (stage: PipelineStage, label: string, why: string): PipelinePlan => {
-    const hold = labels.has(PIPELINE.needsHuman) && label !== PIPELINE.needsHuman && !staleHandoff(pr, config)
+    const hold = labels.has(PIPELINE.needsHuman) && label !== PIPELINE.needsHuman && !staleHandoff(pr, config, memory)
     const remove = STAGE_LABELS.filter((l) => l !== label && labels.has(l) && !(l === PIPELINE.needsHuman && hold))
     return { stage, label, add: labels.has(label) ? [] : [label], remove, why: hold ? `${why} (claude:needs-human kept: an owner hold)` : why }
   }
@@ -167,7 +168,12 @@ function afterClaude(pr: PRView, config: ReviewConfig, gate: Extract<ClaudeDecis
   const owner = (why: string) => ({ stage: "owner" as const, label: PIPELINE.needsHuman, why })
   const decided = mergeGateDecision(pr, config)
   if (decided?.decision === "human" && sameHead(decided.sha, pr.head)) return owner("the merge gate handed this version to the owner")
-  const round = currentClaudeRound(claudeComments(pr, config), rereviewTime(pr))
+  const parsed = claudeComments(pr, config)
+  const round = currentClaudeRound(parsed, rereviewTime(pr))
+  // A timeout can let a PR go whose sign-off is for an older head: the merge
+  // gate cannot take it, so it is the owner's.
+  const covered = signedOffSha(parsed, rereviewTime(pr))
+  if (covered && pr.head && !sameHead(covered, pr.head)) return owner(gate.note ? `${gate.note}; Claude's sign-off is for an older version` : "Claude's sign-off is for an older version")
   if (!round.review) return owner(gate.note ? `${gate.note}; no Claude sign-off, so the owner merges` : "no Claude sign-off, so the owner merges")
   if (round.verify?.result === "open-items") return owner("Claude's check left items open; the merge gate only takes all-verified")
   if (!round.verify && round.review.verdict !== "clear") return owner(gate.note ? `${gate.note}; the owner decides` : "Claude's review was never verified; the owner decides")
@@ -182,7 +188,7 @@ function claudeComments(pr: PRView, config: ReviewConfig): ClaudeComment[] {
 const MERGE_GATE = /<!-- claude-merge-gate v1 decision=(merge|human) sha=([0-9a-f]{7,40}) -->\s*$/
 
 /** The merge gate's newest decision on this PR (a comment by a Claude author). */
-export function mergeGateDecision(pr: PRView, config: ReviewConfig): { decision: "merge" | "human"; sha: string } | undefined {
+export function mergeGateDecision(pr: PRView, config: ReviewConfig): { decision: "merge" | "human"; sha: string; at: number } | undefined {
   const authors = config.claude?.authors ?? []
   const found = (pr.comments ?? [])
     .filter((c) => authors.length === 0 || authors.includes(c.author))
@@ -190,22 +196,25 @@ export function mergeGateDecision(pr: PRView, config: ReviewConfig): { decision:
     .filter((x) => x.m)
     .sort((a, b) => a.at - b.at)
     .at(-1)
-  return found?.m ? { decision: found.m[1] as "merge" | "human", sha: found.m[2] } : undefined
+  return found?.m ? { decision: found.m[1] as "merge" | "human", sha: found.m[2], at: found.at } : undefined
 }
 
 /**
  * claude:needs-human put on for an older version: the newest hand-off on
- * record (the merge gate's, or a verification that left items open) names a
- * head the PR has moved past. A label with no hand-off on record is the
- * owner's own hold and is never stale.
+ * record (the merge gate's, a verification that left items open, or a Claude
+ * timeout in the slice's memory) names a head the PR has moved past. A label
+ * with no hand-off on record is the owner's own hold and is never stale.
  */
-function staleHandoff(pr: PRView, config: ReviewConfig): boolean {
+function staleHandoff(pr: PRView, config: ReviewConfig, memory: ClaudeMemory = {}): boolean {
   if (!pr.head) return false
+  const handoffs: { sha: string; at: number }[] = []
   const decided = mergeGateDecision(pr, config)
+  if (decided?.decision === "human") handoffs.push({ sha: decided.sha, at: decided.at })
   const round = currentClaudeRound(claudeComments(pr, config), rereviewTime(pr))
-  const openVerify = round.verify?.result === "open-items" ? round.verify.verifiedSha : undefined
-  const handedAt = decided?.decision === "human" ? decided.sha : openVerify
-  return Boolean(handedAt && !sameHead(handedAt, pr.head))
+  if (round.verify?.result === "open-items" && round.verify.verifiedSha) handoffs.push({ sha: round.verify.verifiedSha, at: Date.parse(round.verify.createdAt) || 0 })
+  if (memory.closedHead && /not received within/.test(memory.note ?? "")) handoffs.push({ sha: memory.closedHead, at: memory.closedAt ?? 0 })
+  const newest = handoffs.sort((a, b) => a.at - b.at).at(-1)
+  return Boolean(newest && !sameHead(newest.sha, pr.head))
 }
 
 function sameHead(a: string | undefined, b: string | undefined): boolean {
@@ -250,7 +259,7 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
     if (listed.isDraft || listed.bot) continue
     const record = records.get(listed.headRefName)
     if (record && !options.includeOwned) continue
-    if (!record) {
+    if (!record && !listed.labels.includes("claude:skip")) {
       for (const move of issueMoves(listed, (n) => deps.issue(n))) {
         if (deps.label("issue", move.issue, [PIPELINE.inReview], move.remove)) lines.push(`#${move.issue}: ${move.remove.join(", ")} → ${PIPELINE.inReview} (PR #${listed.number} is open)`)
         else lines.push(`#${move.issue}: could not set ${PIPELINE.inReview}; retried next tick`)

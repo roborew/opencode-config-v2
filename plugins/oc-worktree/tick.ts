@@ -456,7 +456,13 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       let why = "nothing"
       for (const decision of decisions) {
         const current = fresh()
-        if (!current || current.state === "blocked") break
+        if (!current) break
+        if (current.state === "blocked") {
+          // A blocked slice's PR still shows its stage; nothing else is done.
+          if (decision.kind === "labels" && decision.prOnly) applyOverlays(deps, current, pr, decision.add, decision.remove, true)
+          if (decision.kind === "labels" && decision.prOnly) continue
+          break
+        }
         if (decision.kind === "labels") {
           applyOverlays(deps, current, pr, decision.add, decision.remove, decision.prOnly)
           if (decision.state && current.state !== decision.state && current.state !== "building") await deps.setState(current, decision.state)
@@ -556,13 +562,21 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
  * `overlays` remember what the issue was given. A failed call is retried on
  * the next tick.
  */
+/** PRs whose stage-label swap failed this pass: no later edit may strip their old label. */
+const stageSwapFailed = new WeakSet<PRView>()
+
 function applyOverlays(deps: TickDeps, record: SliceRecord, pr: PRView, add: string[], remove: string[], prOnly = false) {
   const onPR = new Set(pr.labels ?? [])
   const prAdd = add.filter((l) => !onPR.has(l))
-  const prRemove = remove.filter((l) => onPR.has(l))
-  if ((prAdd.length || prRemove.length) && deps.label("pr", pr.number, prAdd, prRemove)) {
-    // Later decisions in this pass read the PR's labels: keep them current.
-    pr.labels = [...[...onPR].filter((l) => !prRemove.includes(l)), ...prAdd]
+  // A failed swap left the old stage label as the only one: keep it.
+  const prRemove = stageSwapFailed.has(pr) ? [] : remove.filter((l) => onPR.has(l))
+  if (prAdd.length || prRemove.length) {
+    if (deps.label("pr", pr.number, prAdd, prRemove)) {
+      // Later decisions in this pass read the PR's labels: keep them current.
+      pr.labels = [...[...onPR].filter((l) => !prRemove.includes(l)), ...prAdd]
+    } else if (prOnly) {
+      stageSwapFailed.add(pr)
+    }
   }
   if (prOnly) return
   const onIssue = new Set(record.overlays ?? [])

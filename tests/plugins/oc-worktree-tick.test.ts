@@ -911,3 +911,26 @@ describe("stage labels on slice PRs (ADR 0023)", () => {
     expect(prLabels(h).some((l) => l.add.includes("claude:needs-human"))).toBe(true)
   })
 })
+
+describe("stage labels: CodeRabbit review of PR 31", () => {
+  it("a blocked slice's PR still gets its stage label, and nothing else happens", async () => {
+    const h = harness({ records: [slice(73, { state: "blocked" })] })
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "pending" }] }))
+    await h.tick()
+    expect(h.world.labels).toContainEqual({ target: "pr", number: 77, add: ["status:in-review"], remove: [] })
+    expect(h.world.prompts).toEqual([])
+  })
+  it("a failed stage swap never leaves the PR without its old label", async () => {
+    const h = harness()
+    const signedOff = [review(T0 + MINUTE), response(T0 + 2 * MINUTE), verify(T0 + 3 * MINUTE)]
+    h.world.prs.set(73, prView({ head: NEXT, comments: signedOff, labels: [LABELS.claudeReview] }))
+    const deps = h.deps()
+    const label = deps.label
+    deps.label = (target, number, add, remove) => {
+      if (target === "pr" && add.includes("status:merge-gate")) return false
+      return label(target, number, add, remove)
+    }
+    await runTick(deps)
+    expect(h.world.labels.filter((l) => l.target === "pr" && l.remove.includes(LABELS.claudeReview))).toEqual([])
+  })
+})

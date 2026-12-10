@@ -382,6 +382,44 @@ export interface NativeBlocker {
   closed: boolean
 }
 
+/** Page size and page cap for {@link readNativeBlockers}. */
+export const NATIVE_PAGE_SIZE = 100
+export const NATIVE_MAX_PAGES = 20
+
+/**
+ * Read GitHub's blocked-by relationships page by page. `fetchPage(n)` runs one
+ * `gh api …?per_page=100&page=n` call and returns its exit code and output
+ * (a JSON array on success). Only a 404 on the very first page means "this
+ * GitHub has no dependency API" and yields []; any failure after a page was
+ * read successfully (even an empty-looking one), a malformed page, or more
+ * pages than the cap is "error", so a half-read list never unblocks an issue.
+ */
+export function readNativeBlockers(
+  fetchPage: (page: number) => { code: number; out: string },
+  repoPath: string,
+): NativeBlocker[] | "error" {
+  const repo = repoPath.toLowerCase()
+  const out: NativeBlocker[] = []
+  for (let page = 1; page <= NATIVE_MAX_PAGES; page++) {
+    const res = fetchPage(page)
+    if (res.code !== 0) return page === 1 && /HTTP 404|Not Found/i.test(res.out) ? [] : "error"
+    let items: unknown
+    try {
+      items = JSON.parse(res.out || "[]")
+    } catch {
+      return "error"
+    }
+    if (!Array.isArray(items)) return "error"
+    for (const raw of items as any[]) {
+      if (!Number.isInteger(raw?.number)) return "error"
+      const url = typeof raw.repository_url === "string" ? raw.repository_url : ""
+      out.push({ number: raw.number, sameRepo: !url || url.toLowerCase().endsWith(repo), closed: String(raw.state).toLowerCase() === "closed" })
+    }
+    if (items.length < NATIVE_PAGE_SIZE) return out
+  }
+  return "error"
+}
+
 /**
  * Which `slice` + `status:blocked` issues can go back to `status:ready`: every
  * recorded blocker (the body's "Blocked by" section and GitHub's native

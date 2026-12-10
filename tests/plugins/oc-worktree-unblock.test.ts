@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { parseBlockedBySection, planUnblocks, type IssueInfo, type NativeBlocker } from "../../plugins/oc-worktree/lib"
+import { NATIVE_PAGE_SIZE, parseBlockedBySection, planUnblocks, readNativeBlockers, type IssueInfo, type NativeBlocker } from "../../plugins/oc-worktree/lib"
 
 const issue = (number: number, body: string, labels: string[] = ["slice", "status:blocked"]): IssueInfo => ({ number, title: `Issue ${number}`, labels, state: "OPEN", body })
 const section = (...lines: string[]) => `## What to build\n\nThings.\n\n## Blocked by\n\n${lines.join("\n")}\n\n## Deferred requirements\n\nnone\n`
@@ -88,5 +88,52 @@ describe("planUnblocks", () => {
     const r = plan([issue(7, ""), issue(8, ""), issue(9, section("- #117"))], { states: { 156: "MERGED", 117: "CLOSED" }, native })
     expect(r.flip).toEqual([{ issue: 7, blockers: [156] }, { issue: 8, blockers: [] }])
     expect(r.keep).toEqual([{ issue: 9, why: "GitHub blocked-by relationships could not be read" }])
+  })
+})
+
+describe("readNativeBlockers", () => {
+  const repo = "/repos/o/r"
+  const item = (n: number, state = "closed", url = "https://api.github.com/repos/o/r") => ({ number: n, state, repository_url: url })
+  const pages = (...responses: { code: number; out: string }[]) => {
+    const asked: number[] = []
+    return { asked, fetch: (page: number) => (asked.push(page), responses[page - 1] ?? { code: 1, out: "no such page" }) }
+  }
+  const ok = (items: unknown[]) => ({ code: 0, out: JSON.stringify(items) })
+  const full = (from: number) => Array.from({ length: NATIVE_PAGE_SIZE }, (_, i) => item(from + i))
+
+  it("reads one short page", () => {
+    const p = pages(ok([item(117), item(9, "open", "https://api.github.com/repos/x/y")]))
+    expect(readNativeBlockers(p.fetch, repo)).toEqual([
+      { number: 117, sameRepo: true, closed: true },
+      { number: 9, sameRepo: false, closed: false },
+    ])
+    expect(p.asked).toEqual([1])
+  })
+
+  it("treats a 404 on the first page as no dependency API", () => {
+    expect(readNativeBlockers(pages({ code: 1, out: "gh: Not Found (HTTP 404)" }).fetch, repo)).toEqual([])
+  })
+
+  it("is an error when a later page fails, even with a 404", () => {
+    expect(readNativeBlockers(pages(ok(full(1)), { code: 1, out: "gh: Not Found (HTTP 404)" }).fetch, repo)).toBe("error")
+  })
+
+  it("is an error when a later page fails after a page that matched nothing useful", () => {
+    // A full first page counts as read even if every blocker on it is closed.
+    expect(readNativeBlockers(pages(ok(full(1)), { code: 1, out: "HTTP 502" }).fetch, repo)).toBe("error")
+  })
+
+  it("reads every page until a short one", () => {
+    const p = pages(ok(full(1)), ok([item(500, "open")]))
+    const out = readNativeBlockers(p.fetch, repo)
+    expect(out === "error" ? 0 : out.length).toBe(NATIVE_PAGE_SIZE + 1)
+    expect(p.asked).toEqual([1, 2])
+  })
+
+  it("is an error on other first-page failures and malformed pages", () => {
+    expect(readNativeBlockers(pages({ code: 1, out: "HTTP 500" }).fetch, repo)).toBe("error")
+    expect(readNativeBlockers(pages({ code: 0, out: "not json" }).fetch, repo)).toBe("error")
+    expect(readNativeBlockers(pages({ code: 0, out: "{}" }).fetch, repo)).toBe("error")
+    expect(readNativeBlockers(pages(ok([{ number: "x" }])).fetch, repo)).toBe("error")
   })
 })

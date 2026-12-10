@@ -15,7 +15,8 @@ import {
   slugify,
   statusRemovals,
   holdsSlotFromRecord,
-  type NativeBlocker,
+  readNativeBlockers,
+  NATIVE_PAGE_SIZE,
 } from "./lib"
 import {
   destroySandbox,
@@ -1689,25 +1690,13 @@ export default Plugin.define({
           return "error"
         }
       },
-      nativeBlockers: (issue) => {
-        // Every page: a blocker past the first page must still hold the issue.
-        const res = gh(canonical, `api --paginate 'repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by?per_page=100' -q '.[] | [.number, .state, .repository_url] | @tsv'`)
-        if (res.code !== 0) {
-          // No dependency API on this GitHub (a 404 on the very first page):
-          // the body's section is all there is. A failure after some pages
-          // were read is an error, never an empty list.
-          const partial = res.out.split("\n").some((l) => /^\d+\t/.test(l))
-          return !partial && /HTTP 404|Not Found/i.test(res.out) ? [] : "error"
-        }
-        const repo = `/repos/${slug.owner}/${slug.name}`.toLowerCase()
-        const out: NativeBlocker[] = []
-        for (const line of res.out.split("\n").filter((l) => l.trim())) {
-          const [number, state, url] = line.split("\t")
-          if (!/^\d+$/.test(number ?? "")) return "error"
-          out.push({ number: Number(number), sameRepo: !url || url.toLowerCase().endsWith(repo), closed: String(state).toLowerCase() === "closed" })
-        }
-        return out
-      },
+      nativeBlockers: (issue) =>
+        // Page by page, so a failure on any later page is an error, never a
+        // shorter list (a blocker past page one must still hold the issue).
+        readNativeBlockers(
+          (page) => gh(canonical, `api 'repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by?per_page=${NATIVE_PAGE_SIZE}&page=${page}'`),
+          `/repos/${slug.owner}/${slug.name}`,
+        ),
       unblock: (issue) => {
         ensureLabel(canonical, "status:ready")
         return gh(canonical, `issue edit ${issue} --remove-label status:blocked --add-label status:ready`).code === 0

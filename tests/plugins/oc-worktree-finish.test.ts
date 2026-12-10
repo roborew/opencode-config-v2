@@ -387,3 +387,79 @@ describe("slice_finish teardown ordering", () => {
     }
   })
 })
+
+describe("slice_finish for a slice delivered elsewhere", () => {
+  const TIP = "a".repeat(40)
+  const delivered = (ahead: string) =>
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.startsWith("gh pr view")) return Buffer.from(JSON.stringify({ state: "OPEN", number: 31, url: "https://github.com/example/app/pull/31" }))
+      if (command.startsWith("gh issue view")) return Buffer.from("CLOSED\n")
+      if (command.startsWith("git ls-remote")) return Buffer.from(`${TIP}\trefs/heads/slice/204-delivered\n`)
+      if (command.startsWith("git rev-parse HEAD")) return Buffer.from(`${TIP}\n`)
+      if (command.startsWith("git rev-list --count")) return Buffer.from(`${ahead}\n`)
+      return Buffer.from("")
+    })
+
+  const make = () => {
+    const canonical = tmp("finish-canonical-")
+    const root = tmp("finish-root-")
+    const directory = join(root, "slice-204-delivered")
+    mkdirSync(directory, { recursive: true })
+    const record: SliceRecord = {
+      issue: 204,
+      title: "Delivered",
+      labels: ["slice"],
+      branch: "slice/204-delivered",
+      directory,
+      sessionID: "worker-204",
+      coordinatorSessionID: "coordinator",
+      state: "in-review",
+      createdAt: 1,
+    }
+    return { canonical, root, record }
+  }
+
+  it("finishes without asking when the issue is closed and the branch has nothing beyond main", async () => {
+    delivered("0")
+    const { canonical, root, record } = make()
+    const { tools, remove } = await setup(canonical, root, record)
+    const result = await tools.get("finish").execute({ issue: 204 }, { sessionID: "coordinator" })
+
+    expect(result.content).toContain("finished (delivered elsewhere")
+    expect(result.content).toContain("PR #31 closed")
+    expect(remove).toHaveBeenCalledWith({ projectID: "project", directory: record.directory, force: false })
+    const run = mocks.execSync.mock.calls.map((c) => String(c[0]))
+    expect(run.some((c) => c.startsWith('git branch -D "slice/204-delivered"'))).toBe(true)
+    expect(run.some((c) => c.startsWith("git push --force-with-lease") && c.includes(TIP))).toBe(true)
+  })
+
+  it("checks again after stopping the worker, and refuses if it committed meanwhile", async () => {
+    let counts = 0
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.startsWith("gh pr view")) return Buffer.from(JSON.stringify({ state: "OPEN", number: 31 }))
+      if (command.startsWith("gh issue view")) return Buffer.from("CLOSED\n")
+      if (command.startsWith("git ls-remote")) return Buffer.from(`${TIP}\trefs/heads/slice/204-delivered\n`)
+      if (command.startsWith("git rev-parse HEAD")) return Buffer.from(`${TIP}\n`)
+      // First check (two refs): nothing ahead; the recheck sees a new commit.
+      if (command.startsWith("git rev-list --count")) return Buffer.from(++counts > 2 ? "1\n" : "0\n")
+      return Buffer.from("")
+    })
+    const { canonical, root, record } = make()
+    const { tools, remove } = await setup(canonical, root, record)
+    const result = await tools.get("finish").execute({ issue: 204 }, { sessionID: "coordinator" })
+
+    expect(result.content).toMatch(/^refused: .*1 commit\(s\) that are not on main \(checked again after stopping the worker\)/)
+    expect(remove).not.toHaveBeenCalled()
+    expect(mocks.execSync.mock.calls.some((c) => String(c[0]).startsWith("git branch -D"))).toBe(false)
+  })
+
+  it("refuses, and names /abandon, when the branch has commits that are not on main", async () => {
+    delivered("2")
+    const { canonical, root, record } = make()
+    const { tools, remove } = await setup(canonical, root, record)
+    const result = await tools.get("finish").execute({ issue: 204 }, { sessionID: "coordinator" })
+
+    expect(result.content).toMatch(/^refused: .*2 commit\(s\) that are not on main.*\/abandon/)
+    expect(remove).not.toHaveBeenCalled()
+  })
+})

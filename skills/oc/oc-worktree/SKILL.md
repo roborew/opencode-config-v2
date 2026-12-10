@@ -45,8 +45,12 @@ One slice = one issue = one worktree off `origin/main` on branch
   work. READY and BLOCKED slices are excluded. Conflicts come back as BLOCKED
   and are never forced. When the merge changes an in-review branch, the worker is
   woken to verify and push it, and READY stays deferred until the push lands.
-- `slice_finish({ issue })` — only after the PR is merged, and as soon as the
-  merge is reported (no need to wait for the user). In order: stops the worker
+- `slice_finish({ issue })` — once the slice is delivered, without asking the
+  user: its PR is merged, or its issue is closed and its branch (local and
+  pushed) has no commits that are not on main, in which case an open slice PR
+  is closed with a comment. It refuses, and the user decides, only when the
+  branch holds commits that are not on main or the worktree has uncommitted
+  changes, since that work would be lost. In order: stops the worker
   session, tears the sandbox down (refusing, and keeping the worktree, if
   teardown fails), then refuses dirty or unpushed worktrees — the sandbox is
   already gone at that point, the worktree and session are kept — and

@@ -328,6 +328,44 @@ export default Plugin.define({
         : { note: `remote branch ${branch} could NOT be deleted (${del.out.trim().slice(0, 120)}); retried`, retry: true }
     }
 
+    /**
+     * A slice delivered without its own PR being merged: its issue is closed
+     * (another PR delivered it) and nothing on its branch, local or pushed, is
+     * missing from origin/main. Such a slice is finished without asking; only
+     * commits that are not on main (work that could be lost) stop it.
+     */
+    const deliveredElsewhere = (record: SliceRecord): { delivered: true; remoteTip?: string } | { delivered: false; why: string; ahead?: number; error?: boolean } => {
+      const issue = gh(canonical, `issue view ${record.issue} --json state -q .state`)
+      if (issue.code !== 0) return { delivered: false, why: `issue #${record.issue} could not be read`, error: true }
+      if (issue.out.trim().toUpperCase() !== "CLOSED") return { delivered: false, why: `issue #${record.issue} is still open` }
+      if (gitIn(canonical, "fetch --quiet origin main").code !== 0) return { delivered: false, why: "origin/main could not be fetched", error: true }
+      const refs: string[] = []
+      const remote = gitIn(canonical, `ls-remote --heads origin ${JSON.stringify(`refs/heads/${record.branch}`)}`)
+      if (remote.code !== 0) return { delivered: false, why: `remote branch ${record.branch} could not be checked`, error: true }
+      const remoteTip = remote.out.trim().split(/\s+/)[0] || undefined
+      if (remoteTip) {
+        if (gitIn(canonical, `fetch --quiet origin ${JSON.stringify(`refs/heads/${record.branch}`)}`).code !== 0) {
+          return { delivered: false, why: `remote branch ${record.branch} could not be fetched`, error: true }
+        }
+        refs.push(remoteTip)
+      }
+      if (existsSync(record.directory)) {
+        const head = gitIn(record.directory, "rev-parse HEAD")
+        if (head.code !== 0) return { delivered: false, why: `the worktree HEAD could not be read`, error: true }
+        refs.push(head.out.trim())
+      } else if (gitIn(canonical, `rev-parse --verify --quiet ${JSON.stringify(`refs/heads/${record.branch}`)}`).code === 0) {
+        refs.push(`refs/heads/${record.branch}`)
+      }
+      let ahead = 0
+      for (const ref of refs) {
+        const count = gitIn(canonical, `rev-list --count ${JSON.stringify(`origin/main..${ref}`)}`)
+        if (count.code !== 0) return { delivered: false, why: `commits on ${record.branch} could not be compared with main`, error: true }
+        ahead = Math.max(ahead, Number(count.out.trim()) || 0)
+      }
+      if (ahead > 0) return { delivered: false, why: `issue #${record.issue} is closed but ${record.branch} has ${ahead} commit(s) that are not on main`, ahead }
+      return { delivered: true, remoteTip }
+    }
+
     const teardownSandbox = async (record: SliceRecord): Promise<{ skipped?: string }> => {
       const sliceKey = String(record.issue)
       const mirrored = readSandboxRecord(canonical, sliceKey)
@@ -1254,7 +1292,7 @@ export default Plugin.define({
 
       finishSlice = tool(
         "finish",
-        "After the PR is merged: stop the worker, tear down its sandbox, verify the worktree is clean and pushed, remove the worktree and the local branch, then delete the worker session. Refuses to remove dirty or unpushed worktrees (the sandbox is still torn down); the device/inode guard protects the worktree root.",
+        "After the PR is merged, or once the slice was delivered elsewhere (its issue is closed and its branch has no commits that are not on main): stop the worker, tear down its sandbox, verify the worktree is clean and pushed, remove the worktree and the local branch, then delete the worker session. Refuses to remove dirty or unpushed worktrees (the sandbox is still torn down); the device/inode guard protects the worktree root.",
         { issue: { type: "number" } },
         async (input: { issue: number }, context) => {
           const dir = await sessionDir(context.sessionID)
@@ -1279,13 +1317,26 @@ export default Plugin.define({
             }
           }
 
-          const pr = gh(dir, `pr view ${JSON.stringify(record.branch)} --json state,url,headRefOid`)
-          if (pr.code !== 0 || String(JSON.parse(pr.out || "{}").state).toUpperCase() !== "MERGED") {
-            return { content: `refused: the PR for ${record.branch} is not merged yet — the user merges` }
+          const pr = gh(dir, `pr view ${JSON.stringify(record.branch)} --json state,url,headRefOid,number`)
+          const view = pr.code === 0 ? (() => { try { return JSON.parse(pr.out || "{}") } catch { return {} } })() : {}
+          let deliveredNote = ""
+          if (String(view.state ?? "").toUpperCase() === "MERGED") {
+            record.prURL = view.url
+            record.mergedHead = view.headRefOid ? String(view.headRefOid) : undefined
+          } else {
+            // Delivered by another PR: the issue is closed and the branch holds
+            // nothing that is not on main. Finish it like a merge, no question.
+            const delivered = deliveredElsewhere(record)
+            if (!delivered.delivered) {
+              return { content: `refused: the PR for ${record.branch} is not merged and the slice is not delivered otherwise (${delivered.why}) — the user merges${delivered.ahead ? "; ask the user before removing those commits (/abandon)" : ""}` }
+            }
+            record.mergedHead = delivered.remoteTip
+            deliveredNote = "delivered elsewhere (issue closed, nothing on the branch beyond main)"
+            if (String(view.state ?? "").toUpperCase() === "OPEN" && view.number) {
+              const closed = gh(canonical, `pr close ${view.number} --comment ${shellQuote(`Slice #${record.issue} was delivered elsewhere and this branch has nothing that is not on main; closing.`)}`)
+              deliveredNote += closed.code === 0 ? `, PR #${view.number} closed` : `, PR #${view.number} could NOT be closed`
+            }
           }
-          const merged = JSON.parse(pr.out)
-          record.prURL = merged.url
-          record.mergedHead = merged.headRefOid ? String(merged.headRefOid) : undefined
           updateSlice<SliceRecord>(canonical, input.issue, (current) => (current ? { ...current, mergedHead: record.mergedHead } : current))
           ensureLabel(canonical, "status:cleanup-pending")
           if (gh(canonical, `issue edit ${input.issue} --add-label status:cleanup-pending`).code !== 0) {
@@ -1311,12 +1362,23 @@ export default Plugin.define({
           }
           const sandboxNote = teardown.skipped ?? "sandbox torn down"
 
+          if (deliveredNote) {
+            // The worker may have committed while it was being stopped: check
+            // again now that it is stopped, before anything is removed.
+            const again = deliveredElsewhere(record)
+            if (!again.delivered) {
+              return { content: `refused: ${again.why} (checked again after stopping the worker); ${sandboxNote}, worktree and session kept${again.ahead ? "; ask the user before removing those commits (/abandon)" : ""}` }
+            }
+          }
           const status = gitIn(record.directory, "status --porcelain")
           if (status.out.trim()) {
             return { content: `refused: worktree ${record.directory} is dirty — commit or stash first (unpushed work is never lost); ${sandboxNote}, worktree and session kept` }
           }
-          gitIn(record.directory, `fetch origin ${JSON.stringify(record.branch)}`)
-          const unpushed = gitIn(record.directory, `log origin/${record.branch}..HEAD --oneline`)
+          // A delivered-elsewhere slice was already checked against main, which
+          // is stricter than "pushed"; its branch may never have been pushed.
+          const unpushed = deliveredNote
+            ? { out: "" }
+            : (gitIn(record.directory, `fetch origin ${JSON.stringify(record.branch)}`), gitIn(record.directory, `log origin/${record.branch}..HEAD --oneline`))
           if (unpushed.out.trim()) {
             return { content: `refused: ${record.directory} has unpushed commits (${unpushed.out.trim().split("\n").length}); ${sandboxNote}, worktree and session kept` }
           }
@@ -1330,7 +1392,8 @@ export default Plugin.define({
             const cls = classifyWorktreeError(error)
             return { content: `refused: worktree removal failed — ${error?.message ?? error} (${cls.hint})` }
           }
-          gitIn(canonical, `branch -d ${JSON.stringify(record.branch)}`)
+          // -D only when every commit on it was just shown to be on main.
+          gitIn(canonical, `branch ${deliveredNote ? "-D" : "-d"} ${JSON.stringify(record.branch)}`)
           // The local cleanup is done: record that first, so a retry resumes here.
           updateSlice<SliceRecord>(canonical, input.issue, (current) => {
             if (current) current.cleanupComplete = true
@@ -1349,7 +1412,7 @@ export default Plugin.define({
           }
 
           return {
-            content: `slice #${input.issue} finished: ${sandboxNote}, worktree and local branch removed, ${remoteNote}, ${retired}; issue and PRD closure recorded by status:cleanup-pending`,
+            content: `slice #${input.issue} finished${deliveredNote ? ` (${deliveredNote})` : ""}: ${sandboxNote}, worktree and local branch removed, ${remoteNote}, ${retired}; issue and PRD closure recorded by status:cleanup-pending`,
           }
         },
       )
@@ -1602,6 +1665,13 @@ export default Plugin.define({
         if (sessionID) {
           await ctx.session.prompt({ sessionID: sessionID as any, text: `Slice #${record.issue} is BLOCKED: ${reason}.${record.prURL ? ` PR: ${record.prURL}` : ""} Its slot is free.`, delivery: "queue" } as any).catch(() => undefined)
         }
+      },
+      delivered: (record) => {
+        const d = deliveredElsewhere(record)
+        if (d.delivered) return { state: "delivered" }
+        if (d.ahead) return { state: "ahead", why: d.why }
+        if (d.error) return { state: "error", why: d.why }
+        return { state: "open" }
       },
       readyIssues: () => {
         const res = gh(canonical, "issue list --state open --label status:ready --limit 200 --json number,title,labels,state,body")

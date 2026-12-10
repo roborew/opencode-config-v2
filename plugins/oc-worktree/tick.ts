@@ -79,6 +79,12 @@ export interface TickDeps {
   /** the full teardown for a merged slice; returns its summary */
   finish(record: SliceRecord): Promise<{ done: boolean; summary: string }>
   block(record: SliceRecord, reason: string): Promise<void>
+  /**
+   * Delivered without its own PR merging: the issue is closed and nothing on
+   * the branch is missing from main. "ahead" when the issue is closed but the
+   * branch holds commits that are not on main; "open" while the issue is open.
+   */
+  delivered?(record: SliceRecord): { state: "delivered" } | { state: "ahead"; why: string } | { state: "open" } | { state: "error"; why: string }
   /** open issues labelled status:ready */
   readyIssues(): IssueInfo[] | "error"
   /** head branch names of the project's PRs in any state, or "error" */
@@ -334,7 +340,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   const views = new Map<number, PRView | undefined | "error">()
   await payOwed(deps, report)
 
-  for (const record of deps.records()) {
+  for (let record of deps.records()) {
     if (deps.paused()) {
       report.paused = true
       report.lines.push("paused during the pass: stopped before the remaining slices")
@@ -345,6 +351,32 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
     if (pr === "error") {
       report.lines.push(`#${record.issue}: GitHub could not be read; nothing done`)
       continue
+    }
+    if (pr === undefined || pr.state !== "MERGED") {
+      // A delivered slice whose local cleanup already finished only has the
+      // rest to retry, whatever the issue says now.
+      const delivered = record.cleanupComplete && record.terminal?.kind === "delivered"
+        ? { state: "delivered" as const }
+        : deps.delivered?.(record)
+      if (delivered && delivered.state !== "delivered" && delivered.state !== "error" && record.terminal?.kind === "delivered" && !record.cleanupComplete) {
+        // Delivery no longer holds (the issue reopened, or new commits): the
+        // provisional mark goes, so the slice counts and is watched again.
+        deps.update(record.issue, (r) => (r ? { ...r, terminal: undefined } : r))
+        record = { ...record, terminal: undefined }
+      }
+      if (delivered?.state === "delivered") {
+        try {
+          await terminal(deps, record, pr, report, "delivered")
+        } catch (error: any) {
+          report.lines.push(`#${record.issue}: ${error?.message ?? error}`)
+        }
+        continue
+      }
+      if (delivered?.state === "ahead") {
+        if (record.state !== "blocked") await deps.block(record, `${delivered.why}; nothing was removed — decide whether to keep that work or /abandon it`)
+        report.lines.push(`#${record.issue}: ${delivered.why}; BLOCKED for a decision`)
+        continue
+      }
     }
     if (!pr) {
       await heartbeat(deps, record, undefined, now, stuckHours, report, record.state === "building" ? "the worker to open a PR" : record.state)
@@ -601,26 +633,31 @@ async function announceReady(deps: TickDeps, record: SliceRecord, pr: PRView, no
   }
 }
 
-/** Merged: notify, tear down, comment. Closed: BLOCKED and notify. Each step once. */
-async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView, report: TickReport) {
-  const kind = pr.state === "MERGED" ? "merged" : "closed"
+/**
+ * Merged, or delivered elsewhere (issue closed, nothing beyond main): notify,
+ * tear down, comment. Closed unmerged: BLOCKED and notify. Each step once.
+ */
+async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView | undefined, report: TickReport, as?: "delivered") {
+  const kind = as ?? (pr?.state === "MERGED" ? "merged" : "closed")
   deps.update(record.issue, (r) => (r && r.terminal?.kind !== kind ? { ...r, terminal: { kind } } : r))
   let current = deps.records().find((r) => r.issue === record.issue) ?? record
   if (!current.terminal?.freed) {
     // Only a slice that still held its slot frees one: an open PR whose gate
     // passed gave its slot back already. Reported once, whatever happens next.
-    const held = current.state !== "blocked" && !(pr.head && deps.gatePassed(current, pr.head))
+    const held = current.state !== "blocked" && !(pr?.head && deps.gatePassed(current, pr.head))
     if (held) report.freed.push(record.issue)
     deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, freed: true } } : r))
   }
   if (!current.terminal?.notified) {
     const text = kind === "merged"
-      ? `PR #${pr.number} for slice #${record.issue} is MERGED: ${pr.url}. The slice tick is tearing it down and will report what it removed.`
-      : `PR #${pr.number} for slice #${record.issue} was CLOSED without merging. The slice is BLOCKED until you decide whether to reopen it or close the slice.`
+      ? `PR #${pr!.number} for slice #${record.issue} is MERGED: ${pr!.url}. The slice tick is tearing it down and will report what it removed.`
+      : kind === "delivered"
+        ? `Slice #${record.issue} was delivered elsewhere: its issue is closed and its branch has nothing that is not on main. The slice tick is tearing it down without asking and will report what it removed.`
+        : `PR #${pr!.number} for slice #${record.issue} was CLOSED without merging. The slice is BLOCKED until you decide whether to reopen it or close the slice.`
     if (await deps.notify(text)) deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, notified: true } } : r))
   }
   if (kind === "closed") {
-    if (current.state !== "blocked") await deps.block(current, `PR #${pr.number} was closed without merging`)
+    if (current.state !== "blocked") await deps.block(current, `PR #${pr!.number} was closed without merging`)
     report.lines.push(`#${record.issue}: PR closed; BLOCKED`)
     return
   }
@@ -632,8 +669,8 @@ async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView, report:
     // by later ticks until it is delivered.
     const owed: Owed = {
       issue: record.issue,
-      comment: `Merged in #${pr.number}; cleaned up: ${result.summary}`,
-      notice: `Slice #${record.issue} is merged and cleaned up: ${result.summary}`,
+      comment: kind === "delivered" ? `Delivered elsewhere; cleaned up: ${result.summary}` : `Merged in #${pr!.number}; cleaned up: ${result.summary}`,
+      notice: `Slice #${record.issue} is ${kind === "delivered" ? "delivered" : "merged"} and cleaned up: ${result.summary}`,
     }
     deps.setOwed([...deps.owed().filter((o) => o.issue !== record.issue), owed])
     await payOwed(deps, report, record.issue)
@@ -643,7 +680,7 @@ async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView, report:
   // One progress comment per outcome while cleanup is unfinished.
   const key = hash(result.summary)
   if (current.terminal?.commented !== key) {
-    const body = `Merged in #${pr.number}; cleanup not finished: ${result.summary} (the slice tick retries)`
+    const body = `${kind === "delivered" ? "Delivered elsewhere" : `Merged in #${pr!.number}`}; cleanup not finished: ${result.summary} (the slice tick retries)`
     if (deps.comment("issue", record.issue, body)) {
       deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, commented: key } } : r))
     }

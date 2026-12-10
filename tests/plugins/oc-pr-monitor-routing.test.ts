@@ -689,6 +689,9 @@ describe("PR monitor coordinator lifecycle", () => {
       const commands: string[] = []
       mocks.execSync.mockImplementation((command: string) => {
         commands.push(command)
+        // GitHub keeps the labels the monitor edits, and the next read shows them.
+        const edit = command.match(/^gh pr edit 12 --(add|remove)-label (\S+)$/)
+        if (edit) pr.labels = edit[1] === "add" ? [...new Set([...(pr.labels ?? []), edit[2]!])] : (pr.labels ?? []).filter((l) => l !== edit[2])
         if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
         return Buffer.from("")
       })

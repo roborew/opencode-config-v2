@@ -412,6 +412,11 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         continue
       }
       if (pr.head && record.prHead !== pr.head) deps.update(record.issue, (r) => (r ? { ...r, prHead: pr.head } : r))
+      // Slices that went READY before READY kept its issue at status:in-review
+      // (ADR 0022) still say status:ready there: move them once.
+      if (record.state === "ready" && !record.readyLabelFixed && !record.pendingLabel) {
+        if (deps.label("issue", record.issue, ["status:in-review"], ["status:ready"])) deps.update(record.issue, (r) => (r ? { ...r, readyLabelFixed: true } : r))
+      }
       // A monitor that polls but cannot reach its worker (the session was
       // deleted) is no use: the tick then delivers, on a new session if needed.
       // The same goes for a monitor still prompting a session the tick replaced.
@@ -436,6 +441,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         continue
       }
       const fresh = () => deps.records().find((r) => r.issue === record.issue)
+      // READY may be left for another state below (back to Claude after new
+      // commits): the withdrawal is owed either way.
+      const wasReady = fresh()?.state === "ready"
       let why = "nothing"
       for (const decision of decisions) {
         const current = fresh()
@@ -452,7 +460,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         }
       }
       const after = fresh()
-      if (after && after.state === "ready" && !decisions.some((d) => d.kind === "ready")) await withdrawReady(deps, after, pr, why)
+      if (after && (after.state === "ready" || wasReady) && !decisions.some((d) => d.kind === "ready")) await withdrawReady(deps, after, pr, why)
       const latest = fresh()
       if (latest) {
         const waiting = waitingFor(latest, decisions) || why
@@ -785,7 +793,9 @@ async function payOwed(deps: TickDeps, report: TickReport, issue?: number) {
  * The monitor does the same; whichever comes first does it, once.
  */
 async function withdrawReady(deps: TickDeps, record: SliceRecord, pr: PRView, why: string) {
-  if (!(await deps.setState(record, "in-review"))) return
+  // A slice that already left READY (for the Claude stage) keeps its new state.
+  if (record.state === "ready" && !(await deps.setState(record, "in-review"))) return
+  if (record.state === "blocked" || record.state === "building") return
   let withdrawn = false
   deps.update(record.issue, (r) => {
     const known = r?.announced

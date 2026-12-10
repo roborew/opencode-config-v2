@@ -227,6 +227,8 @@ export type SliceRecord = {
   prHead?: string
   /** the PR head GitHub merged, so finish deletes the remote branch only at that tip */
   mergedHead?: string
+  /** a READY slice's issue was moved from status:ready to status:in-review (ADR 0022) */
+  readyLabelFixed?: boolean
 }
 
 /** One dispatch of follow-up work to a slice's worker. */

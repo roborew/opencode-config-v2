@@ -93,6 +93,8 @@ type WatchRecord = {
   claudeWokenFor?: string
   claudeWakePending?: string
   prLabelled?: boolean
+  /** the PR labels the latest poll read */
+  seenLabels?: string[]
   gateStatus?: string
   /** the canonical checkout of the project this watch belongs to */
   canonical?: string
@@ -248,10 +250,16 @@ export default Plugin.define({
 
     /** Mirror the waiting state on the PR itself, where the reviewer looks. */
     const setPRLabel = (watch: WatchRecord, on: boolean) => {
-      if (on === Boolean(watch.prLabelled)) return
+      // The labels this poll read are the truth; the cache only stands in
+      // when there was no read (the tick may have changed the label since).
+      const has = watch.seenLabels ? watch.seenLabels.includes(CLAUDE_LABEL) : Boolean(watch.prLabelled)
+      if (on === has) return
       if (on) ensureClaudeLabel(watch)
       const update = gh(`pr edit ${watch.pr} --${on ? "add" : "remove"}-label ${CLAUDE_LABEL}`, watch.repoDir)
-      if (update.code === 0) watch.prLabelled = on
+      if (update.code === 0) {
+        watch.prLabelled = on
+        if (watch.seenLabels) watch.seenLabels = on ? [...watch.seenLabels, CLAUDE_LABEL] : watch.seenLabels.filter((l) => l !== CLAUDE_LABEL)
+      }
       else console.error(`[oc-pr-monitor] PR #${watch.pr}: could not ${on ? "add" : "remove"} ${CLAUDE_LABEL}; will retry`)
     }
 
@@ -558,6 +566,7 @@ export default Plugin.define({
       if (!isCurrent(watch)) return
       if (!fetched) return
       const snapshot = fetched.snapshot
+      watch.seenLabels = snapshot.labels
       if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") setPRLabel(watch, false)
       if (snapshot.state === "MERGED") {
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
@@ -644,14 +653,19 @@ export default Plugin.define({
       if (baseReady && config.claude) {
         // One Claude memory per slice, shared with the slice tick (ADR 0021):
         // the record's wins, so a stage the tick closed stays closed here too.
-        const shared = fresh.claude ?? {}
+        // A field the record has cleared (say, the tick closed a wait and
+        // dropped its deadline) stays cleared: an old deadline must not time
+        // out the next wait at once.
         sharedClaude = fresh.claude
-        watch.claudeSince = shared.since ?? watch.claudeSince
-        watch.claudePhase = shared.phase ?? watch.claudePhase
-        watch.claudeClosedAt = shared.closedAt ?? watch.claudeClosedAt
-        watch.claudeClosedHead = shared.closedHead ?? watch.claudeClosedHead
-        watch.claudeNote = shared.note ?? watch.claudeNote
-        watch.claudeWokenFor = shared.wokenFor ?? watch.claudeWokenFor
+        if (fresh.claude) {
+          const shared = fresh.claude
+          watch.claudeSince = shared.since
+          watch.claudePhase = shared.phase
+          watch.claudeClosedAt = shared.closedAt
+          watch.claudeClosedHead = shared.closedHead
+          watch.claudeNote = shared.note
+          watch.claudeWokenFor = shared.wokenFor
+        }
         claude = claudeGate({
           snapshot,
           reviewer: config.claude,

@@ -344,9 +344,7 @@ export function claudeGate(input: {
   const { snapshot, reviewer, pr, now, memory, log } = input
   const labels = snapshot.labels ?? []
   const head = snapshot.head
-  const rereviewAt = labels.includes("claude:rereview")
-    ? Math.max(0, ...(snapshot.labelEvents ?? []).filter((e) => e.name === "claude:rereview").map((e) => time(e.createdAt)))
-    : 0
+  const rereviewAt = rereviewTime(snapshot)
   const reopened = memory.closedAt !== undefined && rereviewAt > memory.closedAt
   const parsed = (snapshot.comments ?? [])
     .map((c) => parseClaudeComment(c, reviewer.authors, pr))
@@ -362,7 +360,9 @@ export function claudeGate(input: {
   // reopens for a verification of the new head.
   const covered = signedOffSha(parsed, rereviewAt)
   const drifted = Boolean(head && covered && !sameSha(head, covered))
-  const heldHere = !drifted || (memory.closedHead !== undefined && sameSha(memory.closedHead, head))
+  // A close holds for the head it was made at; one recorded before closedHead
+  // existed holds while Claude's sign-off still covers the head.
+  const heldHere = !head || (memory.closedHead !== undefined ? sameSha(memory.closedHead, head) : !drifted)
   if (memory.closedAt !== undefined && !reopened && heldHere) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
   const state = reopened ? { reopened } : {}
   if (labels.includes("claude:skip")) return { ...state, action: "ready" }
@@ -378,10 +378,9 @@ export function claudeGate(input: {
 
   const review = newest("review", (c) => time(c.createdAt) >= rereviewAt)
   if (!review) return waitFor("review")
-  if (review.verdict === "clear") return drifted ? waitFor("verify") : { ...state, action: "ready" }
-
   // Only answers newer than this review count: a re-review may reuse its SHA.
   const answers = (c: CommentBase) => time(c.createdAt) >= time(review.createdAt) && sameSha(c.reviewSha, review.reviewSha)
+  // A verification answers a clear review too (head drift after it).
   const verify = newest("verify", answers)
   if (verify) {
     if (drifted && verify.verifiedSha) return waitFor("verify")
@@ -389,6 +388,7 @@ export function claudeGate(input: {
       verify.result === "all-verified" ? "all verified" : `${verify.openItems} items open, see comment`
     return { ...state, action: "ready", note: `Claude verification: ${summary}` }
   }
+  if (review.verdict === "clear") return drifted ? waitFor("verify") : { ...state, action: "ready" }
   const answered = newest("response", answers)
   const broken = newest("invalid", (c) => c.of === "response" && time(c.createdAt) >= time(review.createdAt))
   const latestIsBroken = broken && (!answered || time(broken.createdAt) > time(answered.createdAt))
@@ -410,14 +410,27 @@ export function claudeGate(input: {
  * whatever head there is, as before).
  */
 export function signedOffSha(parsed: ClaudeComment[], since = 0): string | undefined {
+  const { review, verify } = currentClaudeRound(parsed, since)
+  if (!review) return undefined
+  if (verify) return verify.verifiedSha
+  return review.verdict === "clear" ? review.reviewSha : undefined
+}
+
+/** The newest review since `since` (a claude:rereview), and the newest verification answering it. */
+export function currentClaudeRound(parsed: ClaudeComment[], since = 0): { review?: ClaudeReview; verify?: ClaudeVerify } {
   const sorted = parsed.filter((c) => c.kind !== "invalid" && time(c.createdAt) >= since).sort((a, b) => time(a.createdAt) - time(b.createdAt))
   const review = sorted.filter((c): c is ClaudeReview => c.kind === "review").at(-1)
-  if (!review) return undefined
+  if (!review) return {}
   const verify = sorted
     .filter((c): c is ClaudeVerify => c.kind === "verify" && time(c.createdAt) >= time(review.createdAt) && sameSha(c.reviewSha, review.reviewSha))
     .at(-1)
-  if (verify) return verify.verifiedSha
-  return review.verdict === "clear" ? review.reviewSha : undefined
+  return { review, verify }
+}
+
+/** When claude:rereview was last added, if it is on the PR; 0 otherwise. */
+export function rereviewTime(snapshot: PRSnapshot): number {
+  if (!(snapshot.labels ?? []).includes("claude:rereview")) return 0
+  return Math.max(0, ...(snapshot.labelEvents ?? []).filter((e) => e.name === "claude:rereview").map((e) => time(e.createdAt)))
 }
 
 /** The wake text carrying the Claude items the worker must act on. */

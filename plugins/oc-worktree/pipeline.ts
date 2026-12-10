@@ -1,5 +1,5 @@
 import type { ReviewConfig } from "../oc-pr-monitor/config"
-import { claudeGate, isReady, parseClaudeComment, threadGate } from "../oc-pr-monitor/lib"
+import { claudeGate, currentClaudeRound, isReady, parseClaudeComment, rereviewTime, threadGate, type ClaudeComment } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import type { SliceRecord } from "./lib"
 
@@ -12,6 +12,8 @@ import type { SliceRecord } from "./lib"
  * for the rest: PRs whose record is gone, PRs opened outside slice_start, PRs
  * a restart left behind. It reads only GitHub, writes only labels, wakes no
  * worker and posts no comment, so it is safe to run with the autopilot off.
+ * It adds claude:needs-human but never removes it: the merge gate and the
+ * owner set that label too, and only they know when it is settled.
  */
 
 export const PIPELINE = {
@@ -99,13 +101,12 @@ export function planPipeline(pr: PRView, config: ReviewConfig, now: number): Pip
   return plan("signed-off", [], [PIPELINE.claudeReview, PIPELINE.changesRequested], "Claude's sign-off covers the head; the merge gate decides")
 }
 
+/** Whether the verification of the current review (after any claude:rereview) left items open. */
 function latestVerifyOpen(pr: PRView, config: ReviewConfig): boolean {
-  const verifies = (pr.comments ?? [])
+  const parsed = (pr.comments ?? [])
     .map((c) => parseClaudeComment(c, config.claude!.authors, pr.number))
-    .filter((c) => c?.kind === "verify")
-    .sort((a, b) => Date.parse(a!.createdAt) - Date.parse(b!.createdAt))
-  const last = verifies.at(-1)
-  return last?.kind === "verify" && last.result === "open-items"
+    .filter((c): c is ClaudeComment => c !== undefined)
+  return currentClaudeRound(parsed, rereviewTime(pr)).verify?.result === "open-items"
 }
 
 /**
@@ -137,12 +138,12 @@ export async function pipelinePass(deps: PipelineDeps): Promise<string[]> {
   const config = deps.projectReviewConfig()
   const now = deps.now()
   for (const listed of prs) {
-    if (listed.isDraft || listed.bot || owned.has(listed.headRefName)) continue
+    if (listed.isDraft || listed.bot || owned.has(listed.headRefName) || listed.labels.includes("claude:skip")) continue
     for (const move of issueMoves(listed, (n) => deps.issue(n))) {
       if (deps.label("issue", move.issue, [PIPELINE.inReview], move.remove)) lines.push(`#${move.issue}: ${move.remove.join(", ")} → ${PIPELINE.inReview} (PR #${listed.number} is open)`)
       else lines.push(`#${move.issue}: could not set ${PIPELINE.inReview}; retried next tick`)
     }
-    if (listed.labels.includes("claude:skip") || !config.claude) continue
+    if (!config.claude) continue
     const pr = await deps.prView(listed.number)
     if (!pr || !pr.complete || pr.state !== "OPEN") {
       if (!pr || !pr.complete) lines.push(`PR #${listed.number}: could not be read in full; labels left as they are`)

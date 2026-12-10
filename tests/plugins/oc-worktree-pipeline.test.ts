@@ -108,6 +108,23 @@ describe("Claude gate: sign-off covers one head", () => {
     expect(gate(snap(RETRIGGER, fatebox), 8, closed)).toMatchObject({ action: "wait", phase: "verify" })
   })
 
+  it("a timeout with no sign-off holds for its head only (CodeRabbit, PR 31)", () => {
+    const closed = { closedAt: T0 + 4 * HOUR, closedHead: REVIEWED, note: "Claude review not received within 3 h" }
+    expect(gate(snap(REVIEWED, []), 5, closed)).toEqual({ action: "ready", note: closed.note })
+    expect(gate(snap(HEAD, []), 5, closed)).toMatchObject({ action: "wait", phase: "review" })
+  })
+
+  it("a new verification of the moved head reports its own result, not the cached note", () => {
+    const closed = { closedAt: T0 + 2.5 * HOUR, closedHead: REVIEWED, note: "Claude verification: all verified" }
+    const later = [...fatebox, verify(4, HEAD, "open-items")]
+    expect(gate(snap(HEAD, later), 4.1, closed)).toEqual({ action: "ready", note: "Claude verification: 1 items open, see comment" })
+  })
+
+  it("reports a verification that answers a clear review", () => {
+    const clearThenVerify = [review(1, REVIEWED, "clear"), { ...verify(2, HEAD, "open-items") }]
+    expect(gate(snap(HEAD, clearThenVerify), 3)).toEqual({ action: "ready", note: "Claude verification: 1 items open, see comment" })
+  })
+
   it("a verification that names no head is taken to cover the head, as before", () => {
     const legacy = verify(2.5, REVIEWED)
     const noSha = { ...legacy, body: legacy.body.replace(/"verified_sha":"[0-9a-f]+",/, "").replace(` sha=${REVIEWED} -->`, " -->") }
@@ -135,6 +152,13 @@ describe("planPipeline (PRs without a slice record)", () => {
   })
   it("verified at head with open items → claude:needs-human", () => {
     expect(planPipeline(view(REVIEWED, [review(0.1), response(0.5), verify(2.5, REVIEWED, "open-items")]), config, now)).toMatchObject({ stage: "open-items", add: ["claude:needs-human"] })
+  })
+  it("a clear re-review after open items is signed off, not open-items", () => {
+    const rereview = view(REVIEWED, [review(0.1), response(0.5), verify(1, REVIEWED, "open-items"), review(2, REVIEWED, "clear")], {
+      labels: ["claude:rereview"],
+      labelEvents: [{ name: "claude:rereview", createdAt: at(1.5) }],
+    })
+    expect(planPipeline(rereview, config, now).stage).toBe("signed-off")
   })
   it("CI or threads pending: labels left alone", () => {
     expect(planPipeline(view(HEAD, fatebox, { checks: [{ name: "ci-ok", state: "pending" }] }), config, now)).toMatchObject({ stage: "ci", add: [], remove: [] })
@@ -210,6 +234,12 @@ describe("pipelinePass", () => {
       { target: "pr", number: 171, add: ["status:claude-review"], remove: [] },
     ])
     expect(lines.join("\n")).toContain("PR #171 (no slice record): +status:claude-review")
+  })
+
+  it("leaves claude:skip PRs and the issues they close alone", async () => {
+    const { calls, fetched } = await run([listed(5, { labels: ["claude:skip"], body: "Closes #156" })])
+    expect(calls).toEqual([])
+    expect(fetched).toEqual([])
   })
 
   it("skips drafts, bots and PRs a slice record owns", async () => {

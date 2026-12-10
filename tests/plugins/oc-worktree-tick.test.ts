@@ -571,6 +571,15 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.world.newSessions[0]!.seed).toContain("tests (cancelled)")
   })
 
+  it("delivers new feedback itself while the monitor still prompts a session it replaced", async () => {
+    // The tick moved the slice to followup-73-1; the old watch has not re-registered.
+    const h = harness({ records: [slice(73, { sessionID: "followup-73-1", monitorAt: T0 - MINUTE, monitorSession: "worker-73" })] })
+    h.world.sessions.add("followup-73-1")
+    h.world.prs.set(73, failing())
+    await h.tick()
+    expect(h.to("followup-73-1")).toHaveLength(1)
+  })
+
   it("does not send CI feedback while the worker merges main, and keys conflicts by main's tip", async () => {
     const h = harness({ records: [slice(73, { monitorAt: T0 - HOUR })] })
     h.world.prs.set(73, { ...failing(), mergeable: "CONFLICTING", baseRefOid: "aaa" })

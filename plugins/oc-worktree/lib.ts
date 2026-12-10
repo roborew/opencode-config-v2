@@ -216,6 +216,8 @@ export type SliceRecord = {
   terminal?: { kind: "merged" | "closed"; notified?: boolean; commented?: string; freed?: boolean }
   /** what the slice waited for at the last slice tick, for /autopilot status */
   waiting?: string
+  /** the worker session the live monitor prompts (with monitorAt) */
+  monitorSession?: string
   /** the open PR's head at the last slice tick, for the manual slot count */
   prHead?: string
   /** the PR head GitHub merged, so finish deletes the remote branch only at that tip */

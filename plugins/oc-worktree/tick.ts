@@ -356,8 +356,10 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       if (pr.head && record.prHead !== pr.head) deps.update(record.issue, (r) => (r ? { ...r, prHead: pr.head } : r))
       // A monitor that polls but cannot reach its worker (the session was
       // deleted) is no use: the tick then delivers, on a new session if needed.
+      // The same goes for a monitor still prompting a session the tick replaced.
       const monitorAlive = record.monitorAt !== undefined && now - record.monitorAt < monitorStaleMinutes * 60_000 &&
-        Boolean(record.sessionID) && await deps.sessionAlive(record.sessionID!)
+        Boolean(record.sessionID) && (record.monitorSession === undefined || record.monitorSession === record.sessionID) &&
+        await deps.sessionAlive(record.sessionID!)
       const { decisions, claude } = decide({ record, pr, config: deps.reviewConfig(record), now, monitorAlive })
       if (claude) deps.update(record.issue, (r) => (r ? { ...r, claude } : r))
       const fresh = () => deps.records().find((r) => r.issue === record.issue)

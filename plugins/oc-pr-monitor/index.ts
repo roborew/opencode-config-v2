@@ -549,7 +549,9 @@ export default Plugin.define({
       }
       await retryPendingLabel(watch)
       // Tells the slice tick this slice's monitor is alive (ADR 0021).
-      updateSlice<SliceRecord>(canonical, watch.slice, (current) => (current ? { ...current, monitorAt: Date.now() } : current))
+      // With the session it prompts: after the tick hands the slice to a new
+      // session, this watch no longer reaches the worker (ADR 0021).
+      updateSlice<SliceRecord>(canonical, watch.slice, (current) => (current ? { ...current, monitorAt: Date.now(), monitorSession: watch.sessionID } : current))
       const observed = ledgerState(watch)
       const fetched = await fetchSnapshot(watch)
       if (!isCurrent(watch)) return

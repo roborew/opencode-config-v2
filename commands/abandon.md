@@ -9,6 +9,8 @@ Arguments: $ARGUMENTS
 
 Run from the main checkout. This is a utility, not a delivery phase.
 
+A delivered slice (PR merged, or issue closed with nothing on its branch beyond main) is not abandoned: `slice_finish` cleans it up without asking. Use `/abandon` only for work that was not delivered.
+
 The arguments name issue numbers (`#12 #14`) or `all`. With no arguments, ask which slices with the `question` tool.
 
 1. Unless autopilot is already off, call `slice_tick` with `action: "off"` first, so the scheduler does not start the same issues again while you work. Say that you turned it off and that `/autopilot on` turns it back on.

@@ -735,6 +735,31 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.labelled(LABELS.claudeReview, "add")).toEqual([])
   })
 
+  it("tears down a slice delivered elsewhere without asking, then fills its slot", async () => {
+    // blocshed #204: delivered by another PR, issue closed, its own branch empty.
+    const h = harness({ records: [slice(204, { state: "building" })] })
+    h.world.prs.set(204, undefined)
+    h.world.ready = [74].map((number) => ({ number, title: `Issue ${number}`, labels: ["status:ready"], state: "OPEN", body: "" }))
+    const report = await runTick({ ...h.deps(), delivered: () => ({ state: "delivered" }) })
+    expect(h.world.finished).toEqual([204])
+    expect(h.world.blocked).toEqual([])
+    expect(h.record(204)).toBeUndefined()
+    expect(h.world.comments.find((c) => c.number === 204)?.body).toMatch(/^Delivered elsewhere; cleaned up/)
+    expect(h.world.notices.some((t) => t.includes("delivered elsewhere"))).toBe(true)
+    expect(h.world.started).toEqual([74])
+    expect(report.freed).toEqual([204])
+  })
+
+  it("asks (BLOCKED, nothing removed) when a closed issue's branch has commits not on main", async () => {
+    const h = harness({ records: [slice(205, { state: "in-review" })] })
+    h.world.prs.set(205, undefined)
+    const why = "issue #205 is closed but slice/205-x has 2 commit(s) that are not on main"
+    await runTick({ ...h.deps(), delivered: () => ({ state: "ahead", why }) })
+    expect(h.world.finished).toEqual([])
+    expect(h.world.blocked[0]?.reason).toContain(why)
+    expect(h.record(205)?.state).toBe("blocked")
+  })
+
   it("starts nothing while there is no coordinator to report to", async () => {
     const h = harness({ records: [slice(73)] })
     h.world.ready = [74, 75].map((number) => ({ number, title: `Issue ${number}`, labels: ["status:ready"], state: "OPEN", body: "" }))

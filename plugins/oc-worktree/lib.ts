@@ -218,7 +218,7 @@ export type SliceRecord = {
   /** what the tick last saw, to tell a stuck slice from a moving one */
   progress?: { sig: string; at: number; stuckNoted?: string }
   /** merge-watch claims, so a re-run never repeats a notice */
-  terminal?: { kind: "merged" | "closed"; notified?: boolean; commented?: string; freed?: boolean }
+  terminal?: { kind: "merged" | "closed" | "delivered"; notified?: boolean; commented?: string; freed?: boolean }
   /** what the slice waited for at the last slice tick, for /autopilot status */
   waiting?: string
   /** the worker session the live monitor prompts (with monitorAt) */

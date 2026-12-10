@@ -131,6 +131,18 @@ export type ReadyAnnouncement = {
   coordinator?: boolean | number
 }
 
+/**
+ * The slot rule for a direct slice_start, from the record alone (the tick
+ * reads the PR itself): a slice holds its slot until sandbox_gate passed on
+ * the PR head the last tick saw. An unknown head holds it.
+ */
+export function holdsSlotFromRecord(record: SliceRecord, gatePassed: string | undefined, contains: (passed: string, head: string) => boolean): boolean {
+  if (record.state === "blocked" || record.terminal || record.cleanupComplete) return false
+  if (record.state === "building") return true
+  if (!gatePassed || !record.prHead) return true
+  return !contains(gatePassed, record.prHead)
+}
+
 /** A claim not confirmed within this long is taken to have died with its process. */
 export const CLAIM_PENDING_MS = 10 * 60_000
 

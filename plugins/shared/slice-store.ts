@@ -284,7 +284,12 @@ const liveTicks = new Set<string>()
  * TICK_LOCK_STALE_MS. The takeover itself runs under the store's recovery
  * lock and re-checks the lock it is about to remove.
  */
-export function tryTickLock(canonical: string, now = Date.now()): (() => void) | undefined {
+export type TickLock = (() => void) & {
+  /** false once another tick took the lock over: the holder must stop (its fence) */
+  holds: () => boolean
+}
+
+export function tryTickLock(canonical: string, now = Date.now()): TickLock | undefined {
   ensureDir(canonical)
   const lock = tickLockPath(canonical)
   const token = `${process.pid} ${randomUUID()}`
@@ -318,7 +323,7 @@ export function tryTickLock(canonical: string, now = Date.now()): (() => void) |
         } catch { }
       }, TICK_LOCK_REFRESH_MS)
       refresh.unref?.()
-      return () => {
+      const release = () => {
         clearInterval(refresh)
         liveTicks.delete(token)
         withLock(canonical, 0, () => {
@@ -327,6 +332,14 @@ export function tryTickLock(canonical: string, now = Date.now()): (() => void) |
           } catch { }
         })
       }
+      const holds = () => {
+        try {
+          return readFileSync(lock, "utf8") === token
+        } catch {
+          return false
+        }
+      }
+      return Object.assign(release, { holds })
     }
     const removed = withLock(canonical, 0, () => {
       let contents: string

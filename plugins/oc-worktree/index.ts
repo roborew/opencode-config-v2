@@ -14,6 +14,7 @@ import {
   removalGuard,
   slugify,
   statusRemovals,
+  holdsSlotFromRecord,
 } from "./lib"
 import {
   destroySandbox,
@@ -788,13 +789,8 @@ export default Plugin.define({
           // again before each start, and calls in with fromTick. A direct call
           // uses the same rule from the record: a slice holds its slot until
           // sandbox_gate passed on the PR head the last tick saw.
-          const active = context?.fromTick ? [] : (await activeSlices()).filter((s) => {
-            if (s.state === "blocked" || s.terminal || s.cleanupComplete) return false
-            if (s.state === "building") return true
-            const passed = readGatePassed(canonical, String(s.issue))
-            if (!passed) return true
-            return s.prHead ? !gatePassedOn(s, passed, s.prHead) : false
-          })
+          const active = context?.fromTick ? [] : (await activeSlices()).filter((s) =>
+            holdsSlotFromRecord(s, readGatePassed(canonical, String(s.issue)), (passed, head) => gatePassedOn(s, passed, head)))
           if (active.length >= maxParallel) {
             return {
               content: `BLOCKED: all ${maxParallel} parallel slots are taken (${active.map((s) => `#${s.issue}`).join(", ")}) — this slice waits for a slot`,
@@ -1598,7 +1594,12 @@ export default Plugin.define({
       try {
         const slug = repoSlug()
         if (!slug) return "skipped: could not read this checkout's GitHub repository"
-        const report = await runTick(tickDeps(slug))
+        const deps = tickDeps(slug)
+        // Fenced: if this pass ever loses the lock (it stalled and another
+        // tick took over), it stops before its next slice or start.
+        const paused = deps.paused
+        deps.paused = () => !release.holds() || paused()
+        const report = await runTick(deps)
         const outcome = report.lines.join("; ") || "nothing to do"
         updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: outcome.slice(0, 2000) } }))
         console.log(`[oc-worktree] tick ${canonical}: ${outcome}`)

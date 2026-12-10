@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { listSlices, readSlice, removeSlice, tryTickLock, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
-import type { IssueInfo, SliceRecord } from "../../plugins/oc-worktree/lib"
+import { holdsSlotFromRecord, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
 import { feedbackKey, holdsSlot, LABELS, pickIssues, runTick, TICK_DEFAULTS, type TickDeps } from "../../plugins/oc-worktree/tick"
 
 const HEAD = "4d8edcc4b27be11e85d077fc61f232046babf1db"
@@ -677,6 +677,27 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     }
     await runTick(deps)
     expect(h.world.started).toEqual([90])
+  })
+
+  it("counts slots for a manual start like the tick: an unknown PR head holds the slot", () => {
+    const contains = (passed: string, head: string) => passed === head
+    expect(holdsSlotFromRecord(slice(1, { state: "building" }), HEAD, contains)).toBe(true)
+    expect(holdsSlotFromRecord(slice(1), HEAD, contains)).toBe(true) // gate marker, no prHead yet
+    expect(holdsSlotFromRecord(slice(1, { prHead: NEXT }), HEAD, contains)).toBe(true) // gate on an older head
+    expect(holdsSlotFromRecord(slice(1, { prHead: HEAD }), HEAD, contains)).toBe(false)
+    expect(holdsSlotFromRecord(slice(1, { prHead: HEAD }), undefined, contains)).toBe(true)
+    expect(holdsSlotFromRecord(slice(1, { state: "blocked" }), undefined, contains)).toBe(false)
+  })
+
+  it("fences a tick that lost its lock: holds() turns false once another owner has it", () => {
+    const canonical = mkdtempSync(join(tmpdir(), "repo-"))
+    tempDirs.push(canonical)
+    const lock = tryTickLock(canonical)!
+    expect(lock.holds()).toBe(true)
+    writeFileSync(join(canonical, ".git", "opencode", "tick.lock"), "1 someone-else")
+    expect(lock.holds()).toBe(false)
+    lock() // releasing never removes another owner's lock
+    expect(tryTickLock(canonical)).toBeUndefined()
   })
 
   it("retries a start that stopped before its worker was dispatched", async () => {

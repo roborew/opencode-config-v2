@@ -360,9 +360,10 @@ export function claudeGate(input: {
   // reopens for a verification of the new head.
   const covered = signedOffSha(parsed, rereviewAt)
   const drifted = Boolean(head && covered && !sameSha(head, covered))
-  // A close holds for the head it was made at; one recorded before closedHead
-  // existed holds while Claude's sign-off still covers the head.
-  const heldHere = !head || (memory.closedHead !== undefined ? sameSha(memory.closedHead, head) : !drifted)
+  // A close holds for the head it was made at. One recorded before closedHead
+  // existed holds only when there is no sign-off to read (a timeout): with a
+  // sign-off the result is read again, so its note is never a stale one.
+  const heldHere = !head || (memory.closedHead !== undefined ? sameSha(memory.closedHead, head) : covered === undefined)
   if (memory.closedAt !== undefined && !reopened && heldHere) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
   const state = reopened ? { reopened } : {}
   if (labels.includes("claude:skip")) return { ...state, action: "ready" }

@@ -120,6 +120,15 @@ describe("Claude gate: sign-off covers one head", () => {
     expect(gate(snap(HEAD, later), 4.1, closed)).toEqual({ action: "ready", note: "Claude verification: 1 items open, see comment" })
   })
 
+  it("a record closed before closedHead existed reads the newest verification, not its cached note", () => {
+    const legacy = { closedAt: T0 + 2.5 * HOUR, note: "Claude verification: all verified" }
+    const later = [...fatebox, verify(4, HEAD, "open-items")]
+    expect(gate(snap(HEAD, later), 4.1, legacy)).toEqual({ action: "ready", note: "Claude verification: 1 items open, see comment" })
+    // A legacy timeout close (no sign-off to read) still holds.
+    const timedOut = { closedAt: T0 + 4 * HOUR, note: "Claude review not received within 3 h" }
+    expect(gate(snap(HEAD, []), 5, timedOut)).toEqual({ action: "ready", note: timedOut.note })
+  })
+
   it("reports a verification that answers a clear review", () => {
     const clearThenVerify = [review(1, REVIEWED, "clear"), { ...verify(2, HEAD, "open-items") }]
     expect(gate(snap(HEAD, clearThenVerify), 3)).toEqual({ action: "ready", note: "Claude verification: 1 items open, see comment" })

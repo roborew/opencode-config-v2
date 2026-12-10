@@ -306,7 +306,7 @@ export function classifyWorktreeError(error: unknown): { kind: "server-unreachab
 }
 
 /** Words that make a "Blocked by" entry a gate even after a dash. */
-const GATE_WORDS = /\b(external|sign[- ]?off|approv\w*|after|until|wait\w*|release\w*|deadline|date|days?|weeks?|months?|manual\w*|launch\w*|legal|review(ed)?\s+by)\b/i
+const GATE_WORDS = /\b(external|sign[- ]?off|approv\w*|after|until|wait\w*|release\w*|deadline|date|days?|weeks?|months?|manual\w*|launch\w*|legal|review(ed)?\s+by|requir\w*|confirm\w*|pending|vendor|third[- ]party)\b/i
 const REF = /(?<![\w/])#(\d+)\b/g
 
 /**
@@ -405,7 +405,9 @@ export function readNativeBlockers(
     if (res.code !== 0) return page === 1 && /HTTP 404|Not Found/i.test(res.out) ? [] : "error"
     let items: unknown
     try {
-      items = JSON.parse(res.out || "[]")
+      // GitHub answers an empty list as "[]"; empty output is malformed.
+      if (!res.out.trim()) return "error"
+      items = JSON.parse(res.out)
     } catch {
       return "error"
     }

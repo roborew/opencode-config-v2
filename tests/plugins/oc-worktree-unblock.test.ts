@@ -135,5 +135,21 @@ describe("readNativeBlockers", () => {
     expect(readNativeBlockers(pages({ code: 0, out: "not json" }).fetch, repo)).toBe("error")
     expect(readNativeBlockers(pages({ code: 0, out: "{}" }).fetch, repo)).toBe("error")
     expect(readNativeBlockers(pages(ok([{ number: "x" }])).fetch, repo)).toBe("error")
+    expect(readNativeBlockers(pages({ code: 0, out: "" }).fetch, repo)).toBe("error")
+    expect(readNativeBlockers(pages(ok(full(1)), { code: 0, out: "  " }).fetch, repo)).toBe("error")
+  })
+})
+
+describe("gate-like titles", () => {
+  it("treats a vendor-confirmation title as a gate", () => {
+    const parsed = parseBlockedBySection(section("- #123 — vendor confirmation required"))
+    expect(parsed.numbers).toContain(123)
+    expect(parsed.gates.length).toBe(1)
+  })
+
+  it("keeps a plain title non-gating", () => {
+    const parsed = parseBlockedBySection(section("- #123 — Add the export button"))
+    expect(parsed.numbers).toEqual([123])
+    expect(parsed.gates).toEqual([])
   })
 })

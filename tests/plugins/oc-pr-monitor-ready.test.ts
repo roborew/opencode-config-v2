@@ -10,6 +10,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 })
 
 import monitorPlugin from "../../plugins/oc-pr-monitor/index"
+import { watchStorageKey } from "../../plugins/oc-pr-monitor/lib"
 import type { SliceRecord } from "../../plugins/oc-worktree/lib"
 import { readSlice, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
 
@@ -197,7 +198,7 @@ describe("READY is announced once per head", () => {
     const m = await harness()
     await (await m.load()).watch()
     await m.tick()
-    expect(m.values.get("watches/7").readyHead).toBe(HEAD)
+    expect(m.values.get(watchStorageKey(m.canonical, 7)).readyHead).toBe(HEAD)
     expect(m.posted[0]).toContain(`head=${HEAD}`)
   })
 
@@ -230,7 +231,7 @@ describe("READY is announced once per head", () => {
     await monitor.watch()
     monitor.dispose()
     m.setState("ready")
-    m.values.set("watches/7", { ...m.values.get("watches/7"), readyWorkerNotified: true, readyCommentPosted: true, readyNotified: true })
+    m.values.set(watchStorageKey(m.canonical, 7), { ...m.values.get(watchStorageKey(m.canonical, 7)), readyWorkerNotified: true, readyCommentPosted: true, readyNotified: true })
     await m.load()
     await m.tick()
     expect(m.counts()).toEqual({ comment: 0, worker: 0, coordinator: 0 })

@@ -125,9 +125,49 @@ export type ReadyAnnouncement = {
   head: string
   /** counts the times an announced PR stopped being ready */
   episode: number
-  worker?: boolean
-  comment?: boolean
-  coordinator?: boolean
+  /** true: sent. A number: claimed at that time and not yet confirmed (see isClaimed). */
+  worker?: boolean | number
+  comment?: boolean | number
+  coordinator?: boolean | number
+}
+
+/**
+ * The slot rule for a direct slice_start, from the record alone (the tick
+ * reads the PR itself): a slice holds its slot until sandbox_gate passed on
+ * the PR head the last tick saw. An unknown head holds it.
+ */
+export function holdsSlotFromRecord(record: SliceRecord, gatePassed: string | undefined, contains: (passed: string, head: string) => boolean): boolean {
+  if (record.state === "blocked" || record.terminal || record.cleanupComplete) return false
+  if (record.state === "building") return true
+  if (!gatePassed || !record.prHead) return true
+  return !contains(gatePassed, record.prHead)
+}
+
+export type ClaudeMemory = NonNullable<SliceRecord["claude"]>
+
+/**
+ * Compare-and-set for the Claude memory the monitor and the tick share: the
+ * monitor's update lands only if the record still holds the memory it decided
+ * from. Otherwise the record keeps what the other writer stored meanwhile
+ * (say, the tick closing the stage), and the monitor decides again next poll.
+ */
+export function casClaudeMemory(current: ClaudeMemory | undefined, observed: ClaudeMemory | undefined, next: ClaudeMemory): ClaudeMemory | undefined {
+  return sameClaudeMemory(current, observed) ? next : current
+}
+
+/** Equal Claude memories, ignoring key order and unset fields. */
+export function sameClaudeMemory(a: ClaudeMemory | undefined, b: ClaudeMemory | undefined): boolean {
+  const norm = (m: ClaudeMemory | undefined) =>
+    JSON.stringify(Object.entries(m ?? {}).filter(([, v]) => v !== undefined).sort(([x], [y]) => x.localeCompare(y)))
+  return norm(a) === norm(b)
+}
+
+/** A claim not confirmed within this long is taken to have died with its process. */
+export const CLAIM_PENDING_MS = 10 * 60_000
+
+/** Whether a READY channel is sent, or claimed by a send that may still be running. */
+export function isClaimed(value: boolean | number | undefined, now = Date.now()): boolean {
+  return value === true || (typeof value === "number" && now - value < CLAIM_PENDING_MS)
 }
 
 export type SliceRecord = {
@@ -158,6 +198,45 @@ export type SliceRecord = {
   pushCommit?: string
   cleanupComplete?: boolean
   createdAt: number
+  // ---- the slice tick (ADR 0021) ----
+  /** review rounds used, counted across sessions by the monitor and the tick */
+  rounds?: number
+  /** keys whose round has been counted, newest last (bounded) */
+  roundKeys?: string[]
+  /** follow-up work the tick dispatched, by key: claimed first, then confirmed sent */
+  followUps?: FollowUp[]
+  /** the tick's memory of the Claude stage (the monitor keeps its own) */
+  claude?: { since?: number; phase?: "review" | "verify"; closedAt?: number; note?: string; wokenFor?: string }
+  /** overlay labels the tick applied, so it only removes labels it knows exist */
+  overlays?: string[]
+  /** sessions the tick created for this slice when the worker was gone */
+  extraSessions?: string[]
+  /** last time the in-session monitor polled this slice */
+  monitorAt?: number
+  /** feedback keys the monitor already sent to the worker */
+  monitorSent?: string[]
+  /** what the tick last saw, to tell a stuck slice from a moving one */
+  progress?: { sig: string; at: number; stuckNoted?: string }
+  /** merge-watch claims, so a re-run never repeats a notice */
+  terminal?: { kind: "merged" | "closed"; notified?: boolean; commented?: string; freed?: boolean }
+  /** what the slice waited for at the last slice tick, for /autopilot status */
+  waiting?: string
+  /** the worker session the live monitor prompts (with monitorAt) */
+  monitorSession?: string
+  /** the open PR's head at the last slice tick, for the manual slot count */
+  prHead?: string
+  /** the PR head GitHub merged, so finish deletes the remote branch only at that tip */
+  mergedHead?: string
+}
+
+/** One dispatch of follow-up work to a slice's worker. */
+export type FollowUp = {
+  kind: "claude" | "feedback" | "conflict"
+  key: string
+  sessionID?: string
+  claimedAt: number
+  /** set once the prompt was accepted; an unsent claim is retried */
+  sentAt?: number
 }
 
 /**

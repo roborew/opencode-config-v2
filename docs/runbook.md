@@ -132,6 +132,42 @@ it shows the upstream diff, applies it only after your approval, updates
 enforces the trailer). It also flags any renamed/removed skill still referenced
 by the phase table, permissions or command templates.
 
+## Autopilot: the scheduled slice tick
+
+ADR 0021. Every 10 minutes the `slice-scheduler` service in opencode-server
+calls the slice tick for each registered project. One tick, with no model
+calls:
+
+1. tears down merged slices (worker and follow-up sessions, worktree, local
+   and remote branch, sandbox containers, volumes, networks and images, the
+   slice record) and posts a one-line summary on the issue;
+2. sends Claude review items (`status:changes-requested`), merge conflicts
+   (`status:conflict`, a merge of `origin/main`, never a rebase) and CI or
+   threads the in-session monitor missed to the slice's worker, resuming its
+   session or starting a new one on the same worktree;
+3. announces READY (CI green, threads resolved, Claude stage passed);
+4. starts `status:ready` issues into free slots (`maxParallel`, default 4),
+   `priority:high` first, skipping unmerged "Blocked by" dependencies;
+5. comments on a slice that has not moved for `stuckHours` (default 3).
+
+**Is it running?** In the project's main checkout, run `/autopilot` (or
+`/autopilot status`). It shows whether the project is paused, when the last
+tick ran and what it did, and per slice: state, labels, worker session alive
+or gone, last change, rounds used and the monitor's last poll. On the server
+host, `docker logs --since 30m slice-scheduler` shows one line per project
+per tick.
+
+**Pause:** `/autopilot pause` in a project stops its tick from doing anything
+but report; `/autopilot resume` starts it again. To pause every project at
+once: `docker compose stop slice-scheduler` in opencode-server (start it again
+with `docker compose start slice-scheduler`). The in-session monitors keep
+running either way. `/autopilot run` runs one tick by hand (on the Mac, where
+there is no scheduler, this is the only way).
+
+**Labels** are created on first use; no repo needs them added by hand. The
+Claude-side merge gate should skip `status:changes-requested` and
+`status:conflict` as well as its existing list.
+
 ## Cleanup
 
 - **Start with `/cleanup`** in the repo's main checkout (works from the phone

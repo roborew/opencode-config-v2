@@ -1,0 +1,744 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, describe, expect, it } from "vitest"
+import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
+import type { PRView } from "../../plugins/shared/pr-fetch"
+import { listSlices, readSlice, removeSlice, tryTickLock, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
+import { casClaudeMemory, holdsSlotFromRecord, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
+import { feedbackKey, holdsSlot, LABELS, pickIssues, runTick, TICK_DEFAULTS, type TickDeps } from "../../plugins/oc-worktree/tick"
+
+const HEAD = "4d8edcc4b27be11e85d077fc61f232046babf1db"
+const NEXT = "9a1b2c3d4e5f60718293a4b5c6d7e8f901234567"
+const T0 = Date.parse("2026-12-10T01:00:00Z")
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const tempDirs: string[] = []
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+const CLAUDE = parseReviewConfig(
+  ["---", "review:", "  reviewers:", "    claude:", "      kind: claude-contract", "      authors: [roborew]", "      timeout_hours: 3", "---", ""].join("\n"),
+  REVIEW_DEFAULTS,
+)
+
+const contract = (json: any, marker: string, at: number) => ({
+  createdAt: new Date(at).toISOString(),
+  author: "roborew",
+  body: `text\n\n\`\`\`json\n${JSON.stringify(json)}\n\`\`\`\n\n<!-- ${marker} -->`,
+})
+const review = (at: number) => contract(
+  { schema: "claude-review/v1", kind: "review", pr: 77, reviewed_sha: HEAD, verdict: "changes-needed", items: [{ id: "C1", severity: "recommended", title: "Cover the signed-out path", problem: "p", fix: "f", done_when: "d" }] },
+  `claude-review v1 kind=review sha=${HEAD}`,
+  at,
+)
+const response = (at: number) => contract(
+  { schema: "claude-review/v1", kind: "response", review_sha: HEAD, items: [{ id: "C1", status: "fixed", commits: [NEXT] }] },
+  `claude-review v1 kind=response review_sha=${HEAD} head=${NEXT}`,
+  at,
+)
+const verify = (at: number) => contract(
+  { schema: "claude-review/v1", kind: "verify", review_sha: HEAD, result: "all-verified", items: [{ id: "C1", check: "verified" }] },
+  `claude-review v1 kind=verify review_sha=${HEAD} sha=${NEXT}`,
+  at,
+)
+
+const prView = (over: Partial<PRView> = {}): PRView => ({
+  number: 77,
+  url: "https://github.com/RoborewDev/blocshed/pull/77",
+  headRefName: "slice/73-security",
+  state: "OPEN",
+  mergeable: "MERGEABLE",
+  head: HEAD,
+  createdAt: new Date(T0).toISOString(),
+  threads: [],
+  checks: [{ name: "ci-ok", state: "pass" }],
+  comments: [],
+  labels: [],
+  labelEvents: [],
+  reviews: [],
+  complete: true,
+  ...over,
+})
+
+const slice = (issue: number, over: Partial<SliceRecord> = {}): SliceRecord => ({
+  issue,
+  title: `Slice ${issue}`,
+  labels: ["slice"],
+  branch: `slice/${issue}-security`,
+  directory: `/worktrees/slice-${issue}`,
+  sessionID: `worker-${issue}`,
+  coordinatorSessionID: "coordinator",
+  state: "in-review",
+  createdAt: T0,
+  ...over,
+})
+
+/**
+ * Fake effects around the real slice store. `restart()` returns a fresh set of
+ * deps over the same store: everything in memory is gone, as after a server
+ * restart or a disposed instance.
+ */
+function harness(opts: { records?: SliceRecord[]; config?: typeof CLAUDE } = {}) {
+  const canonical = mkdtempSync(join(tmpdir(), "repo-"))
+  tempDirs.push(canonical)
+  for (const r of opts.records ?? [slice(73)]) writeSlice(canonical, r)
+  const world = {
+    now: T0,
+    prs: new Map<number, PRView | undefined | "error">(),
+    sessions: new Set<string>(["worker-73", "coordinator"]),
+    worktrees: new Set<string>(["/worktrees/slice-73", "/worktrees/slice-74"]),
+    gate: new Map<number, string>(),
+    ready: [] as IssueInfo[],
+    branches: [] as string[],
+    items: new Map<number, string>(),
+    prompts: [] as { sessionID: string; text: string }[],
+    labels: [] as { target: string; number: number; add: string[]; remove: string[] }[],
+    comments: [] as { target: string; number: number; body: string }[],
+    notices: [] as string[],
+    started: [] as number[],
+    blocked: [] as { issue: number; reason: string }[],
+    finished: [] as number[],
+    newSessions: [] as { issue: number; directory: string; seed: string }[],
+    failPrompt: 0,
+    finishDone: true,
+    owed: [] as { issue: number; comment?: string; notice?: string }[],
+    paused: false,
+    activity: new Map<string, number>(),
+    failComment: 0,
+  }
+  world.prs.set(73, prView())
+  const deps = (): TickDeps => ({
+    now: () => world.now,
+    options: { ...TICK_DEFAULTS },
+    records: () => listSlices<SliceRecord>(canonical),
+    update: (issue, mutate) => updateSlice<SliceRecord>(canonical, issue, mutate),
+    pr: async (record) => world.prs.get(record.issue),
+    reviewConfig: () => opts.config ?? CLAUDE,
+    gatePassed: (record, head) => world.gate.get(record.issue) === head,
+    sessionAlive: async (id) => world.sessions.has(id),
+    sessionUpdated: async (id) => world.activity.get(id),
+    prompt: async (sessionID, text) => {
+      if (world.failPrompt > 0) {
+        world.failPrompt--
+        throw new Error("server went away")
+      }
+      world.prompts.push({ sessionID, text })
+    },
+    newSession: async (record, seed) => {
+      const id = `followup-${record.issue}-${world.newSessions.length + 1}`
+      world.newSessions.push({ issue: record.issue, directory: record.directory, seed })
+      world.sessions.add(id)
+      return id
+    },
+    worktreeExists: (record) => world.worktrees.has(record.directory),
+    label: (target, number, add, remove) => {
+      world.labels.push({ target, number, add, remove })
+      return true
+    },
+    comment: (target, number, body) => {
+      if (world.failComment > 0) {
+        world.failComment--
+        return false
+      }
+      world.comments.push({ target, number, body })
+      return true
+    },
+    setState: async (record, state) => {
+      let applied = false
+      updateSlice<SliceRecord>(canonical, record.issue, (r) => {
+        if (!r || (r.state === "blocked" && state !== "blocked")) return r
+        applied = true
+        return { ...r, state }
+      })
+      return applied
+    },
+    notify: async (text) => {
+      world.notices.push(text)
+      return true
+    },
+    finish: async (record) => {
+      world.finished.push(record.issue)
+      if (!world.finishDone) return { done: false, summary: `worktree ${record.directory} is dirty` }
+      removeSlice(canonical, record.issue)
+      return { done: true, summary: "sandbox torn down, worktree and local branch removed, remote branch deleted, worker session deleted" }
+    },
+    block: async (record, reason) => {
+      world.blocked.push({ issue: record.issue, reason })
+      updateSlice<SliceRecord>(canonical, record.issue, (r) => (r ? { ...r, state: "blocked", blockedReason: reason } : r))
+    },
+    readyIssues: () => world.ready,
+    prBranches: () => world.branches,
+    itemState: (n) => world.items.get(n),
+    start: async (issue) => {
+      world.started.push(issue)
+      writeSlice(canonical, slice(issue, { state: "building", sessionID: `worker-${issue}` }))
+      return `slice #${issue} started`
+    },
+    owed: () => world.owed,
+    setOwed: (list) => {
+      world.owed = list
+    },
+    paused: () => world.paused,
+    log: () => { },
+  })
+  const record = (issue = 73) => readSlice<SliceRecord>(canonical, issue)
+  const to = (sessionID: string) => world.prompts.filter((p) => p.sessionID === sessionID)
+  const labelled = (label: string, on: "add" | "remove") => world.labels.filter((l) => l[on].includes(label))
+  return { canonical, world, deps, record, to, labelled, tick: () => runTick(deps()) }
+}
+
+describe("reconciler: the Claude stage", () => {
+  it("wakes the worker once for a changes-needed review, even with no monitor running", async () => {
+    const h = harness()
+    // 10 Dec: the monitor died after 01:57; the review landed at 03:06.
+    await h.tick()
+    expect(h.record()!.state).toBe("claude-review")
+    expect(h.labelled(LABELS.claudeReview, "add").map((l) => l.target).sort()).toEqual(["issue", "pr"])
+
+    h.world.now = T0 + 2 * HOUR
+    h.world.prs.set(73, prView({ comments: [review(h.world.now - MINUTE)], labels: [LABELS.claudeReview] }))
+    await h.tick()
+    expect(h.to("worker-73")).toHaveLength(1)
+    expect(h.to("worker-73")[0]!.text).toContain("Cover the signed-out path")
+    expect(h.record()!.state).toBe("in-review")
+    expect(h.record()!.rounds).toBe(1)
+    const swap = h.world.labels.find((l) => l.target === "pr" && l.add.includes(LABELS.changesRequested))!
+    expect(swap.remove).toContain(LABELS.claudeReview)
+
+    // The next ticks hold: the worker owns it.
+    await h.tick()
+    h.world.now += 10 * MINUTE
+    await h.tick()
+    expect(h.to("worker-73")).toHaveLength(1)
+    expect(h.record()!.rounds).toBe(1)
+  })
+
+  it("puts status:claude-review back once a valid response is posted", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ comments: [review(T0)] }))
+    await h.tick()
+    h.world.now += 30 * MINUTE
+    h.world.prs.set(73, prView({ head: NEXT, comments: [review(T0), response(h.world.now - MINUTE)], labels: [LABELS.changesRequested] }))
+    await h.tick()
+    const back = h.world.labels.filter((l) => l.add.includes(LABELS.claudeReview))
+    expect(back.length).toBeGreaterThan(0)
+    expect(back.at(-1)!.remove).toContain(LABELS.changesRequested)
+    expect(h.record()!.state).toBe("claude-review")
+  })
+
+  it("announces READY once after all-verified, and clears its labels", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ head: NEXT, comments: [review(T0), response(T0 + MINUTE), verify(T0 + 2 * MINUTE)], labels: [LABELS.claudeReview] }))
+    await h.tick()
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    expect(h.world.comments.filter((c) => c.target === "pr" && c.body.startsWith("READY"))).toHaveLength(1)
+    expect(h.world.comments[0]!.body).toContain("Claude verification: all verified")
+    expect(h.world.notices.filter((n) => n.includes("is READY"))).toHaveLength(1)
+    expect(h.to("worker-73").filter((p) => p.text.includes("READY"))).toHaveLength(1)
+    expect(h.labelled(LABELS.claudeReview, "remove").length).toBeGreaterThan(0)
+  })
+
+  it("times the Claude stage out from the tick's own memory", async () => {
+    const h = harness()
+    await h.tick()
+    h.world.now += 3 * HOUR + MINUTE
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    expect(h.world.comments.find((c) => c.body.startsWith("READY"))!.body).toContain("Claude review not received within 3 h")
+  })
+
+  it("starts a new session on the same worktree when the worker session is gone", async () => {
+    const h = harness()
+    h.world.sessions.delete("worker-73")
+    h.world.prs.set(73, prView({ comments: [review(T0)] }))
+    await h.tick()
+    expect(h.world.newSessions).toHaveLength(1)
+    expect(h.world.newSessions[0]!.directory).toBe("/worktrees/slice-73")
+    expect(h.world.newSessions[0]!.seed).toMatch(/^#73\n/)
+    expect(h.world.newSessions[0]!.seed).toContain("https://github.com/RoborewDev/blocshed/pull/77")
+    expect(h.world.newSessions[0]!.seed).toContain("Cover the signed-out path")
+    expect(h.record()!.sessionID).toBe("followup-73-1")
+    expect(h.record()!.extraSessions).toEqual(["followup-73-1"])
+    await h.tick()
+    expect(h.world.newSessions).toHaveLength(1)
+  })
+
+  it("blocks instead of dispatching when the worktree is gone", async () => {
+    const h = harness()
+    h.world.sessions.delete("worker-73")
+    h.world.worktrees.clear()
+    h.world.prs.set(73, prView({ comments: [review(T0)] }))
+    await h.tick()
+    expect(h.world.newSessions).toEqual([])
+    expect(h.world.blocked[0]!.reason).toContain("worktree")
+  })
+
+  it("keeps the round cap across sessions and blocks past it", async () => {
+    const h = harness({ records: [slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] })] })
+    h.world.prs.set(73, prView({ comments: [review(T0)] }))
+    await h.tick()
+    expect(h.to("worker-73")).toEqual([])
+    expect(h.world.blocked[0]!.reason).toContain("5 review rounds")
+  })
+})
+
+describe("reconciler: conflicts and missed feedback", () => {
+  it("labels a conflicting PR and asks the worker to merge main, once per head", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ mergeable: "CONFLICTING" }))
+    await h.tick()
+    await h.tick()
+    // The issue is labelled once; the PR's own labels are re-checked each tick.
+    expect(h.labelled(LABELS.conflict, "add").filter((l) => l.target === "issue")).toHaveLength(1)
+    expect(h.labelled(LABELS.conflict, "add").some((l) => l.target === "pr")).toBe(true)
+    const sent = h.to("worker-73")
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.text).toContain("git merge origin/main")
+    expect(sent[0]!.text).toContain("never a rebase")
+    expect(sent[0]!.text).toContain("slice_block")
+
+    h.world.prs.set(73, prView({ mergeable: "MERGEABLE", head: NEXT, labels: [LABELS.conflict] }))
+    await h.tick()
+    expect(h.labelled(LABELS.conflict, "remove").length).toBeGreaterThan(0)
+  })
+
+  it("waits while GitHub is still computing mergeability", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ mergeable: "UNKNOWN" }))
+    await h.tick()
+    expect(h.to("worker-73")).toEqual([])
+    expect(h.labelled(LABELS.conflict, "add")).toEqual([])
+  })
+
+  it("sends failed CI the monitor missed, but not what the monitor already sent", async () => {
+    const failing = prView({ checks: [{ name: "ci-ok", state: "fail" }, { name: "tests", state: "fail" }] })
+    const dead = harness({ records: [slice(73, { monitorAt: T0 - HOUR })] })
+    dead.world.prs.set(73, failing)
+    await dead.tick()
+    await dead.tick()
+    expect(dead.to("worker-73")).toHaveLength(1)
+    expect(dead.to("worker-73")[0]!.text).toContain("tests (fail)")
+
+    const alive = harness({ records: [slice(73, { monitorAt: T0 - MINUTE })] })
+    alive.world.prs.set(73, failing)
+    await alive.tick()
+    expect(alive.to("worker-73")).toEqual([])
+
+    const sent = harness({ records: [slice(73, { monitorAt: T0 - HOUR, monitorSent: [feedbackKey(failing)!] })] })
+    sent.world.prs.set(73, failing)
+    await sent.tick()
+    expect(sent.to("worker-73")).toEqual([])
+  })
+
+  it("does nothing for a PR GitHub could not read", async () => {
+    const h = harness()
+    h.world.prs.set(73, "error")
+    const report = await h.tick()
+    expect(h.world.prompts).toEqual([])
+    expect(report.lines[0]).toContain("could not be read")
+  })
+})
+
+describe("dispatcher", () => {
+  const issue = (number: number, labels: string[] = ["status:ready"], body = ""): IssueInfo => ({ number, title: `Issue ${number}`, labels, state: "OPEN", body })
+
+  it("picks priority:high first, then issue order, skipping unmerged dependencies", () => {
+    const states = new Map([[70, "OPEN"], [71, "CLOSED"], [72, "MERGED"]])
+    const { start, skipped } = pickIssues({
+      issues: [issue(76), issue(75, ["status:ready"], "## Blocked by\n- #70\n"), issue(74), issue(78, ["status:ready", "priority:high"], "Blocked by #71 and #72")],
+      records: [],
+      prBranches: [],
+      free: 4,
+      itemState: (n) => states.get(n),
+    })
+    expect(start.map((i) => i.number)).toEqual([78, 74, 76])
+    expect(skipped).toEqual([{ issue: 75, why: "blocked by #70" }])
+  })
+
+  it("treats a dependency it cannot read as unmerged", () => {
+    const { start } = pickIssues({ issues: [issue(74, ["status:ready"], "Blocked by #99")], records: [], prBranches: [], free: 4, itemState: () => undefined })
+    expect(start).toEqual([])
+  })
+
+  it("never starts an issue that already has a record, a slice PR or pending cleanup", () => {
+    const { start } = pickIssues({
+      issues: [issue(73), issue(74), issue(75, ["status:ready", "status:cleanup-pending"]), issue(76)],
+      records: [slice(73)],
+      prBranches: ["slice/74-other", "feature/76-not-a-slice"],
+      free: 4,
+      itemState: () => "CLOSED",
+    })
+    expect(start.map((i) => i.number)).toEqual([76])
+  })
+
+  it("frees a slot once the PR is open and the gate passed on its head", () => {
+    const gate = (sha?: string) => (head: string) => head === sha
+    expect(holdsSlot(slice(1, { state: "building" }), undefined, gate())).toBe(true)
+    expect(holdsSlot(slice(1), prView(), gate())).toBe(true)
+    expect(holdsSlot(slice(1), prView(), gate(HEAD))).toBe(false)
+    expect(holdsSlot(slice(1, { state: "claude-review" }), prView(), gate(HEAD))).toBe(false)
+    expect(holdsSlot(slice(1, { state: "ready" }), prView(), gate(HEAD))).toBe(false)
+    expect(holdsSlot(slice(1, { state: "blocked" }), undefined, gate())).toBe(false)
+    expect(holdsSlot(slice(1), prView({ state: "MERGED" }), gate())).toBe(false)
+    expect(holdsSlot(slice(1), "error", gate(HEAD))).toBe(true)
+  })
+
+  it("fills free slots up to maxParallel and tells the coordinator", async () => {
+    const h = harness({ records: [slice(73), slice(80, { state: "building" })] })
+    h.world.prs.set(80, undefined)
+    h.world.gate.set(73, HEAD) // #73 waits for Claude: no slot
+    h.world.ready = [issue(74), issue(75), issue(76), issue(77)]
+    const report = await h.tick()
+    expect(h.world.started).toEqual([74, 75, 76])
+    expect(report.lines).toContainEqual(expect.stringContaining("slots: 1/4 in use (#80)"))
+    expect(h.world.notices.at(-1)).toContain("Started #74, #75, #76")
+
+    h.world.prs.set(74, undefined)
+    h.world.prs.set(75, undefined)
+    h.world.prs.set(76, undefined)
+    await h.tick()
+    expect(h.world.started).toEqual([74, 75, 76])
+  })
+})
+
+describe("merge-watch and cleanup", () => {
+  it("notifies, tears down once and comments once when the PR merges", async () => {
+    const h = harness({ records: [slice(73, { state: "ready" })] })
+    h.world.prs.set(73, prView({ state: "MERGED" }))
+    await h.tick()
+    expect(h.world.finished).toEqual([73])
+    expect(h.record()).toBeUndefined()
+    expect(h.world.notices[0]).toContain("MERGED")
+    expect(h.world.notices).toContainEqual(expect.stringContaining("merged and cleaned up"))
+    expect(h.world.notices.at(-1)).toContain("Slots freed by #73")
+    expect(h.world.comments.filter((c) => c.target === "issue")).toEqual([
+      expect.objectContaining({ number: 73, body: expect.stringContaining("cleaned up: sandbox torn down") }),
+    ])
+    await h.tick()
+    expect(h.world.finished).toEqual([73])
+    expect(h.world.comments).toHaveLength(1)
+  })
+
+  it("retries an unfinished teardown without repeating notices or comments", async () => {
+    const h = harness({ records: [slice(73, { state: "ready" })] })
+    h.world.finishDone = false
+    h.world.prs.set(73, prView({ state: "MERGED" }))
+    await h.tick()
+    await h.tick()
+    expect(h.world.finished).toEqual([73, 73])
+    expect(h.world.notices.filter((n) => n.includes("is MERGED"))).toHaveLength(1)
+    expect(h.world.comments).toHaveLength(1)
+    expect(h.world.comments[0]!.body).toContain("cleanup not finished")
+    h.world.finishDone = true
+    await h.tick()
+    expect(h.record()).toBeUndefined()
+    expect(h.world.comments).toHaveLength(2)
+  })
+
+  it("blocks a slice whose PR was closed without merging, and leaves it in place", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ state: "CLOSED" }))
+    await h.tick()
+    await h.tick()
+    expect(h.world.finished).toEqual([])
+    expect(h.record()!.state).toBe("blocked")
+    expect(h.world.notices.filter((n) => n.includes("CLOSED"))).toHaveLength(1)
+  })
+
+  it("never touches another slice", async () => {
+    const h = harness({ records: [slice(73, { state: "ready" }), slice(74)] })
+    h.world.prs.set(73, prView({ state: "MERGED" }))
+    h.world.prs.set(74, prView({ number: 78, headRefName: "slice/74-other" }))
+    await h.tick()
+    expect(h.world.finished).toEqual([73])
+    expect(h.record(74)).toBeDefined()
+  })
+})
+
+describe("restart resilience", () => {
+  it("recovers a wake lost when the server died between claim and send", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ comments: [review(T0)] }))
+    h.world.failPrompt = 1
+    const first = await runTick(h.deps())
+    expect(first.lines).toContainEqual(expect.stringContaining("not sent"))
+    expect(h.record()!.followUps).toHaveLength(1)
+    expect(h.record()!.followUps![0]).toMatchObject({ kind: "claude" })
+    expect(h.record()!.followUps![0]!.sentAt).toBeUndefined()
+
+    // Restart: a new process with nothing in memory, the same slice store.
+    await runTick(h.deps())
+    await runTick(h.deps())
+    expect(h.to("worker-73")).toHaveLength(1)
+    expect(h.record()!.rounds).toBe(1)
+  })
+
+  it("acts on a review that landed while nothing was running", async () => {
+    const h = harness()
+    await runTick(h.deps())
+    expect(h.record()!.state).toBe("claude-review")
+    // The server is down for three hours; the review lands at hour two.
+    h.world.prs.set(73, prView({ comments: [review(T0 + 2 * HOUR)] }))
+    h.world.now = T0 + 3 * HOUR - MINUTE
+    await runTick(h.deps())
+    expect(h.to("worker-73")).toHaveLength(1)
+    expect(h.world.comments.filter((c) => c.body.startsWith("READY"))).toEqual([])
+  })
+
+  it("lets one tick run per project at a time, and takes over a dead one's lock", () => {
+    const canonical = mkdtempSync(join(tmpdir(), "repo-"))
+    tempDirs.push(canonical)
+    const release = tryTickLock(canonical)!
+    expect(release).toBeTypeOf("function")
+    expect(tryTickLock(canonical)).toBeUndefined()
+    release()
+    const again = tryTickLock(canonical)!
+    expect(again).toBeTypeOf("function")
+    // A tick this process is still running is never taken over, however old.
+    expect(tryTickLock(canonical, Date.now() + 5 * HOUR)).toBeUndefined()
+    again()
+  })
+
+  it("takes over a tick lock only when its owner has stopped", () => {
+    const canonical = mkdtempSync(join(tmpdir(), "repo-"))
+    tempDirs.push(canonical)
+    tryTickLock(canonical)!() // creates the store
+    const lock = join(canonical, ".git", "opencode", "tick.lock")
+    // A dead process's lock.
+    writeFileSync(lock, "999999999 0000-dead")
+    const fromDead = tryTickLock(canonical)
+    expect(fromDead).toBeTypeOf("function")
+    fromDead!()
+    // This pid, but a token no running tick holds: the server restarted.
+    writeFileSync(lock, `${process.pid} from-before-a-restart`)
+    const fromRestart = tryTickLock(canonical)
+    expect(fromRestart).toBeTypeOf("function")
+    fromRestart!()
+    // A live other process: kept until it stops refreshing the lock.
+    writeFileSync(lock, `${process.ppid} live-other`)
+    expect(tryTickLock(canonical)).toBeUndefined()
+    expect(tryTickLock(canonical, Date.now() + 11 * MINUTE)).toBeTypeOf("function")
+  })
+})
+
+describe("heartbeat", () => {
+  it("comments once when a building slice has not moved for stuckHours", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    h.world.now += 2 * HOUR
+    await h.tick()
+    expect(h.world.comments).toEqual([])
+    h.world.now += 2 * HOUR
+    await h.tick()
+    await h.tick()
+    expect(h.world.comments).toHaveLength(1)
+    expect(h.world.comments[0]!.body).toContain("No progress on this slice for 4 h")
+    expect(h.world.notices.filter((n) => n.includes("looks stuck"))).toHaveLength(1)
+  })
+
+  it("does not call a slice stuck while it waits for the Claude review", async () => {
+    const h = harness()
+    await h.tick()
+    h.world.now += 2 * HOUR + 59 * MINUTE
+    await h.tick()
+    expect(h.world.comments).toEqual([])
+  })
+})
+
+describe("guards", () => {
+  it("uses the shared feedback key shape", () => {
+    expect(feedbackKey(prView())).toBeUndefined()
+    const key = feedbackKey(prView({ threads: [{ id: "t1", resolved: false, lastBody: "x" }] }))
+    expect(key).toMatch(new RegExp(`^feedback ${HEAD} `))
+  })
+})
+
+describe("review fixes (CodeRabbit, PR 25)", () => {
+  const ready = (number: number, body = ""): IssueInfo => ({ number, title: `Issue ${number}`, labels: ["status:ready"], state: "OPEN", body })
+  const failing = () => prView({ checks: [{ name: "ci-ok", state: "fail" }, { name: "tests", state: "cancelled" }] })
+
+  it("delivers feedback itself when the monitor polls but its worker session is gone", async () => {
+    const h = harness({ records: [slice(73, { monitorAt: T0 - MINUTE })] })
+    h.world.sessions.delete("worker-73")
+    h.world.prs.set(73, failing())
+    await h.tick()
+    expect(h.world.newSessions).toHaveLength(1)
+    expect(h.world.newSessions[0]!.seed).toContain("tests (cancelled)")
+  })
+
+  it("delivers new feedback itself while the monitor still prompts a session it replaced", async () => {
+    // The tick moved the slice to followup-73-1; the old watch has not re-registered.
+    const h = harness({ records: [slice(73, { sessionID: "followup-73-1", monitorAt: T0 - MINUTE, monitorSession: "worker-73" })] })
+    h.world.sessions.add("followup-73-1")
+    h.world.prs.set(73, failing())
+    await h.tick()
+    expect(h.to("followup-73-1")).toHaveLength(1)
+  })
+
+  it("does not send CI feedback while the worker merges main, and keys conflicts by main's tip", async () => {
+    const h = harness({ records: [slice(73, { monitorAt: T0 - HOUR })] })
+    h.world.prs.set(73, { ...failing(), mergeable: "CONFLICTING", baseRefOid: "aaa" })
+    await h.tick()
+    expect(h.to("worker-73")).toHaveLength(1)
+    expect(h.to("worker-73")[0]!.text).toContain("conflicts with main")
+    expect(h.record()!.followUps!.map((f) => f.key)).toEqual([`conflict ${HEAD} aaa`])
+    // main moved on and conflicts again: new work for the same head.
+    h.world.prs.set(73, { ...failing(), mergeable: "CONFLICTING", baseRefOid: "bbb" })
+    await h.tick()
+    expect(h.to("worker-73")).toHaveLength(2)
+  })
+
+  it("defers READY while mergeability is UNKNOWN", async () => {
+    const h = harness({ config: parseReviewConfig("", REVIEW_DEFAULTS) })
+    h.world.prs.set(73, prView({ mergeable: "UNKNOWN" }))
+    await h.tick()
+    expect(h.record()!.state).toBe("in-review")
+    h.world.prs.set(73, prView())
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+  })
+
+  it("withdraws READY when ci-ok goes back to pending, and announces the next READY again", async () => {
+    const h = harness({ config: parseReviewConfig("", REVIEW_DEFAULTS) })
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "pending" }] }))
+    await h.tick()
+    expect(h.record()!.state).toBe("in-review")
+    expect(h.world.notices.at(-1)).toContain("no longer READY")
+    h.world.prs.set(73, prView())
+    await h.tick()
+    expect(h.world.notices.filter((n) => n.includes("is READY"))).toHaveLength(2)
+  })
+
+  it("claims READY again when a claim was never confirmed (the process died mid-send)", async () => {
+    const h = harness({ config: parseReviewConfig("", REVIEW_DEFAULTS), records: [slice(73, { state: "ready" })] })
+    h.deps().update(73, (r) => (r ? { ...r, announced: { pr: 77, head: HEAD, episode: 0, worker: true, comment: true, coordinator: T0 } } : r))
+    await h.tick()
+    expect(h.world.notices.filter((n) => n.includes("is READY"))).toHaveLength(0)
+    h.world.now += 11 * MINUTE
+    await h.tick()
+    expect(h.world.notices.filter((n) => n.includes("is READY"))).toHaveLength(1)
+    expect(h.record()!.announced!.coordinator).toBe(true)
+  })
+
+  it("keeps a merge summary it could not post and posts it on a later tick", async () => {
+    const h = harness({ records: [slice(73, { state: "ready" })] })
+    h.world.prs.set(73, prView({ state: "MERGED" }))
+    h.world.failComment = 1
+    await h.tick()
+    expect(h.record()).toBeUndefined()
+    expect(h.world.owed).toHaveLength(1)
+    await h.tick()
+    expect(h.world.owed).toEqual([])
+    expect(h.world.comments.filter((c) => c.body.includes("cleaned up"))).toHaveLength(1)
+  })
+
+  it("reports a freed slot only when the merged slice still held one", async () => {
+    const h = harness({ records: [slice(73, { state: "ready" })] })
+    h.world.gate.set(73, HEAD)
+    h.world.prs.set(73, prView({ state: "MERGED" }))
+    const report = await h.tick()
+    expect(report.freed).toEqual([])
+  })
+
+  it("skips an issue blocked by a PR closed without merging", () => {
+    const picked = pickIssues({ issues: [ready(5, "Blocked by #4")], records: [], prBranches: [], free: 4, itemState: () => "UNMERGED" })
+    expect(picked.start).toEqual([])
+  })
+
+  it("stops starting when paused mid-pass, and counts slots again before each start", async () => {
+    const paused = harness({ records: [] })
+    paused.world.ready = [ready(74), ready(75)]
+    paused.world.paused = true
+    await paused.tick()
+    expect(paused.world.started).toEqual([])
+
+    const h = harness({ records: [slice(80, { state: "building" }), slice(81, { state: "building" }), slice(82, { state: "building" })] })
+    for (const n of [80, 81, 82]) h.world.prs.set(n, undefined)
+    h.world.ready = [ready(74), ready(75)]
+    const deps = h.deps()
+    // A manual slice_start lands while the tick starts #74.
+    const start = deps.start
+    deps.start = async (n) => {
+      const result = await start(n)
+      writeSlice(h.canonical, slice(99, { state: "building" }))
+      return result
+    }
+    await runTick(deps)
+    expect(h.world.started).toEqual([74])
+  })
+
+  it("stops retrying half-finished starts once paused mid-pass", async () => {
+    const h = harness({ records: [slice(90, { state: "building", dispatchPending: true }), slice(91, { state: "building", dispatchPending: true })] })
+    h.world.prs.set(90, undefined)
+    h.world.prs.set(91, undefined)
+    const deps = h.deps()
+    deps.start = async (n) => {
+      h.world.started.push(n)
+      h.world.paused = true // /autopilot pause lands while this start runs
+      return `recovered #${n}`
+    }
+    await runTick(deps)
+    expect(h.world.started).toEqual([90])
+  })
+
+  it("counts slots for a manual start like the tick: an unknown PR head holds the slot", () => {
+    const contains = (passed: string, head: string) => passed === head
+    expect(holdsSlotFromRecord(slice(1, { state: "building" }), HEAD, contains)).toBe(true)
+    expect(holdsSlotFromRecord(slice(1), HEAD, contains)).toBe(true) // gate marker, no prHead yet
+    expect(holdsSlotFromRecord(slice(1, { prHead: NEXT }), HEAD, contains)).toBe(true) // gate on an older head
+    expect(holdsSlotFromRecord(slice(1, { prHead: HEAD }), HEAD, contains)).toBe(false)
+    expect(holdsSlotFromRecord(slice(1, { prHead: HEAD }), undefined, contains)).toBe(true)
+    expect(holdsSlotFromRecord(slice(1, { state: "blocked" }), undefined, contains)).toBe(false)
+  })
+
+  it("fences a tick that lost its lock: holds() turns false once another owner has it", () => {
+    const canonical = mkdtempSync(join(tmpdir(), "repo-"))
+    tempDirs.push(canonical)
+    const lock = tryTickLock(canonical)!
+    expect(lock.holds()).toBe(true)
+    writeFileSync(join(canonical, ".git", "opencode", "tick.lock"), "1 someone-else")
+    expect(lock.holds()).toBe(false)
+    lock() // releasing never removes another owner's lock
+    expect(tryTickLock(canonical)).toBeUndefined()
+  })
+
+  it("never lets the monitor overwrite a Claude stage the tick closed meanwhile", () => {
+    const decidedFrom = { since: T0, phase: "verify" as const }
+    // The tick closed the stage while the monitor was deciding to keep waiting.
+    const closedByTick = { closedAt: T0 + HOUR, note: "verified" }
+    const monitorWants = { since: T0, phase: "verify" as const }
+    expect(casClaudeMemory(closedByTick, decidedFrom, monitorWants)).toEqual(closedByTick)
+    // Nothing changed meanwhile: the monitor's update lands.
+    expect(casClaudeMemory(decidedFrom, { phase: "verify", since: T0 }, { ...monitorWants, closedAt: T0 + 2 * HOUR })).toMatchObject({ closedAt: T0 + 2 * HOUR })
+  })
+
+  it("drops its Claude decision when the monitor closed the stage during the pass", async () => {
+    const h = harness()
+    const deps = h.deps()
+    const read = deps.pr
+    deps.pr = async (record) => {
+      const view = await read(record)
+      // The monitor closes the stage while the tick waits for GitHub.
+      updateSlice<SliceRecord>(h.canonical, record.issue, (r) => (r ? { ...r, claude: { closedAt: T0, note: "verified" } } : r))
+      return view
+    }
+    const report = await runTick(deps)
+    expect(h.record()!.claude).toEqual({ closedAt: T0, note: "verified" })
+    expect(report.lines).toContainEqual(expect.stringContaining("decided again next tick"))
+    expect(h.labelled(LABELS.claudeReview, "add")).toEqual([])
+  })
+
+  it("retries a start that stopped before its worker was dispatched", async () => {
+    const h = harness({ records: [slice(90, { state: "building", dispatchPending: true })] })
+    h.world.prs.set(90, undefined)
+    await h.tick()
+    expect(h.world.started).toContain(90)
+  })
+})

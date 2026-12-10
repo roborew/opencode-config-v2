@@ -1,10 +1,11 @@
 import { Plugin } from "@opencode/plugin"
 import { execFile, execSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
 import { REVIEW_DEFAULTS, parseReviewConfig, type ThreadsReviewer } from "./config"
 import {
   claudeGate,
-  claudeWakeText,
   diffSnapshot,
   isReady,
   parsePRGraphql,
@@ -12,12 +13,14 @@ import {
   readyEpisodes,
   threadGate,
   wakeText,
+  watchStorageKey,
   type ClaudeDecision,
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { casClaudeMemory, isClaimed, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
+import { feedbackKey } from "../oc-worktree/tick"
 import { readSlice, updateSlice } from "../shared/slice-store"
 
 /**
@@ -90,6 +93,8 @@ type WatchRecord = {
   claudeWakePending?: string
   prLabelled?: boolean
   gateStatus?: string
+  /** the canonical checkout of the project this watch belongs to */
+  canonical?: string
 }
 
 const CLAUDE_LABEL = "status:claude-review"
@@ -140,6 +145,13 @@ export default Plugin.define({
     }
     const reviewConfig = (watch: WatchRecord) => parseReviewConfig(readFrontMatter(watch.repoDir), reviewDefaults)
     const canonical: string = ctx.location.project?.canonical ?? ctx.location.directory
+    // ctx.storage is shared by every project's instance of this plugin, so a
+    // watch is stored under its own project (ADR 0021). Before this, each
+    // instance re-armed every project's watches and stopped the ones whose
+    // slice record it could not see.
+    const watchKey = (slice: number) => watchStorageKey(canonical, slice)
+    // A directory with no git checkout (/, a home or config directory) runs no slices.
+    const hasCheckout = existsSync(join(canonical, ".git"))
     const timers = new Map<number, ReturnType<typeof setInterval>>()
     const liveWatches = new Map<number, WatchRecord>()
     const ticking = new Set<number>()
@@ -242,6 +254,14 @@ export default Plugin.define({
       else console.error(`[oc-pr-monitor] PR #${watch.pr}: could not ${on ? "add" : "remove"} ${CLAUDE_LABEL}; will retry`)
     }
 
+    /** Write this watch's Claude memory to the slice record the tick reads. */
+    const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"]) =>
+      updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
+        if (!current) return current
+        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
+        return { ...current, claude: casClaudeMemory(current.claude, observed, next) }
+      })
+
     const leaveClaudeWait = (watch: WatchRecord) => {
       watch.claudeSince = undefined
       setPRLabel(watch, false)
@@ -299,8 +319,8 @@ export default Plugin.define({
             comment: true,
             coordinator: remembered ? Boolean(watch.readyNotified) : true,
           })
-          watch.readyWorkerNotified = next.worker
-          watch.readyNotified = next.coordinator
+          watch.readyWorkerNotified = next.worker === true
+          watch.readyNotified = next.coordinator === true
           watch.readyCommentPosted = true
           watch.readyHead = head
         } else if (!known && (watch.readyHead === undefined || watch.readyHead === head)) {
@@ -325,12 +345,19 @@ export default Plugin.define({
     const claimReady = (watch: WatchRecord, entry: ReadyAnnouncement, channel: Channel): ReadyAnnouncement | undefined => {
       let claim: ReadyAnnouncement | undefined
       updateAnnounced(watch, (known) => {
-        if (!known || !sameEntry(known, entry) || known[channel]) return undefined
-        claim = { ...known, [channel]: true }
+        if (!known || !sameEntry(known, entry) || isClaimed(known[channel])) return undefined
+        // Pending until confirmed: a claim whose process died is claimable again later.
+        claim = { ...known, [channel]: Date.now() }
         return claim
       })
       return claim
     }
+
+    /** The send went through. */
+    const confirmReady = (watch: WatchRecord, claim: ReadyAnnouncement, channel: Channel) =>
+      updateAnnounced(watch, (known) =>
+        known && sameEntry(known, claim) ? { ...known, [channel]: true } : undefined,
+      )
 
     /** The send failed: let a later tick claim it again. */
     const releaseReady = (watch: WatchRecord, claim: ReadyAnnouncement, channel: Channel) =>
@@ -445,10 +472,10 @@ export default Plugin.define({
       const previous = watchQueues.get(watch.slice) ?? Promise.resolve()
       const queued = previous.catch(() => undefined).then(async () => {
         if (!replace) {
-          const stored = (await ctx.storage.get(`watches/${watch.slice}`)) as WatchRecord | undefined
+          const stored = (await ctx.storage.get(watchKey(watch.slice))) as WatchRecord | undefined
           if (stored?.watchID && stored.watchID !== watch.watchID) return false
         }
-        await ctx.storage.set(`watches/${watch.slice}`, watch)
+        await ctx.storage.set(watchKey(watch.slice), watch)
         return true
       })
       watchQueues.set(watch.slice, queued)
@@ -465,7 +492,7 @@ export default Plugin.define({
      */
     const reload = async (watch: WatchRecord) => {
       await watchQueues.get(watch.slice)?.catch(() => undefined)
-      const stored = (await ctx.storage.get(`watches/${watch.slice}`)) as WatchRecord | undefined
+      const stored = (await ctx.storage.get(watchKey(watch.slice))) as WatchRecord | undefined
       // A registration in this instance replaces the watch object itself.
       if (!stored || registrationQueues.has(watch.slice) || !isCurrent(watch)) return
       for (const key of Object.keys(watch) as (keyof WatchRecord)[]) if (!(key in stored)) delete watch[key]
@@ -521,6 +548,10 @@ export default Plugin.define({
         return
       }
       await retryPendingLabel(watch)
+      // Tells the slice tick this slice's monitor is alive (ADR 0021).
+      // With the session it prompts: after the tick hands the slice to a new
+      // session, this watch no longer reaches the worker (ADR 0021).
+      updateSlice<SliceRecord>(canonical, watch.slice, (current) => (current ? { ...current, monitorAt: Date.now(), monitorSession: watch.sessionID } : current))
       const observed = ledgerState(watch)
       const fetched = await fetchSnapshot(watch)
       if (!isCurrent(watch)) return
@@ -531,7 +562,7 @@ export default Plugin.define({
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
         const delivery = await notifyCoordinator(
           watch,
-          `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and deletes the worker session, and refuses to remove dirty or unpushed work. Report the result, then wait for the user's instruction before the rest of the reconciliation: slice_sync, closing the PRD if complete, and starting newly unblocked slices.`,
+          `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and deletes the worker session, and refuses to remove dirty or unpushed work. Report the result and close the PRD if complete. The slice tick (ADR 0021) also tears merged slices down and starts newly unblocked slices into the free slot.`,
         )
         if (!isCurrent(watch)) return
         if (delivery === "delivered") await stop(watch)
@@ -607,7 +638,18 @@ export default Plugin.define({
       const baseReady = isReady(snapshot) && reviewers.waiting.length === 0
 
       let claude: ClaudeDecision | undefined
+      // The shared memory this poll decides from; updates are conditional on it.
+      let sharedClaude: SliceRecord["claude"]
       if (baseReady && config.claude) {
+        // One Claude memory per slice, shared with the slice tick (ADR 0021):
+        // the record's wins, so a stage the tick closed stays closed here too.
+        const shared = fresh.claude ?? {}
+        sharedClaude = fresh.claude
+        watch.claudeSince = shared.since ?? watch.claudeSince
+        watch.claudePhase = shared.phase ?? watch.claudePhase
+        watch.claudeClosedAt = shared.closedAt ?? watch.claudeClosedAt
+        watch.claudeNote = shared.note ?? watch.claudeNote
+        watch.claudeWokenFor = shared.wokenFor ?? watch.claudeWokenFor
         claude = claudeGate({
           snapshot,
           reviewer: config.claude,
@@ -618,6 +660,7 @@ export default Plugin.define({
         })
         if (claude.reopened) {
           watch.claudeClosedAt = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
+          shareClaude(watch, sharedClaude)
         }
       }
       watch.gateStatus = reviewers.waiting.length
@@ -639,6 +682,7 @@ export default Plugin.define({
         if (watch.claudeSince === undefined || watch.claudePhase !== claude.phase) {
           watch.claudeSince = now
           watch.claudePhase = claude.phase
+          shareClaude(watch, sharedClaude)
         }
         setPRLabel(watch, true)
         resetReady(watch, observed)
@@ -658,25 +702,11 @@ export default Plugin.define({
           }
         }
         resetReady(watch, observed)
-        const key = claude.key
-        if (watch.claudeWakePending !== key) {
-          watch.round += 1
-          watch.claudeWakePending = key
-        }
-        if (watch.round > maxRounds) {
-          await block(watch, snapshot)
-          return
-        }
-        try {
-          await ctx.session.prompt({ sessionID: watch.sessionID, text: claudeWakeText(watch.slice, watch.pr, claude.review, watch.round, claude.problems), delivery: "queue" })
-          watch.claudeWokenFor = key
-          watch.claudeWakePending = undefined
-          watch.pendingWake = undefined
-          watch.lastSnapshot = seen
-          console.log(`[oc-pr-monitor] woke slice #${watch.slice} with the Claude review (round ${watch.round})`)
-        } catch (e: any) {
-          console.error("[oc-pr-monitor] wake failed:", e?.message ?? e)
-        }
+        // The slice tick sends the Claude items to the worker (ADR 0021): it
+        // owns the Claude stage across sessions and restarts, counts the round
+        // and sets status:changes-requested. The monitor only keeps waiting.
+        watch.pendingWake = undefined
+        watch.lastSnapshot = seen
         await save(watch)
         return
       }
@@ -685,6 +715,8 @@ export default Plugin.define({
         if (claude?.action === "ready") {
           watch.claudeClosedAt ??= now
           watch.claudeNote = claude.note
+          watch.claudeSince = undefined
+          shareClaude(watch, sharedClaude)
         }
         leaveClaudeWait(watch)
         const notes = [...reviewers.notes, ...(claude?.action === "ready" && claude.note ? [claude.note] : [])]
@@ -717,6 +749,7 @@ export default Plugin.define({
               delivery: "queue",
             })
             watch.readyWorkerNotified = true
+            confirmReady(watch, workerClaim, "worker")
           } catch (e: any) {
             releaseReady(watch, workerClaim, "worker")
             console.error("[oc-pr-monitor] READY worker notify failed:", e?.message ?? e)
@@ -733,6 +766,7 @@ export default Plugin.define({
         if (commentClaim) {
           const comment = gh(`pr comment ${watch.pr} --body "${readyComment(notes, commentClaim)}"`, watch.repoDir)
           if (comment.code === 0) {
+            confirmReady(watch, commentClaim, "comment")
             watch.readyCommentPosted = true
             watch.readyHead = head
           } else {
@@ -746,6 +780,7 @@ export default Plugin.define({
             `Slice #${watch.slice} / PR #${watch.pr} is READY for user review and testing${watch.prURL ? `: ${watch.prURL}` : ""}. All review threads are resolved and ci-ok is green.${noted} If the user finds a problem, use slice_message to wake the existing worker; never merge.`,
           )
           if (delivery !== "delivered") releaseReady(watch, coordinatorClaim, "coordinator")
+          else confirmReady(watch, coordinatorClaim, "coordinator")
           if (!isCurrent(watch)) return
           const latest = readSlice<SliceRecord>(canonical, watch.slice)
           if (!latest || latest.state === "blocked") {
@@ -781,10 +816,26 @@ export default Plugin.define({
         return
       }
 
+      const key = feedbackKey(snapshot)
+      // The slice tick already delivered this exact feedback (the monitor was
+      // down then): don't prompt it again, just move past it.
+      if (key && (fresh.followUps ?? []).some((f) => f.key === key && f.sentAt)) {
+        watch.pendingWake = undefined
+        watch.lastSnapshot = seen
+        await save(watch)
+        return
+      }
       if (!retrying) {
         watch.round += 1
+        // Rounds are counted in the slice record too, shared with the slice tick.
+        if (key) {
+          updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
+            if (!current || (current.roundKeys ?? []).includes(key)) return current
+            return { ...current, rounds: (current.rounds ?? 0) + 1, roundKeys: [...(current.roundKeys ?? []), key].slice(-20) }
+          })
+        }
       }
-      if (watch.round > maxRounds) {
+      if (Math.max(watch.round, readSlice<SliceRecord>(canonical, watch.slice)?.rounds ?? 0) > maxRounds) {
         await block(watch, snapshot)
         return
       }
@@ -792,6 +843,11 @@ export default Plugin.define({
       const text = wakeText(watch.slice, watch.pr, diff, watch.round)
       try {
         await ctx.session.prompt({ sessionID: watch.sessionID, text, delivery: "queue" })
+        // The slice tick will not send this same feedback again.
+        if (key) {
+          updateSlice<SliceRecord>(canonical, watch.slice, (current) =>
+            current ? { ...current, monitorSent: [...(current.monitorSent ?? []).filter((k) => k !== key), key].slice(-20) } : current)
+        }
         watch.pendingWake = undefined
         watch.lastSnapshot = seen
         console.log(`[oc-pr-monitor] woke slice #${watch.slice} (round ${watch.round})`)
@@ -820,19 +876,37 @@ export default Plugin.define({
       )
     }
 
-    // re-arm watches that survived a restart
-    let after: string | undefined
-    do {
-      const page = await ctx.storage.scan({ prefix: "watches/", after, limit: 200 })
-      for (const entry of page.entries) {
-        const watch = entry.value as unknown as WatchRecord
-        if (watch?.active) {
-          console.log(`[oc-pr-monitor] re-armed watch for slice #${watch.slice} (PR #${watch.pr}, round ${watch.round})`)
-          await arm(watch)
+    // Re-arm this project's watches that survived a restart or an idle
+    // instance being disposed. Other projects' watches are never touched.
+    const rearm = async (prefix: string, adopt: (key: string, watch: WatchRecord) => Promise<WatchRecord | undefined>) => {
+      let after: string | undefined
+      do {
+        const page = await ctx.storage.scan({ prefix, after, limit: 200 })
+        for (const entry of page.entries) {
+          const watch = await adopt(entry.key, entry.value as unknown as WatchRecord)
+          if (watch?.active) {
+            console.log(`[oc-pr-monitor] re-armed watch for slice #${watch.slice} (PR #${watch.pr}, round ${watch.round})`)
+            await arm(watch)
+          }
         }
-      }
-      after = page.next
-    } while (after)
+        after = page.next
+      } while (after)
+    }
+    if (hasCheckout) {
+      await rearm(watchKey(0).replace(/0$/, ""), async (_key, watch) => (watch?.canonical === undefined || watch.canonical === canonical ? watch : undefined))
+      // Watches stored before project scoping: adopt one only when this
+      // project's slice record names the watch's worktree.
+      await rearm("watches/", async (key, watch) => {
+        if (!/^watches\/\d+$/.test(key) || !watch?.slice) return undefined
+        const record = readSlice<SliceRecord>(canonical, watch.slice)
+        if (!record || !watch.repoDir || record.directory !== watch.repoDir) return undefined
+        if (await ctx.storage.get(watchKey(watch.slice))) return undefined
+        const adopted = { ...watch, canonical }
+        await ctx.storage.set(watchKey(watch.slice), adopted)
+        await ctx.storage.remove(key)
+        return adopted
+      })
+    }
 
     await ctx.tool.transform((editor: any) => {
       editor.namespace({ name: "prmon", description: "The zero-token PR wait loop (blueprint §7.3)" })
@@ -905,9 +979,10 @@ export default Plugin.define({
             readyCommentPosted: false,
             readyNotified: false,
             active: true,
+            canonical,
           }
           const previous = liveWatches.get(input.slice)
-          const stored = (await ctx.storage.get(`watches/${input.slice}`)) as WatchRecord | undefined
+          const stored = (await ctx.storage.get(watchKey(input.slice))) as WatchRecord | undefined
           if (stored?.pr === input.pr) {
             const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled } = stored
             Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled })
@@ -921,7 +996,7 @@ export default Plugin.define({
             if (!await setSliceState(watch, "in-review", true)) throw new Error("slice state update was rejected")
           } catch (e: any) {
             if (previous) await save(previous, true).catch(() => false)
-            else await ctx.storage.remove(`watches/${input.slice}`).catch(() => { })
+            else await ctx.storage.remove(watchKey(input.slice)).catch(() => { })
             return { content: `BLOCKED: could not register the replacement watch: ${e?.message ?? e}` }
           }
           await arm(watch)
@@ -935,7 +1010,7 @@ export default Plugin.define({
         input: { type: "object", properties: { slice: { type: "number" } }, required: ["slice"], additionalProperties: false },
         options: { namespace: "prmon", codemode: true },
         execute: async (input: { slice: number }) => {
-          const watch = (await ctx.storage.get(`watches/${input.slice}`)) as WatchRecord | undefined
+          const watch = (await ctx.storage.get(watchKey(input.slice))) as WatchRecord | undefined
           if (!watch) return { content: `no watch for slice #${input.slice}` }
           const snapshot = watch.lastSnapshot
           const errors = reviewConfig(watch).errors

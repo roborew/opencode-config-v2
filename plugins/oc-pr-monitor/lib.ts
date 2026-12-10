@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 /**
  * oc-pr-monitor — the zero-token PR wait loop (blueprint §7.3).
  *
@@ -16,6 +17,14 @@
  */
 
 import type { ClaudeReviewer, ThreadsReviewer } from "./config"
+
+/**
+ * Where a watch is stored. Plugin storage is shared by every project's
+ * instance, so the key carries the project (ADR 0021).
+ */
+export function watchStorageKey(canonical: string, slice: number): string {
+  return `watches/${createHash("sha256").update(canonical).digest("hex").slice(0, 12)}/${slice}`
+}
 
 export type ThreadSnapshot = {
   id: string

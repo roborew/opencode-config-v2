@@ -33,6 +33,7 @@ import {
   readSandboxRecord,
   removeSandboxRecord,
   writeSandboxRecord,
+  markGatePassed,
 } from "../shared/sandbox-state"
 
 /**
@@ -530,6 +531,8 @@ export default Plugin.define({
         { slice: { type: "string" } },
         async (_input, context) => {
           const wt = await sessionDir(context.sessionID)
+          // The revision this run checks: a pass is recorded only for it.
+          const startHead = gitIn(wt, "rev-parse HEAD")
           const up = await ensureUp(wt)
           if (!up.ok) return { content: `BLOCKED: ${up.blocked}` }
           const contract = parseTestContract(readFrontMatter(wt))
@@ -619,8 +622,27 @@ export default Plugin.define({
           }
 
           const passed = steps.every((s) => s.passed)
+          // A passed gate frees the slice's parallel slot once its PR is open (ADR 0021).
+          // Recording it is separate from the result: a failure here never
+          // changes PASSED, it only keeps the slot held until a later gate.
+          let recorded = ""
+          if (passed) {
+            const endHead = gitIn(wt, "rev-parse HEAD")
+            if (!/^[0-9a-f]{40,64}$/i.test(startHead)) {
+              recorded = "\n(the pass was not recorded for the slot count: HEAD could not be read)"
+            } else if (endHead !== startHead) {
+              recorded = `\n(the pass was not recorded for the slot count: HEAD moved from ${startHead.slice(0, 8)} to ${endHead.slice(0, 8) || "?"} during the run; run sandbox_gate again)`
+            } else {
+              try {
+                markGatePassed(canonical, sliceKeyOf(wt), startHead)
+              } catch (error: any) {
+                console.error(`[oc-sandbox] could not record the gate pass: ${error?.message ?? error}`)
+                recorded = `\n(the pass was not recorded for the slot count: ${error?.message ?? error})`
+              }
+            }
+          }
           const report = steps.map((s) => `  ${s.passed ? "✓" : "✗"} ${s.step}${s.detail ? ` — ${s.detail}` : ""}`).join("\n")
-          return { content: `sandbox_gate ${passed ? "PASSED" : "FAILED"}:\n${report}` }
+          return { content: `sandbox_gate ${passed ? "PASSED" : "FAILED"}:\n${report}${recorded}` }
         },
       )
 

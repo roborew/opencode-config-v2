@@ -10,7 +10,9 @@ vi.mock("node:child_process", async (importOriginal) => {
 })
 
 import monitorPlugin from "../../plugins/oc-pr-monitor/index"
+import { watchStorageKey } from "../../plugins/oc-pr-monitor/lib"
 import type { SliceRecord } from "../../plugins/oc-worktree/lib"
+import { feedbackKey } from "../../plugins/oc-worktree/tick"
 import { readSlice, removeSlice, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
 
 const prURL = "https://github.com/example/app/pull/12"
@@ -19,17 +21,22 @@ const tempDirs: string[] = []
 function memoryStorage(canonical: string) {
   const values = new Map<string, any>()
   const issue = (key: string) => key.startsWith("slices/") ? Number(key.slice("slices/".length)) : undefined
+  // Tests name a watch "watches/<slice>"; the monitor stores it under its project.
+  const scoped = (key: string) => key.replace(/^watches\/(\d+)$/, (_m, n) => watchStorageKey(canonical, Number(n)))
   const facade = {
     get: (key: string) => {
+      key = scoped(key)
       const n = issue(key)
       return n === undefined ? values.get(key) : readSlice(canonical, n)
     },
     set: (key: string, value: any) => {
+      key = scoped(key)
       const n = issue(key)
       if (n === undefined) values.set(key, structuredClone(value))
       else updateSlice(canonical, n, () => structuredClone(value))
     },
     delete: (key: string) => {
+      key = scoped(key)
       const n = issue(key)
       if (n === undefined) values.delete(key)
       else removeSlice(canonical, n)
@@ -549,6 +556,25 @@ describe("PR monitor coordinator lifecycle", () => {
     expect(storage.values.get("watches/7").round).toBe(1)
   })
 
+  it("does not prompt feedback the slice tick already delivered", async () => {
+    const thread = { id: "a", isResolved: false, comments: { nodes: [{ body: "Fix A" }] } }
+    const response = { data: { repository: { pullRequest: { state: "OPEN", reviewThreads: { nodes: [thread] }, statusCheckRollup: { contexts: { nodes: [] } } } } } }
+    const { tools, storage, prompt, canonical } = await setupMonitor(5, () => response)
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
+      return Buffer.from("")
+    })
+    const key = feedbackKey({ head: undefined, threads: [{ id: "a", resolved: false, lastBody: "Fix A" }], checks: [] })!
+    updateSlice<SliceRecord>(canonical, 7, (r) => (r ? { ...r, state: "in-review", followUps: [{ kind: "feedback", key, claimedAt: 1, sentAt: 2 }] } : r))
+
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    prompt.mockClear()
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(prompt.mock.calls.filter(([input]) => input.sessionID === "worker-7")).toEqual([])
+    expect(storage.values.get("watches/7").round).toBe(0)
+  })
+
   it("refuses to clear a pending push until the PR head contains the synced commit", async () => {
     const { tools, storage, canonical } = await setupMonitor()
     mocks.execSync.mockImplementation((command: string) => {
@@ -735,11 +761,11 @@ describe("PR monitor coordinator lifecycle", () => {
       await m.tick(60)
       expect(m.state()).toBe("in-review")
       expect(m.commands).toContainEqual(expect.stringContaining("gh pr edit 12 --remove-label status:claude-review"))
-      expect(m.prompts("worker-7")).toHaveLength(1)
-      expect(m.prompts("worker-7")[0]).toContain("Add the test")
-      expect(m.storage.values.get("watches/7").round).toBe(1)
+      // The slice tick sends the items and counts the round (ADR 0021).
+      expect(m.prompts("worker-7")).toHaveLength(0)
+      expect(m.storage.values.get("watches/7").round).toBe(0)
       await m.tick(1)
-      expect(m.prompts("worker-7")).toHaveLength(1)
+      expect(m.prompts("worker-7")).toHaveLength(0)
 
       m.pr.conclusion = "PENDING"
       m.pr.comments = [...m.pr.comments, reply()]
@@ -815,24 +841,15 @@ describe("PR monitor coordinator lifecycle", () => {
       expect(m.readyComments()).toEqual([expect.stringContaining("Claude verification: all verified")])
     })
 
-    it("counts the Claude wake against the round cap", async () => {
+    it("leaves the Claude items to the slice tick: no wake, no round, no BLOCKED", async () => {
       const m = await start(reviewers, 0)
       m.pr.reviews = [botReview]
       m.pr.comments = [review()]
       await m.tick()
-      expect(m.state()).toBe("blocked")
-      expect(m.prompts("coordinator").at(-1)).toContain("BLOCKED")
-    })
-
-    it("retries a failed Claude wake without spending another round", async () => {
-      const m = await start(reviewers)
-      m.pr.reviews = [botReview]
-      m.pr.comments = [review()]
-      m.prompt.mockRejectedValueOnce(new Error("worker offline"))
-      await m.tick()
       await m.tick(1)
-      expect(m.prompts("worker-7")).toHaveLength(2)
-      expect(m.storage.values.get("watches/7").round).toBe(1)
+      expect(m.state()).toBe("in-review")
+      expect(m.prompts("worker-7")).toHaveLength(0)
+      expect(m.storage.values.get("watches/7").round).toBe(0)
     })
   })
 })

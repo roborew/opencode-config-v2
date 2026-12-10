@@ -1,0 +1,720 @@
+import { createHash } from "node:crypto"
+import type { ReviewConfig } from "../oc-pr-monitor/config"
+import {
+  claudeGate,
+  claudeWakeText,
+  diffSnapshot,
+  isReady,
+  readyComment,
+  threadGate,
+  wakeText,
+  type ClaudeReview,
+} from "../oc-pr-monitor/lib"
+import type { PRView } from "../shared/pr-fetch"
+import { isClaimed, parseBlockers, sameClaudeMemory, type FollowUp, type IssueInfo, type SliceRecord } from "./lib"
+
+/**
+ * The slice tick (ADR 0021): one idempotent pass over a project that keeps
+ * slices moving without any session or timer staying alive.
+ *
+ *   1. merge-watch and teardown of merged or closed slice PRs
+ *   2. reconcile each open slice PR: conflicts, missed CI and threads, the
+ *      Claude stage, READY
+ *   3. dispatch ready issues into free slots
+ *   4. heartbeat: note slices that stopped moving
+ *
+ * Everything is rebuilt from GitHub and the slice records on every run. Every
+ * outward step is claimed in the slice record before it is sent, so a crash
+ * between claim and send is retried and nothing is sent twice. All effects go
+ * through `TickDeps`, which index.ts wires to gh and the OpenCode session API.
+ */
+
+export const LABELS = {
+  claudeReview: "status:claude-review",
+  changesRequested: "status:changes-requested",
+  conflict: "status:conflict",
+} as const
+
+export const LABEL_SPECS: Record<string, { color: string; description: string }> = {
+  [LABELS.claudeReview]: { color: "5319e7", description: "Waiting for the Claude review or verification." },
+  [LABELS.changesRequested]: { color: "d93f0b", description: "The worker is answering a Claude review." },
+  [LABELS.conflict]: { color: "b60205", description: "The PR conflicts with main; the worker is merging main in." },
+}
+
+export type TickOptions = {
+  maxParallel: number
+  maxRounds: number
+  stuckHours: number
+  /** the monitor counts as dead when it has not polled for this long */
+  monitorStaleMinutes: number
+}
+
+export const TICK_DEFAULTS: TickOptions = { maxParallel: 4, maxRounds: 5, stuckHours: 3, monitorStaleMinutes: 10 }
+
+export interface TickDeps {
+  now(): number
+  options: TickOptions
+  records(): SliceRecord[]
+  update(issue: number, mutate: (current: SliceRecord | undefined) => SliceRecord | undefined): SliceRecord | undefined
+  /** the slice's PR, open or not; undefined when none exists; "error" when GitHub could not be read */
+  pr(record: SliceRecord): Promise<PRView | undefined | "error">
+  reviewConfig(record: SliceRecord): ReviewConfig
+  /** whether sandbox_gate passed on `head` or on a commit it contains */
+  gatePassed(record: SliceRecord, head: string): boolean
+  sessionAlive(sessionID: string): Promise<boolean>
+  /** when the session last changed (a message or a tool call); undefined when unknown */
+  sessionUpdated(sessionID: string): Promise<number | undefined>
+  /** queue a prompt to a session; throws when it was not accepted */
+  prompt(sessionID: string, text: string): Promise<void>
+  /** a new worker session on the slice's own worktree, seeded with `seed`; throws on failure */
+  newSession(record: SliceRecord, seed: string): Promise<string>
+  worktreeExists(record: SliceRecord): boolean
+  /** add and remove labels on an issue or PR; creates new labels first. false on failure */
+  label(target: "issue" | "pr", number: number, add: string[], remove: string[]): boolean
+  comment(target: "issue" | "pr", number: number, body: string): boolean
+  /** move the slice state and its issue status label; false when refused */
+  setState(record: SliceRecord, state: SliceRecord["state"]): Promise<boolean>
+  /** tell the project's coordinator session; false when it could not be told */
+  notify(text: string): Promise<boolean>
+  /** the full teardown for a merged slice; returns its summary */
+  finish(record: SliceRecord): Promise<{ done: boolean; summary: string }>
+  block(record: SliceRecord, reason: string): Promise<void>
+  /** open issues labelled status:ready */
+  readyIssues(): IssueInfo[] | "error"
+  /** head branch names of the project's PRs in any state, or "error" */
+  prBranches(): string[] | "error"
+  /**
+   * State of an issue or PR named as a blocker: OPEN, CLOSED (an issue),
+   * MERGED, or UNMERGED (a PR closed without merging); undefined when unknown.
+   */
+  itemState(number: number): string | undefined
+  start(issue: number): Promise<string>
+  /** issue comments and coordinator notices still owed for slices whose record is gone */
+  owed(): Owed[]
+  setOwed(list: Owed[]): void
+  /** true once /autopilot pause was asked for, even in the middle of a pass */
+  paused(): boolean
+  log(message: string): void
+}
+
+/** A merge summary that could not be posted yet; kept outside the slice record, which teardown removes. */
+export type Owed = { issue: number; comment?: string; notice?: string }
+
+export type TickReport = {
+  paused?: boolean
+  lines: string[]
+  started: number[]
+  freed: number[]
+}
+
+const HOUR = 3_600_000
+const keep = <T>(list: T[] | undefined, item: T, max = 20): T[] => [...(list ?? []).filter((x) => x !== item), item].slice(-max)
+const hash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 12)
+/** Check states that need the worker, the same set diffSnapshot wakes on. */
+const FAILED = ["fail", "error", "cancelled"]
+const failed = (state: string) => FAILED.includes(state.toLowerCase())
+
+/**
+ * The key of the CI and thread feedback on a PR, shared with oc-pr-monitor so
+ * the tick never repeats a wake the monitor already sent.
+ */
+export function feedbackKey(pr: Pick<PRView, "head" | "threads" | "checks">): string | undefined {
+  const threads = pr.threads.filter((t) => !t.resolved).map((t) => `${t.id}:${hash(t.lastBody)}`).sort()
+  const checks = pr.checks.filter((c) => failed(c.state)).map((c) => `${c.name}:${c.state.toLowerCase()}`).sort()
+  if (!threads.length && !checks.length) return undefined
+  return `feedback ${pr.head ?? ""} ${hash([...threads, "|", ...checks].join(","))}`
+}
+
+// ---------------------------------------------------------------- slots --
+
+/**
+ * A slice holds a slot while it is being built: from slice_start until its PR
+ * is open and sandbox_gate passed on the PR's head. Waiting for CI, reviewers,
+ * Claude or a merge never holds one, nor does a BLOCKED, merged or closed slice.
+ */
+export function holdsSlot(record: SliceRecord, pr: PRView | undefined | "error", gatePassed: (head: string) => boolean): boolean {
+  if (record.state === "blocked" || record.cleanupComplete || record.terminal) return false
+  if (pr === "error") return true // unknown: assume the slot is in use
+  if (!pr) return true
+  if (pr.state !== "OPEN") return false
+  return !(pr.head && gatePassed(pr.head))
+}
+
+/** Ready issues to start, in priority order, skipping unmerged dependencies. */
+export function pickIssues(input: {
+  issues: IssueInfo[]
+  records: SliceRecord[]
+  prBranches: string[]
+  free: number
+  itemState: (n: number) => string | undefined
+}): { start: IssueInfo[]; skipped: { issue: number; why: string }[] } {
+  const skipped: { issue: number; why: string }[] = []
+  const known = new Set(input.records.map((r) => r.issue))
+  const hasPR = (n: number) => input.prBranches.some((b) => b.startsWith(`slice/${n}-`))
+  const candidates = input.issues
+    .filter((i) => String(i.state).toUpperCase() === "OPEN")
+    .filter((i) => !known.has(i.number) && !hasPR(i.number))
+    .filter((i) => !i.labels.includes("status:cleanup-pending"))
+    .sort((a, b) => {
+      const high = (i: IssueInfo) => (i.labels.includes("priority:high") ? 0 : 1)
+      return high(a) - high(b) || a.number - b.number
+    })
+  const start: IssueInfo[] = []
+  for (const issue of candidates) {
+    const open = parseBlockers(issue.body).filter((n) => {
+      const state = input.itemState(n)
+      // Unknown counts as unmerged: never start on a dependency we can't see.
+      // A closed issue or a merged PR is done; a PR closed unmerged is not.
+      return state === undefined || (state !== "CLOSED" && state !== "MERGED")
+    })
+    if (open.length) {
+      skipped.push({ issue: issue.number, why: `blocked by ${open.map((n) => `#${n}`).join(", ")}` })
+      continue
+    }
+    if (start.length >= input.free) break
+    start.push(issue)
+  }
+  return { start, skipped }
+}
+
+// ----------------------------------------------------------- reconcile --
+
+export type Decision =
+  | { kind: "terminal"; state: "MERGED" | "CLOSED" }
+  | { kind: "dispatch"; followUp: Omit<FollowUp, "claimedAt">; text: string; seed: string; overlays: { add: string[]; remove: string[] } }
+  | { kind: "ready"; notes: string[] }
+  | { kind: "labels"; add: string[]; remove: string[]; state?: SliceRecord["state"] }
+  | { kind: "wait"; why: string }
+
+/**
+ * What one open slice PR needs, from GitHub alone. The Claude stage uses the
+ * same gate table as the monitor (ADR 0018); its memory lives in the record.
+ */
+export function decide(input: {
+  record: SliceRecord
+  pr: PRView
+  config: ReviewConfig
+  now: number
+  monitorAlive: boolean
+}): { decisions: Decision[]; claude?: SliceRecord["claude"] } {
+  const { record, pr, config, now } = input
+  if (pr.state === "MERGED" || pr.state === "CLOSED") return { decisions: [{ kind: "terminal", state: pr.state }] }
+  const decisions: Decision[] = []
+  const overlays = new Set(record.overlays ?? [])
+  const prLabels = new Set(pr.labels ?? [])
+  const has = (label: string) => overlays.has(label) || prLabels.has(label)
+
+  // 1. Conflicts with main. UNKNOWN means GitHub is still computing: wait.
+  if (pr.mergeable === "CONFLICTING") {
+    decisions.push({
+      kind: "dispatch",
+      // One conflict per PR head and main tip: polls of the same conflict share
+      // a key, and a newer main that conflicts again is new work.
+      followUp: { kind: "conflict", key: `conflict ${pr.head ?? ""} ${pr.baseRefOid ?? ""}`.trim() },
+      text: conflictText(record, pr),
+      seed: conflictText(record, pr),
+      overlays: { add: [LABELS.conflict], remove: [] },
+    })
+  } else if (pr.mergeable === "MERGEABLE" && has(LABELS.conflict)) {
+    decisions.push({ kind: "labels", add: [], remove: [LABELS.conflict] })
+  }
+
+  // 2. CI and thread feedback the monitor did not deliver (it may be dead).
+  // Not while the worker merges main: that changes the head and its checks,
+  // so the feedback is read again afterwards.
+  const feedback = feedbackKey(pr)
+  if (pr.mergeable !== "CONFLICTING" && feedback && !input.monitorAlive && !(record.monitorSent ?? []).includes(feedback)) {
+    const diff = diffSnapshot(undefined, pr)
+    const text = wakeText(record.issue, pr.number, diff, (record.rounds ?? 0) + 1)
+    decisions.push({
+      kind: "dispatch",
+      followUp: { kind: "feedback", key: feedback },
+      text,
+      seed: text,
+      overlays: { add: [], remove: [] },
+    })
+  }
+
+  if (pr.mergeable !== "MERGEABLE" || !pr.complete) {
+    const why = pr.mergeable === "CONFLICTING" ? "the merge of main" : !pr.complete ? "a complete read of the PR" : "GitHub to compute mergeability"
+    decisions.push({ kind: "wait", why })
+    return { decisions }
+  }
+
+  // 3. The human hand-off: threads, ci-ok, thread reviewers, then Claude.
+  const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || record.createdAt)
+  if (!isReady(pr) || reviewers.waiting.length) {
+    const why = reviewers.waiting.length ? `a review from ${reviewers.waiting.join(", ")}` : "CI and review threads"
+    decisions.push({ kind: "wait", why })
+    return { decisions }
+  }
+  let memory = { ...(record.claude ?? {}) }
+  const notes = [...reviewers.notes]
+  if (config.claude) {
+    const gate = claudeGate({ snapshot: pr, reviewer: config.claude, pr: pr.number, now, memory })
+    if (gate.reopened) memory = {}
+    if (gate.action === "wait") {
+      if (memory.since === undefined || memory.phase !== gate.phase) memory = { ...memory, since: now, phase: gate.phase }
+      // applyOverlays checks the PR and the issue separately.
+      decisions.push({ kind: "labels", add: [LABELS.claudeReview], remove: [LABELS.changesRequested], state: "claude-review" })
+      decisions.push({ kind: "wait", why: gate.phase === "review" ? "the Claude review" : "the Claude verification" })
+      return { decisions, claude: memory }
+    }
+    if (gate.action === "wake") {
+      const text = claudeWakeText(record.issue, pr.number, gate.review, (record.rounds ?? 0) + 1, gate.problems)
+      decisions.push({
+        kind: "dispatch",
+        followUp: { kind: "claude", key: gate.key },
+        text,
+        seed: text,
+        overlays: { add: [LABELS.changesRequested], remove: [LABELS.claudeReview] },
+      })
+      // wokenFor is recorded only once the wake is sent (see dispatch).
+      return { decisions, claude: { ...memory, since: undefined } }
+    }
+    if (gate.action === "hold") {
+      decisions.push({ kind: "wait", why: "the worker's answer to the Claude review" })
+      return { decisions, claude: memory }
+    }
+    memory = { ...memory, since: undefined, closedAt: memory.closedAt ?? now, note: gate.note ?? memory.note }
+    if (gate.note) notes.push(gate.note)
+  }
+  const remove = [LABELS.claudeReview, LABELS.changesRequested].filter(has)
+  if (remove.length) decisions.push({ kind: "labels", add: [], remove })
+  decisions.push({ kind: "ready", notes })
+  return { decisions, claude: memory }
+}
+
+function conflictText(record: SliceRecord, pr: PRView): string {
+  return [
+    `PR #${pr.number} (slice #${record.issue}) conflicts with main.`,
+    `In this worktree (${record.directory}) on branch ${record.branch}:`,
+    "1. `git fetch origin main` then `git merge origin/main` (a merge, never a rebase: force-push is denied and would overwrite others' commits).",
+    "2. Resolve every conflict, keeping both sides' intent. Re-check migrations have a single head.",
+    "3. Run sandbox_gate; fix anything the merge broke.",
+    "4. Commit the merge and push the slice branch.",
+    "If you cannot resolve a conflict confidently, call slice_block with the files and why, and go idle. Never merge the PR.",
+  ].join("\n")
+}
+
+/** The seed for a new worker session when the old one is gone. */
+export function seedText(record: SliceRecord, pr: PRView | undefined, work: string): string {
+  return [
+    `#${record.issue}`,
+    "",
+    `You are resuming slice #${record.issue} (${record.title}) in its existing worktree ${record.directory} on branch ${record.branch}.`,
+    pr ? `Its PR is #${pr.number}: ${pr.url}. Read the issue and the PR (description, comments, review threads) before you change anything.` : "",
+    "The previous worker session is gone; this session takes over the same worktree, branch, sandbox and PR. Never create another PR or worktree.",
+    "",
+    work,
+    "",
+    "When done, push, then call prmon_watch for this slice and PR and go idle.",
+  ].filter((line) => line !== undefined).join("\n")
+}
+
+/** What a slice is waiting for, for slice_status. */
+export function waitingFor(record: SliceRecord, decisions: Decision[]): string {
+  const pending = (record.followUps ?? []).filter((f) => !f.sentAt)
+  if (pending.length) return `sending ${pending.map((f) => f.kind).join(", ")} to the worker`
+  const wait = decisions.find((d): d is Extract<Decision, { kind: "wait" }> => d.kind === "wait")
+  if (wait) return wait.why
+  if (decisions.some((d) => d.kind === "ready")) return "the user to review and merge"
+  if (decisions.some((d) => d.kind === "dispatch")) return "the worker"
+  return record.state
+}
+
+// --------------------------------------------------------------- the tick --
+
+export async function runTick(deps: TickDeps): Promise<TickReport> {
+  const report: TickReport = { lines: [], started: [], freed: [] }
+  const now = deps.now()
+  const { maxParallel, maxRounds, stuckHours, monitorStaleMinutes } = deps.options
+  const views = new Map<number, PRView | undefined | "error">()
+  await payOwed(deps, report)
+
+  for (const record of deps.records()) {
+    if (deps.paused()) {
+      report.paused = true
+      report.lines.push("paused during the pass: stopped before the remaining slices")
+      return report
+    }
+    const pr = await deps.pr(record)
+    views.set(record.issue, pr)
+    if (pr === "error") {
+      report.lines.push(`#${record.issue}: GitHub could not be read; nothing done`)
+      continue
+    }
+    if (!pr) {
+      await heartbeat(deps, record, undefined, now, stuckHours, report, record.state === "building" ? "the worker to open a PR" : record.state)
+      continue
+    }
+    try {
+      if (pr.state === "MERGED" || pr.state === "CLOSED") {
+        await terminal(deps, record, pr, report)
+        continue
+      }
+      if (pr.head && record.prHead !== pr.head) deps.update(record.issue, (r) => (r ? { ...r, prHead: pr.head } : r))
+      // A monitor that polls but cannot reach its worker (the session was
+      // deleted) is no use: the tick then delivers, on a new session if needed.
+      // The same goes for a monitor still prompting a session the tick replaced.
+      const monitorAlive = record.monitorAt !== undefined && now - record.monitorAt < monitorStaleMinutes * 60_000 &&
+        Boolean(record.sessionID) && (record.monitorSession === undefined || record.monitorSession === record.sessionID) &&
+        await deps.sessionAlive(record.sessionID!)
+      const { decisions, claude } = decide({ record, pr, config: deps.reviewConfig(record), now, monitorAlive })
+      // Decided from the Claude memory read above; if the monitor changed it
+      // during the awaits (say, it closed the stage), this decision is stale:
+      // drop it and decide again next tick.
+      let stale = false
+      deps.update(record.issue, (r) => {
+        if (!r) return r
+        if (!sameClaudeMemory(r.claude, record.claude)) {
+          stale = true
+          return r
+        }
+        return claude ? { ...r, claude } : r
+      })
+      if (stale) {
+        report.lines.push(`#${record.issue}: the Claude stage changed during this pass; decided again next tick`)
+        continue
+      }
+      const fresh = () => deps.records().find((r) => r.issue === record.issue)
+      let why = "nothing"
+      for (const decision of decisions) {
+        const current = fresh()
+        if (!current || current.state === "blocked") break
+        if (decision.kind === "labels") {
+          applyOverlays(deps, current, pr, decision.add, decision.remove)
+          if (decision.state && current.state !== decision.state && current.state !== "building") await deps.setState(current, decision.state)
+        } else if (decision.kind === "dispatch") {
+          await dispatch(deps, current, pr, decision, maxRounds, report)
+        } else if (decision.kind === "ready") {
+          await announceReady(deps, current, pr, decision.notes, report)
+        } else if (decision.kind === "wait") {
+          why = decision.why
+        }
+      }
+      const after = fresh()
+      if (after && after.state === "ready" && !decisions.some((d) => d.kind === "ready")) await withdrawReady(deps, after, pr, why)
+      const latest = fresh()
+      if (latest) {
+        const waiting = waitingFor(latest, decisions) || why
+        if (latest.waiting !== waiting) deps.update(record.issue, (r) => (r ? { ...r, waiting } : r))
+        await heartbeat(deps, latest, pr, now, stuckHours, report, waiting)
+      }
+    } catch (error: any) {
+      report.lines.push(`#${record.issue}: ${error?.message ?? error}`)
+      deps.log(`tick failed for slice #${record.issue}: ${error?.message ?? error}`)
+    }
+  }
+
+  if (deps.paused()) {
+    report.paused = true
+    report.lines.push("paused during the pass: nothing started")
+    return report
+  }
+
+  // Starts that stopped half-way (the worker session or its /build never got
+  // going) are retried here: they already hold their slot and their worktree.
+  for (const r of deps.records()) {
+    if (r.state !== "building" || r.terminal || (!r.dispatchPending && r.sessionID)) continue
+    if (deps.paused()) {
+      report.paused = true
+      report.lines.push("paused during the pass: no more starts")
+      return report
+    }
+    const result = await deps.start(r.issue)
+    report.lines.push(`#${r.issue}: ${result}`)
+  }
+
+  // Dispatch into free slots. Records may have changed above (teardown), and a
+  // manual slice_start may land while this pass runs: count again before each
+  // start, and count a slice without a PR read (a new one) as busy.
+  const busyNow = () => deps.records().filter((r) => holdsSlot(r, views.get(r.issue) ?? "error", (head) => deps.gatePassed(r, head)))
+  const records = deps.records()
+  const busy = busyNow()
+  const free = Math.max(0, maxParallel - busy.length)
+  report.lines.push(`slots: ${busy.length}/${maxParallel} in use${busy.length ? ` (${busy.map((r) => `#${r.issue}`).join(", ")})` : ""}`)
+  if (free > 0) {
+    const issues = deps.readyIssues()
+    const branches = deps.prBranches()
+    if (issues === "error" || branches === "error") {
+      report.lines.push("dispatch skipped: GitHub could not be read")
+    } else {
+      const { start, skipped } = pickIssues({ issues, records, prBranches: branches, free, itemState: (n) => deps.itemState(n) })
+      for (const s of skipped) report.lines.push(`#${s.issue} waits: ${s.why}`)
+      for (const issue of start) {
+        if (deps.paused()) {
+          report.lines.push("paused during the pass: no more starts")
+          break
+        }
+        const inUse = busyNow()
+        if (inUse.length >= maxParallel) {
+          report.lines.push(`#${issue.number} waits: all ${maxParallel} slots are taken (${inUse.map((r) => `#${r.issue}`).join(", ")})`)
+          break
+        }
+        const result = await deps.start(issue.number)
+        report.lines.push(`#${issue.number}: ${result}`)
+        if (!/^BLOCKED|^refused/i.test(result)) report.started.push(issue.number)
+      }
+    }
+  }
+  if (report.freed.length || report.started.length) {
+    const freed = report.freed.length ? `Slots freed by ${report.freed.map((n) => `#${n}`).join(", ")}. ` : ""
+    const started = report.started.length ? `Started ${report.started.map((n) => `#${n}`).join(", ")}.` : "Nothing was ready to start."
+    await deps.notify(`${freed}${started} ${busyNow().length}/${maxParallel} slots in use.`)
+  }
+  return report
+}
+
+/**
+ * Bring the overlay labels to `add` present and `remove` absent, on the PR and
+ * on the issue separately: the PR's own labels say what it has; the record's
+ * `overlays` remember what the issue was given. A failed call is retried on
+ * the next tick.
+ */
+function applyOverlays(deps: TickDeps, record: SliceRecord, pr: PRView, add: string[], remove: string[]) {
+  const onPR = new Set(pr.labels ?? [])
+  const prAdd = add.filter((l) => !onPR.has(l))
+  const prRemove = remove.filter((l) => onPR.has(l))
+  if (prAdd.length || prRemove.length) deps.label("pr", pr.number, prAdd, prRemove)
+  const onIssue = new Set(record.overlays ?? [])
+  const issueAdd = add.filter((l) => !onIssue.has(l))
+  const issueRemove = remove.filter((l) => onIssue.has(l))
+  if (!issueAdd.length && !issueRemove.length) return
+  if (deps.label("issue", record.issue, issueAdd, issueRemove)) {
+    deps.update(record.issue, (r) => {
+      if (!r) return r
+      const overlays = new Set(r.overlays ?? [])
+      for (const label of add) overlays.add(label)
+      for (const label of remove) overlays.delete(label)
+      return { ...r, overlays: [...overlays] }
+    })
+  }
+}
+
+async function dispatch(
+  deps: TickDeps,
+  record: SliceRecord,
+  pr: PRView,
+  decision: Extract<Decision, { kind: "dispatch" }>,
+  maxRounds: number,
+  report: TickReport,
+) {
+  const { key, kind } = decision.followUp
+  // Labels are reconciled every tick, sent or not, so a failed label call heals.
+  applyOverlays(deps, record, pr, decision.overlays.add, decision.overlays.remove)
+  const known = (record.followUps ?? []).find((f) => f.key === key)
+  if (known?.sentAt) return // sent once already
+
+  // Count the round once per key, across sessions and restarts.
+  let rounds = record.rounds ?? 0
+  deps.update(record.issue, (r) => {
+    if (!r) return r
+    if (!(r.roundKeys ?? []).includes(key)) {
+      r.rounds = (r.rounds ?? 0) + 1
+      r.roundKeys = keep(r.roundKeys, key)
+    }
+    rounds = r.rounds ?? 0
+    // Claim before sending, so a crash is retried, never repeated.
+    if (!(r.followUps ?? []).some((f) => f.key === key)) r.followUps = [...(r.followUps ?? []), { kind, key, claimedAt: deps.now() }].slice(-20)
+    return r
+  })
+  if (rounds > maxRounds) {
+    const reason = `the PR did not converge within ${maxRounds} review rounds (last: ${kind})`
+    report.lines.push(`#${record.issue}: BLOCKED, ${reason}`)
+    await deps.block(record, reason)
+    return
+  }
+  if (record.state === "ready" || record.state === "claude-review") await deps.setState(record, "in-review")
+
+  let sessionID = record.sessionID
+  const alive = sessionID ? await deps.sessionAlive(sessionID) : false
+  try {
+    if (alive && sessionID) {
+      await deps.prompt(sessionID, decision.text)
+    } else {
+      if (!deps.worktreeExists(record)) {
+        await deps.block(record, `its worktree ${record.directory} is gone, so the ${kind} follow-up cannot be dispatched`)
+        report.lines.push(`#${record.issue}: BLOCKED, worktree gone`)
+        return
+      }
+      sessionID = await deps.newSession(record, seedText(record, pr, decision.seed))
+      deps.update(record.issue, (r) => (r ? { ...r, sessionID, extraSessions: keep(r.extraSessions, sessionID!) } : r))
+    }
+  } catch (error: any) {
+    report.lines.push(`#${record.issue}: ${kind} follow-up not sent (${error?.message ?? error}); retried next tick`)
+    return
+  }
+  deps.update(record.issue, (r) => {
+    if (!r) return r
+    r.followUps = (r.followUps ?? []).map((f) => (f.key === key ? { ...f, sessionID, sentAt: deps.now() } : f))
+    if (kind === "claude") r.claude = { ...(r.claude ?? {}), wokenFor: key }
+    return r
+  })
+  report.lines.push(`#${record.issue}: ${kind} follow-up sent to ${sessionID} (round ${rounds})`)
+}
+
+/**
+ * READY through the same per-head ledger the monitor uses (`announced`): each
+ * channel is claimed before it is sent, so the monitor and the tick never
+ * both announce, and a failed send is released for a retry.
+ */
+async function announceReady(deps: TickDeps, record: SliceRecord, pr: PRView, notes: string[], report: TickReport) {
+  if (record.state === "building" || record.syncClaim || record.pushPending) return
+  const head = pr.head ?? ""
+  if (record.state !== "ready" && !(await deps.setState(record, "ready"))) return
+  type Channel = "worker" | "comment" | "coordinator"
+  // A claim is a timestamp until the send is confirmed: one left behind by a
+  // process that died mid-send expires and is claimed again (isClaimed).
+  const claim = (channel: Channel) => {
+    let entry: { head: string; episode: number } | undefined
+    deps.update(record.issue, (r) => {
+      if (!r) return r
+      const known = r.announced?.pr === pr.number && r.announced.head === head ? r.announced : { pr: pr.number, head, episode: r.announced?.pr === pr.number ? r.announced.episode : 0 }
+      if (isClaimed(known[channel], deps.now())) return r
+      r.announced = { ...known, [channel]: deps.now() }
+      entry = { head, episode: r.announced.episode }
+      return r
+    })
+    return entry
+  }
+  const settle = (channel: Channel, sent: boolean) =>
+    deps.update(record.issue, (r) => {
+      if (r?.announced?.pr === pr.number && r.announced.head === head) r.announced = { ...r.announced, [channel]: sent }
+      return r
+    })
+  const noted = notes.map((n) => ` ${n}.`).join("")
+  if (record.sessionID && claim("worker")) {
+    await deps.prompt(record.sessionID, `PR #${pr.number} is READY (all threads resolved, ci-ok green).${noted} Go idle.`)
+      .then(() => settle("worker", true), () => settle("worker", false))
+  }
+  const posted = claim("comment")
+  if (posted) settle("comment", deps.comment("pr", pr.number, readyComment(notes, posted)))
+  if (claim("coordinator")) {
+    const told = await deps.notify(`Slice #${record.issue} / PR #${pr.number} is READY for user review and testing: ${pr.url}. All review threads are resolved and ci-ok is green.${noted} If the user finds a problem, use slice_message; never merge.`)
+    settle("coordinator", told)
+    if (told) report.lines.push(`#${record.issue}: READY announced`)
+  }
+}
+
+/** Merged: notify, tear down, comment. Closed: BLOCKED and notify. Each step once. */
+async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView, report: TickReport) {
+  const kind = pr.state === "MERGED" ? "merged" : "closed"
+  deps.update(record.issue, (r) => (r && r.terminal?.kind !== kind ? { ...r, terminal: { kind } } : r))
+  let current = deps.records().find((r) => r.issue === record.issue) ?? record
+  if (!current.terminal?.freed) {
+    // Only a slice that still held its slot frees one: an open PR whose gate
+    // passed gave its slot back already. Reported once, whatever happens next.
+    const held = current.state !== "blocked" && !(pr.head && deps.gatePassed(current, pr.head))
+    if (held) report.freed.push(record.issue)
+    deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, freed: true } } : r))
+  }
+  if (!current.terminal?.notified) {
+    const text = kind === "merged"
+      ? `PR #${pr.number} for slice #${record.issue} is MERGED: ${pr.url}. The slice tick is tearing it down and will report what it removed.`
+      : `PR #${pr.number} for slice #${record.issue} was CLOSED without merging. The slice is BLOCKED until you decide whether to reopen it or close the slice.`
+    if (await deps.notify(text)) deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, notified: true } } : r))
+  }
+  if (kind === "closed") {
+    if (current.state !== "blocked") await deps.block(current, `PR #${pr.number} was closed without merging`)
+    report.lines.push(`#${record.issue}: PR closed; BLOCKED`)
+    return
+  }
+  const result = await deps.finish(current)
+  report.lines.push(`#${record.issue}: ${result.summary}`)
+  deps.log(`slice #${record.issue} teardown: ${result.summary}`)
+  if (result.done) {
+    // The record is gone now, so what is still owed is kept apart and retried
+    // by later ticks until it is delivered.
+    const owed: Owed = {
+      issue: record.issue,
+      comment: `Merged in #${pr.number}; cleaned up: ${result.summary}`,
+      notice: `Slice #${record.issue} is merged and cleaned up: ${result.summary}`,
+    }
+    deps.setOwed([...deps.owed().filter((o) => o.issue !== record.issue), owed])
+    await payOwed(deps, report, record.issue)
+    return
+  }
+  current = deps.records().find((r) => r.issue === record.issue) ?? current
+  // One progress comment per outcome while cleanup is unfinished.
+  const key = hash(result.summary)
+  if (current.terminal?.commented !== key) {
+    const body = `Merged in #${pr.number}; cleanup not finished: ${result.summary} (the slice tick retries)`
+    if (deps.comment("issue", record.issue, body)) {
+      deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, commented: key } } : r))
+    }
+  }
+}
+
+/** Deliver merge summaries owed from earlier passes (or only `issue`'s). */
+async function payOwed(deps: TickDeps, report: TickReport, issue?: number) {
+  const owed = deps.owed()
+  if (!owed.length) return
+  const left: Owed[] = []
+  for (const entry of owed) {
+    if (issue !== undefined && entry.issue !== issue) {
+      left.push(entry)
+      continue
+    }
+    const next = { ...entry }
+    if (next.comment && deps.comment("issue", next.issue, next.comment)) next.comment = undefined
+    if (next.notice && await deps.notify(next.notice)) next.notice = undefined
+    if (next.comment || next.notice) left.push(next)
+    else report.lines.push(`#${entry.issue}: merge summary delivered`)
+  }
+  deps.setOwed(left)
+}
+
+/**
+ * The PR is no longer READY (a new commit, a ci-ok rerun, a new thread): back
+ * to in-review, and a new READY episode, so the next READY is announced again.
+ * The monitor does the same; whichever comes first does it, once.
+ */
+async function withdrawReady(deps: TickDeps, record: SliceRecord, pr: PRView, why: string) {
+  if (!(await deps.setState(record, "in-review"))) return
+  let withdrawn = false
+  deps.update(record.issue, (r) => {
+    const known = r?.announced
+    if (!r || !known || known.pr !== pr.number) return r
+    if (!known.worker && !known.comment && !known.coordinator) return r
+    r.announced = { pr: known.pr, head: known.head, episode: known.episode + 1 }
+    withdrawn = true
+    return r
+  })
+  if (withdrawn) await deps.notify(`PR #${pr.number} for slice #${record.issue} is no longer READY: it is waiting for ${why}. The worker handles any feedback before it is presented again.`)
+}
+
+/** Note a slice that has stopped moving, once per stuck spell. */
+async function heartbeat(
+  deps: TickDeps,
+  record: SliceRecord,
+  pr: PRView | undefined,
+  now: number,
+  stuckHours: number,
+  report: TickReport,
+  waiting: string,
+) {
+  if (record.state === "blocked" || record.state === "ready" || record.terminal) return
+  // Progress is the worker's: a push, its own comments, its session's
+  // activity, a state change or a new follow-up. Other people's comments are not.
+  const own = (pr?.comments ?? []).filter((c) => pr?.viewer && c.author.toLowerCase() === pr.viewer.toLowerCase())
+  const active = record.sessionID ? await deps.sessionUpdated(record.sessionID) : undefined
+  const sig = [pr?.head ?? "", record.state, own.at(-1)?.createdAt ?? "", (record.followUps ?? []).at(-1)?.key ?? "", record.sessionID ?? "", active ?? ""].join("|")
+  const progress = record.progress
+  if (!progress || progress.sig !== sig) {
+    deps.update(record.issue, (r) => (r ? { ...r, progress: { sig, at: now } } : r))
+    return
+  }
+  // Waiting on an outside reviewer is not stuck: its own timeout applies.
+  if (/Claude|review from/.test(waiting) && !/answer/.test(waiting)) return
+  if (now - progress.at < stuckHours * HOUR || progress.stuckNoted === sig) return
+  const hours = Math.floor((now - progress.at) / HOUR)
+  const body = `No progress on this slice for ${hours} h. It is waiting for ${waiting}.${record.sessionID ? ` Worker session: ${record.sessionID}.` : ""} The slice tick will keep checking; run slice_status for details.`
+  if (deps.comment("issue", record.issue, body)) {
+    deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: sig } } : r))
+    await deps.notify(`Slice #${record.issue} looks stuck: no progress for ${hours} h, waiting for ${waiting}.`)
+    report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting})`)
+  }
+}
+
+export type { ClaudeReview }

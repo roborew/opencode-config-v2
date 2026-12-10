@@ -52,7 +52,7 @@ Then continue to vertical slicing in this later, post-approval turn. Do not crea
 
 Before slicing, load `planning-and-task-breakdown` and `oc-github` (already attached by `/plan`). Follow the planning workflow, with these OC output conventions replacing the generic file defaults:
 
-- The plan record is the approved spec, PRD, and linked GitHub slice issues. **Do not create `tasks/plan.md` or `tasks/todo.md`.** This replaces only where the tasks are recorded: each slice is one of the workflow's tasks, and its task structure, Task Sizing Guidelines, "when to break a task down further" and Verification checks (including "no task touches more than ~5 files") still apply to every slice.
+- The plan record is the approved spec, PRD, and linked GitHub slice issues. **Do not create `tasks/plan.md` or `tasks/todo.md`.** This replaces only where the tasks are recorded: each slice is one of the workflow's tasks, and its task structure, Task Sizing Guidelines, "when to break a task down further" and Verification checks still apply to every slice. The one slice-level change: where the workflow counts files per task (its size table and "no task touches more than ~5 files"), a slice may touch at most **20 files**, tests included and generated files excluded.
 - Drafting is read-only: do not edit app files or create issues before the breakdown is approved. This does not prohibit the Define outputs above or the post-approval issue creation below.
 
 Each independently mergeable slice fits one fresh context and crosses every applicable layer in one PR. Skip layers and generated artifacts the repo does not have; never split behavior into tier-only PRs. Record dependencies; use expand/contract for schema changes; hide incomplete behavior behind a flag and plan its `flag-removal` slice.
@@ -60,7 +60,7 @@ Each independently mergeable slice fits one fresh context and crosses every appl
 For every slice provide:
 
 - title, implementation scope, and testable acceptance criteria;
-- the workflow's **Files likely touched** (regenerated files included) and **Estimated scope**; a Large slice is broken down before the breakdown is shown;
+- the workflow's **Files likely touched** (regenerated files included) and **Estimated scope**; a slice over 20 files (tests included, generated excluded) is broken down before the breakdown is shown;
 - blockers and dependency order;
 - `area:<app>` for every logical component touched, plus applicable `area:db` / `area:infra`;
 - contract-change status, `risk:security` where applicable, and the flag plan;

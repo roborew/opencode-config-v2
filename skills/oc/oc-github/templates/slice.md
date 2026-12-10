@@ -36,8 +36,9 @@
 ## Estimated scope
 
 {{estimated_scope}}
-<!-- Small: 1-2 files | Medium: 3-5 files, per planning-and-task-breakdown's
-     Task Sizing Guidelines. A Large slice is broken down before approval. -->
+<!-- N of at most 20 files, tests included and generated files excluded (the
+     slice-level file limit in place of planning-and-task-breakdown's per-task
+     count). A slice over 20 files is broken down before approval. -->
 
 ## Lifecycle workflows
 

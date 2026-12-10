@@ -1693,8 +1693,11 @@ export default Plugin.define({
         // Every page: a blocker past the first page must still hold the issue.
         const res = gh(canonical, `api --paginate 'repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by?per_page=100' -q '.[] | [.number, .state, .repository_url] | @tsv'`)
         if (res.code !== 0) {
-          // No dependency API on this GitHub: the body's section is all there is.
-          return /HTTP 404|Not Found/i.test(res.out) ? [] : "error"
+          // No dependency API on this GitHub (a 404 on the very first page):
+          // the body's section is all there is. A failure after some pages
+          // were read is an error, never an empty list.
+          const partial = res.out.split("\n").some((l) => /^\d+\t/.test(l))
+          return !partial && /HTTP 404|Not Found/i.test(res.out) ? [] : "error"
         }
         const repo = `/repos/${slug.owner}/${slug.name}`.toLowerCase()
         const out: NativeBlocker[] = []

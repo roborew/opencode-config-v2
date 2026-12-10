@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { listSlices, readSlice, removeSlice, tryTickLock, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
-import { holdsSlotFromRecord, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
+import { casClaudeMemory, holdsSlotFromRecord, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
 import { feedbackKey, holdsSlot, LABELS, pickIssues, runTick, TICK_DEFAULTS, type TickDeps } from "../../plugins/oc-worktree/tick"
 
 const HEAD = "4d8edcc4b27be11e85d077fc61f232046babf1db"
@@ -698,6 +698,16 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(lock.holds()).toBe(false)
     lock() // releasing never removes another owner's lock
     expect(tryTickLock(canonical)).toBeUndefined()
+  })
+
+  it("never lets the monitor overwrite a Claude stage the tick closed meanwhile", () => {
+    const decidedFrom = { since: T0, phase: "verify" as const }
+    // The tick closed the stage while the monitor was deciding to keep waiting.
+    const closedByTick = { closedAt: T0 + HOUR, note: "verified" }
+    const monitorWants = { since: T0, phase: "verify" as const }
+    expect(casClaudeMemory(closedByTick, decidedFrom, monitorWants)).toEqual(closedByTick)
+    // Nothing changed meanwhile: the monitor's update lands.
+    expect(casClaudeMemory(decidedFrom, { phase: "verify", since: T0 }, { ...monitorWants, closedAt: T0 + 2 * HOUR })).toMatchObject({ closedAt: T0 + 2 * HOUR })
   })
 
   it("retries a start that stopped before its worker was dispatched", async () => {

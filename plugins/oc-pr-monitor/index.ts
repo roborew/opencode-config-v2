@@ -18,7 +18,7 @@ import {
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { isClaimed, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { casClaudeMemory, isClaimed, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { feedbackKey } from "../oc-worktree/tick"
 import { readSlice, updateSlice } from "../shared/slice-store"
@@ -255,11 +255,12 @@ export default Plugin.define({
     }
 
     /** Write this watch's Claude memory to the slice record the tick reads. */
-    const shareClaude = (watch: WatchRecord) =>
-      updateSlice<SliceRecord>(canonical, watch.slice, (current) =>
-        current
-          ? { ...current, claude: { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor } }
-          : current)
+    const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"]) =>
+      updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
+        if (!current) return current
+        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
+        return { ...current, claude: casClaudeMemory(current.claude, observed, next) }
+      })
 
     const leaveClaudeWait = (watch: WatchRecord) => {
       watch.claudeSince = undefined
@@ -635,10 +636,13 @@ export default Plugin.define({
       const baseReady = isReady(snapshot) && reviewers.waiting.length === 0
 
       let claude: ClaudeDecision | undefined
+      // The shared memory this poll decides from; updates are conditional on it.
+      let sharedClaude: SliceRecord["claude"]
       if (baseReady && config.claude) {
         // One Claude memory per slice, shared with the slice tick (ADR 0021):
         // the record's wins, so a stage the tick closed stays closed here too.
         const shared = fresh.claude ?? {}
+        sharedClaude = fresh.claude
         watch.claudeSince = shared.since ?? watch.claudeSince
         watch.claudePhase = shared.phase ?? watch.claudePhase
         watch.claudeClosedAt = shared.closedAt ?? watch.claudeClosedAt
@@ -654,7 +658,7 @@ export default Plugin.define({
         })
         if (claude.reopened) {
           watch.claudeClosedAt = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
-          shareClaude(watch)
+          shareClaude(watch, sharedClaude)
         }
       }
       watch.gateStatus = reviewers.waiting.length
@@ -676,7 +680,7 @@ export default Plugin.define({
         if (watch.claudeSince === undefined || watch.claudePhase !== claude.phase) {
           watch.claudeSince = now
           watch.claudePhase = claude.phase
-          shareClaude(watch)
+          shareClaude(watch, sharedClaude)
         }
         setPRLabel(watch, true)
         resetReady(watch, observed)
@@ -710,7 +714,7 @@ export default Plugin.define({
           watch.claudeClosedAt ??= now
           watch.claudeNote = claude.note
           watch.claudeSince = undefined
-          shareClaude(watch)
+          shareClaude(watch, sharedClaude)
         }
         leaveClaudeWait(watch)
         const notes = [...reviewers.notes, ...(claude?.action === "ready" && claude.note ? [claude.note] : [])]

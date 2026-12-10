@@ -143,6 +143,20 @@ export function holdsSlotFromRecord(record: SliceRecord, gatePassed: string | un
   return !contains(gatePassed, record.prHead)
 }
 
+export type ClaudeMemory = NonNullable<SliceRecord["claude"]>
+
+/**
+ * Compare-and-set for the Claude memory the monitor and the tick share: the
+ * monitor's update lands only if the record still holds the memory it decided
+ * from. Otherwise the record keeps what the other writer stored meanwhile
+ * (say, the tick closing the stage), and the monitor decides again next poll.
+ */
+export function casClaudeMemory(current: ClaudeMemory | undefined, observed: ClaudeMemory | undefined, next: ClaudeMemory): ClaudeMemory | undefined {
+  const same = (a: ClaudeMemory | undefined, b: ClaudeMemory | undefined) =>
+    JSON.stringify(a ?? {}, Object.keys(a ?? {}).sort()) === JSON.stringify(b ?? {}, Object.keys(b ?? {}).sort())
+  return same(current, observed) ? next : current
+}
+
 /** A claim not confirmed within this long is taken to have died with its process. */
 export const CLAIM_PENDING_MS = 10 * 60_000
 

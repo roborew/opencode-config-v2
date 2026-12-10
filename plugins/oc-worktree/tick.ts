@@ -11,7 +11,7 @@ import {
   type ClaudeReview,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
-import { isClaimed, parseBlockers, type FollowUp, type IssueInfo, type SliceRecord } from "./lib"
+import { isClaimed, parseBlockers, sameClaudeMemory, type FollowUp, type IssueInfo, type SliceRecord } from "./lib"
 
 /**
  * The slice tick (ADR 0021): one idempotent pass over a project that keeps
@@ -361,7 +361,22 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         Boolean(record.sessionID) && (record.monitorSession === undefined || record.monitorSession === record.sessionID) &&
         await deps.sessionAlive(record.sessionID!)
       const { decisions, claude } = decide({ record, pr, config: deps.reviewConfig(record), now, monitorAlive })
-      if (claude) deps.update(record.issue, (r) => (r ? { ...r, claude } : r))
+      // Decided from the Claude memory read above; if the monitor changed it
+      // during the awaits (say, it closed the stage), this decision is stale:
+      // drop it and decide again next tick.
+      let stale = false
+      deps.update(record.issue, (r) => {
+        if (!r) return r
+        if (!sameClaudeMemory(r.claude, record.claude)) {
+          stale = true
+          return r
+        }
+        return claude ? { ...r, claude } : r
+      })
+      if (stale) {
+        report.lines.push(`#${record.issue}: the Claude stage changed during this pass; decided again next tick`)
+        continue
+      }
       const fresh = () => deps.records().find((r) => r.issue === record.issue)
       let why = "nothing"
       for (const decision of decisions) {

@@ -719,6 +719,22 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(casClaudeMemory(decidedFrom, { phase: "verify", since: T0 }, { ...monitorWants, closedAt: T0 + 2 * HOUR })).toMatchObject({ closedAt: T0 + 2 * HOUR })
   })
 
+  it("drops its Claude decision when the monitor closed the stage during the pass", async () => {
+    const h = harness()
+    const deps = h.deps()
+    const read = deps.pr
+    deps.pr = async (record) => {
+      const view = await read(record)
+      // The monitor closes the stage while the tick waits for GitHub.
+      updateSlice<SliceRecord>(h.canonical, record.issue, (r) => (r ? { ...r, claude: { closedAt: T0, note: "verified" } } : r))
+      return view
+    }
+    const report = await runTick(deps)
+    expect(h.record()!.claude).toEqual({ closedAt: T0, note: "verified" })
+    expect(report.lines).toContainEqual(expect.stringContaining("decided again next tick"))
+    expect(h.labelled(LABELS.claudeReview, "add")).toEqual([])
+  })
+
   it("retries a start that stopped before its worker was dispatched", async () => {
     const h = harness({ records: [slice(90, { state: "building", dispatchPending: true })] })
     h.world.prs.set(90, undefined)

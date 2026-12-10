@@ -152,9 +152,14 @@ export type ClaudeMemory = NonNullable<SliceRecord["claude"]>
  * (say, the tick closing the stage), and the monitor decides again next poll.
  */
 export function casClaudeMemory(current: ClaudeMemory | undefined, observed: ClaudeMemory | undefined, next: ClaudeMemory): ClaudeMemory | undefined {
-  const same = (a: ClaudeMemory | undefined, b: ClaudeMemory | undefined) =>
-    JSON.stringify(a ?? {}, Object.keys(a ?? {}).sort()) === JSON.stringify(b ?? {}, Object.keys(b ?? {}).sort())
-  return same(current, observed) ? next : current
+  return sameClaudeMemory(current, observed) ? next : current
+}
+
+/** Equal Claude memories, ignoring key order and unset fields. */
+export function sameClaudeMemory(a: ClaudeMemory | undefined, b: ClaudeMemory | undefined): boolean {
+  const norm = (m: ClaudeMemory | undefined) =>
+    JSON.stringify(Object.entries(m ?? {}).filter(([, v]) => v !== undefined).sort(([x], [y]) => x.localeCompare(y)))
+  return norm(a) === norm(b)
 }
 
 /** A claim not confirmed within this long is taken to have died with its process. */

@@ -1356,7 +1356,7 @@ export default Plugin.define({
 
       tool(
         "abandon",
-        "Abandon slices that were started but are not wanted (for example to re-size them). Without confirm it only REPORTS what would go, including uncommitted and unpushed work that would be lost. With confirm: true, after the user agreed, it stops each worker, tears down its sandbox, closes the open PR, deletes the remote and local branch, force-removes the worktree, deletes the worker sessions, drops the slice record, and takes every status:* label off the issue with a comment, so the issue is not started again until someone marks it status:ready. Never touches a slice whose PR is merged (use slice_finish). Main checkout only.",
+        "Abandon slices that were started but are not wanted (for example to re-size them). Without confirm it only REPORTS what would go, including uncommitted and unpushed work that would be lost. With confirm: true, after the user agreed, it stops each worker, tears down its sandbox, closes the open PR, deletes the remote and local branch, force-removes the worktree, deletes the worker sessions, drops the slice record, and puts the issue back in the backlog: every status:* label plus claude:rereview and claude:needs-human come off (planning labels stay) with a comment, so it is not started again until someone marks it status:ready. Never touches a slice whose PR is merged (use slice_finish). Main checkout only.",
         {
           issues: { type: "array", items: { type: "number" }, description: "slice issue numbers to abandon; omit with all: true for every active slice" },
           all: { type: "boolean", description: "every active slice in this project" },
@@ -1372,6 +1372,11 @@ export default Plugin.define({
           const out: string[] = [input.confirm ? "slice_abandon APPLY" : "slice_abandon REPORT (nothing changed yet)"]
           for (const n of unknown) out.push(`#${n}: no active slice record, skipped`)
 
+          // Labels the slice flow puts on an issue. Planning labels (slice, prd,
+          // priority:*, area:*, risk:*) and the human's claude:skip /
+          // claude:no-automerge choices stay: the issue goes back to the backlog,
+          // which is an open slice with no status label.
+          const isFlowLabel = (l: string) => l.startsWith("status:") || l === "claude:rereview" || l === "claude:needs-human"
           for (const record of wanted) {
             const tag = `#${record.issue} (${record.branch})`
             const prRes = gh(canonical, `pr view ${JSON.stringify(record.branch)} --json state,number`)
@@ -1402,7 +1407,7 @@ export default Plugin.define({
               continue
             }
             if (prState === "OPEN" && pr.number) {
-              const closed = gh(canonical, `pr close ${pr.number} --comment ${shellQuote("Abandoned: this slice is being re-sized. The issue goes back to unlabelled until it is marked status:ready again.")}`)
+              const closed = gh(canonical, `pr close ${pr.number} --comment ${shellQuote("Abandoned: this slice is being re-sized. The issue is back in the backlog until it is marked status:ready again.")}`)
               notes.push(closed.code === 0 ? `PR #${pr.number} closed` : `PR #${pr.number} could NOT be closed (${closed.out.trim().split("\n").pop() || "gh failed"})`)
             }
             if (present) {
@@ -1429,14 +1434,14 @@ export default Plugin.define({
             clearGatePassed(canonical, String(record.issue))
             notes.push(await removeWorker(record, context.sessionID))
             const labels = gh(canonical, `issue view ${record.issue} --json labels -q '.labels[].name'`)
-            const status = labels.code === 0 ? labels.out.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("status:")) : []
+            const status = labels.code === 0 ? labels.out.split("\n").map((l) => l.trim()).filter(isFlowLabel) : []
             if (status.length) {
               const edited = gh(canonical, `issue edit ${record.issue} ${status.map((l) => `--remove-label ${shellQuote(l)}`).join(" ")}`)
               notes.push(edited.code === 0 ? `removed ${status.join(", ")}` : `labels ${status.join(", ")} could NOT be removed`)
             } else if (labels.code !== 0) {
               notes.push("issue labels could NOT be read; check its status:* labels by hand")
             }
-            gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`Slice abandoned${loses ? ` (discarded ${loses})` : ""}: worker stopped, sandbox, worktree, branch${pr.number ? ` and PR #${pr.number}` : ""} removed. Re-size it, then mark it status:ready to start again.`)}`)
+            gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`Slice abandoned${loses ? ` (discarded ${loses})` : ""}: worker stopped, sandbox, worktree, branch${pr.number ? ` and PR #${pr.number}` : ""} removed. It is back in the backlog: re-size it, then mark it status:ready to start again.`)}`)
             try {
               removeSlice(canonical, record.issue)
               out.push(`${tag}: abandoned; ${notes.join(", ")}`)

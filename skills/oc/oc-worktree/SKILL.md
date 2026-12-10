@@ -69,8 +69,11 @@ One slice = one issue = one worktree off `origin/main` on branch
   that would be lost. With `confirm: true`, only after the user's yes, it stops
   the worker, tears down the sandbox, closes the open PR, deletes the remote and
   local branch, force-removes the worktree, deletes the worker sessions, drops
-  the record and takes every `status:*` label off the issue, so it is not
-  started again until it is marked `status:ready`. Merged slices are skipped.
+  the record and puts the issue back in the backlog: every `status:*` label
+  plus `claude:rereview` and `claude:needs-human` come off, planning labels
+  (`slice`, `prd`, `priority:*`, `area:*`, `risk:*`, `claude:skip`,
+  `claude:no-automerge`) stay. It is not started again until it is marked
+  `status:ready`. Merged slices are skipped.
 
 ## Rules
 

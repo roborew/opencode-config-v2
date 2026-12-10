@@ -17,4 +17,4 @@ The arguments name issue numbers (`#12 #14`) or `all`. With no arguments, ask wh
 4. Ask the user to confirm with the `question` tool. Accept only a clear yes.
 5. On a yes, call `slice_abandon` again with the same issues and `confirm: true`, then show the result, including anything that failed.
 
-Never call `confirm: true` without that confirmation in this session. Never remove anything by other means — no raw `docker`, `git worktree`, `gh pr close` or session deletes. Do not resume autopilot yourself: the user does that once the issues are re-sized and marked `status:ready` again.
+Never call `confirm: true` without that confirmation in this session. Never remove anything by other means — no raw `docker`, `git worktree`, `gh pr close` or session deletes. The issues go back to the backlog (no status label; planning labels stay). Do not resume autopilot yourself: the user does that once the issues are re-sized and marked `status:ready` again.

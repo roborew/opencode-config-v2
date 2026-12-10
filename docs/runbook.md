@@ -168,8 +168,9 @@ there is no scheduler, this is the only way).
 `/abandon #12 #14` in the main checkout. It pauses autopilot, reports what
 goes (including uncommitted or unpushed work that would be lost), and after
 your yes stops the workers, tears down sandboxes, closes the open PRs, deletes
-the branches, worktrees and worker sessions, and takes every `status:*` label
-off the issues. Re-size the issues, mark them `status:ready`, then
+the branches, worktrees and worker sessions, and puts the issues back in the
+backlog (every `status:*` label plus `claude:rereview` and `claude:needs-human`
+come off; `priority:*`, `area:*`, `risk:*` and the other planning labels stay). Re-size the issues, mark them `status:ready`, then
 `/autopilot resume`. Merged slices are skipped (they are finished, not
 abandoned).
 

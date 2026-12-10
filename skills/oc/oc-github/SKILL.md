@@ -62,15 +62,19 @@ flag state, and Deploy notes.
 
 The size line is measured, not estimated, so the owner can compare it with
 the issue's Estimated scope. Lines are added plus deleted; production excludes
-the repo's `test_globs`, its generated globs and docs:
+the repo's `test_globs`, its generated globs and docs. Measure it again and
+edit the PR body after any later push that changes the diff, such as a review
+fix. A repo with no generated globs reports `Generated: 0 lines` and skips that
+`sum`, which with no pathspec would count the whole diff:
 
 ```sh
-git fetch origin main
-sum() { git diff --numstat origin/main...HEAD -- "$@" | awk '{n+=$1+$2; f++} END {print n+0" lines / "f+0" files"}'; }
+git fetch origin main || exit 1
+sum() { out=$(git diff --numstat origin/main...HEAD -- "$@") || return 1
+  printf '%s\n' "$out" | awk 'NF {n+=$1+$2; f++} END {print n+0" lines / "f+0" files"}'; }
 sum . ':(exclude,glob)docs/**' ':(exclude,glob)**/*.md' \
   ':(exclude,glob)<each test glob>' ':(exclude,glob)<each generated glob>'  # production
 sum ':(glob)<each test glob>'       # tests
-sum ':(glob)<each generated glob>'  # generated
+sum ':(glob)<each generated glob>'  # generated, only when the repo has some
 ```
 
 ## Labels

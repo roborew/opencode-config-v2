@@ -171,6 +171,16 @@ with `docker compose start slice-scheduler`). The in-session monitors keep
 running either way. `/autopilot run` runs one tick by hand (on the Mac, where
 there is no scheduler, this is the only way).
 
+**Blocked slices unblock themselves.** Before dispatch, every tick looks at
+open `slice` issues labelled `status:blocked` (skipping `ops:manual` and any
+slice already being worked on). When every blocker, from the "Blocked by"
+section and GitHub's blocked-by relationships, is a closed issue or a merged
+PR, it swaps the label for `status:ready`, comments "Unblocked: …" once, and
+the same pass can start it. Free-text gates ("External: …", a date), unknown
+states, PRs closed unmerged, and issues with no recorded blocker stay blocked;
+the tick report lists them as "still blocked". So a planned chain runs to the
+end unattended; replanning the next PRD stays with you in Plan.
+
 **Delivered elsewhere:** a slice whose issue is closed and whose branch has
 no commits that are not on main (another PR delivered it) is torn down like a
 merged one, with no question: by `slice_finish` from Build, and by the tick

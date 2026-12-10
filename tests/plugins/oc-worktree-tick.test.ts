@@ -775,6 +775,40 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.record(207)?.terminal).toBeUndefined()
   })
 
+  it("unblocks a slice whose blockers merged, starts it in the same pass, and never flips twice", async () => {
+    // fatebox, 10 Dec: #117 merged but #164 stayed status:blocked; #159 waits on #156.
+    const h = harness({ records: [] })
+    const body = (...n: number[]) => `## Blocked by\n\n${n.map((x) => `- #${x}`).join("\n")}\n`
+    const issues = new Map<number, IssueInfo>([
+      [164, { number: 164, title: "A", labels: ["slice", "status:blocked"], state: "OPEN", body: body(117) }],
+      [159, { number: 159, title: "B", labels: ["slice", "status:blocked"], state: "OPEN", body: body(156) }],
+      [160, { number: 160, title: "C", labels: ["slice", "status:blocked"], state: "OPEN", body: "## Blocked by\n\n- External: vendor\n" }],
+    ])
+    h.world.items.set(117, "CLOSED")
+    h.world.items.set(156, "OPEN")
+    const flips: number[] = []
+    const deps = () => ({
+      ...h.deps(),
+      blockedIssues: () => [...issues.values()].filter((i) => i.labels.includes("status:blocked")),
+      unblock: (n: number) => {
+        flips.push(n)
+        const i = issues.get(n)!
+        i.labels = ["slice", "status:ready"]
+        return true
+      },
+      readyIssues: () => [...issues.values()].filter((i) => i.labels.includes("status:ready")),
+    })
+    const first = await runTick(deps())
+    expect(flips).toEqual([164])
+    expect(first.lines).toContain("unblocked: #164 (blockers #117 closed/merged)")
+    expect(first.lines.find((l) => l.startsWith("still blocked:"))).toContain("#159 (blocked by #156)")
+    expect(h.world.started).toEqual([164])
+
+    await runTick(deps())
+    expect(flips).toEqual([164])
+    expect(h.world.started).toEqual([164])
+  })
+
   it("starts nothing while there is no coordinator to report to", async () => {
     const h = harness({ records: [slice(73)] })
     h.world.ready = [74, 75].map((number) => ({ number, title: `Issue ${number}`, labels: ["status:ready"], state: "OPEN", body: "" }))

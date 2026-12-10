@@ -115,6 +115,16 @@ caller returns `busy` straight away.
 report; a pass already running checks the flag before each slice and each
 start, so it stops after the step it is on. Stopping the scheduler container pauses every project at once.
 
+**Unblock pass (amended 2026-12-10).** `status:blocked` on a planned slice is
+a cache of its dependencies that nothing invalidated, so a merged blocker left
+whole chains stalled (fatebox: #117 merged, #164 never started). Before
+dispatch the tick now flips an open `slice` issue from `status:blocked` to
+`status:ready` when every blocker (the "Blocked by" section and GitHub's
+blocked-by relationships) is a closed issue or a merged PR, and comments once.
+It skips `ops:manual`, issues with a slice record or slice PR (a worker's own
+block), free-text gates, unknown states, PRs closed unmerged and issues with
+no recorded blocker. Deterministic, no model call.
+
 **Opt-in (amended 2026-12-10).** The first rebuild started every
 `status:ready` issue in every project before the user had reviewed them. The
 autopilot is therefore OFF unless turned on: a project that never ran

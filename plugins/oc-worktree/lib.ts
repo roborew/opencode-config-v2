@@ -304,3 +304,128 @@ export function classifyWorktreeError(error: unknown): { kind: "server-unreachab
   }
   return { kind: "server-unreachable", hint: "the OpenCode server needs a restart" }
 }
+
+/**
+ * The "Blocked by" section of an issue body, entry by entry. An entry that
+ * starts with an issue reference ("#117", "- #117 — title") is a dependency;
+ * "none" (or an empty section) is no entry; anything else ("External: …",
+ * "30 days after launch", "owner/repo#5") is a gate this repo cannot check.
+ * `found` is false when the body has no such section at all.
+ */
+export function parseBlockedBySection(body: string): { found: boolean; numbers: number[]; gates: string[] } {
+  const numbers: number[] = []
+  const gates: string[] = []
+  const add = (n: number) => {
+    if (Number.isFinite(n) && !numbers.includes(n)) numbers.push(n)
+  }
+  const text = body.replace(/<!--[\s\S]*?-->/g, "")
+  const lines = text.split("\n")
+  let found = false
+  let collecting = false
+  for (const raw of lines) {
+    const line = raw.trim()
+    const heading = /^#{1,6}\s+(.*)$/.exec(line)
+    if (heading) {
+      if (collecting) break // the next section starts
+      if (/^blocked by\b/i.test(heading[1])) {
+        found = true
+        collecting = true
+        for (const m of heading[1].matchAll(/(?<![\w/])#(\d+)\b/g)) add(Number(m[1]))
+      }
+      continue
+    }
+    if (!collecting) {
+      // Inline form in prose: "Blocked by #7 and #8".
+      const inline = /^(?:[-*]\s*)?blocked by\b(.*)$/i.exec(line)
+      if (inline) {
+        found = true
+        const rest = inline[1].replace(/^[:\s]+/, "")
+        if (/^(none|n\/a|nothing|-)?\.?$/i.test(rest)) continue
+        const refs = [...rest.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1]))
+        // Only references and joining words: anything else is a gate.
+        const leftover = rest.replace(/(?<![\w/])#\d+\b/g, "").replace(/\b(and|or)\b|[,;.&\s]/gi, "")
+        refs.forEach(add)
+        if (!refs.length || leftover) gates.push(rest)
+      }
+      continue
+    }
+    if (!line) continue
+    const entry = line.replace(/^([-*+]|\d+\.)\s+/, "").replace(/^\[[ xX]\]\s+/, "").trim()
+    if (/^(none|n\/a|nothing|-|—)\.?$/i.test(entry)) continue
+    const ref = /^#(\d+)\b/.exec(entry)
+    if (ref) add(Number(ref[1]))
+    else gates.push(entry)
+  }
+  return { found, numbers, gates }
+}
+
+export interface NativeBlocker {
+  number: number
+  /** false for an issue in another repository */
+  sameRepo: boolean
+  closed: boolean
+}
+
+/**
+ * Which `slice` + `status:blocked` issues can go back to `status:ready`: every
+ * recorded blocker (the body's "Blocked by" section and GitHub's native
+ * blocked-by relationships) is a closed issue or a merged PR. Conservative:
+ * any free-text gate, unknown state, PR closed unmerged, or no recorded
+ * blocker at all keeps the issue blocked. Issues a slice is working on (a
+ * record or a slice PR) and `ops:manual` issues are never touched: their
+ * `status:blocked` is not a planning gate.
+ */
+export function planUnblocks(input: {
+  issues: IssueInfo[]
+  records: { issue: number }[]
+  prBranches: string[]
+  itemState: (n: number) => string | undefined
+  native: (n: number) => NativeBlocker[] | "error"
+}): { flip: { issue: number; blockers: number[] }[]; keep: { issue: number; why: string }[] } {
+  const flip: { issue: number; blockers: number[] }[] = []
+  const keep: { issue: number; why: string }[] = []
+  const known = new Set(input.records.map((r) => r.issue))
+  for (const issue of [...input.issues].sort((a, b) => a.number - b.number)) {
+    if (String(issue.state).toUpperCase() !== "OPEN") continue
+    if (!issue.labels.includes("slice") || !issue.labels.includes("status:blocked")) continue
+    if (issue.labels.includes("ops:manual")) continue
+    if (known.has(issue.number) || input.prBranches.some((b) => b.startsWith(`slice/${issue.number}-`))) continue
+    const section = parseBlockedBySection(issue.body ?? "")
+    if (section.gates.length) {
+      keep.push({ issue: issue.number, why: `gate not checkable: ${section.gates[0].slice(0, 80)}` })
+      continue
+    }
+    const native = input.native(issue.number)
+    if (native === "error") {
+      keep.push({ issue: issue.number, why: "GitHub blocked-by relationships could not be read" })
+      continue
+    }
+    const open: string[] = []
+    const blockers: number[] = []
+    for (const b of native) {
+      if (!b.sameRepo) {
+        if (!b.closed) open.push(`another repo's #${b.number}`)
+        continue
+      }
+      if (!blockers.includes(b.number)) blockers.push(b.number)
+    }
+    for (const n of section.numbers) if (!blockers.includes(n)) blockers.push(n)
+    if (!blockers.length && !native.length) {
+      keep.push({ issue: issue.number, why: section.found ? "no blocker issue listed; the reason is elsewhere" : "no Blocked by section and no blocked-by relationship" })
+      continue
+    }
+    for (const n of blockers) {
+      if (n === issue.number) {
+        open.push(`#${n} (itself)`)
+        continue
+      }
+      const state = input.itemState(n)
+      if (state === undefined) open.push(`#${n} (unknown)`)
+      else if (state === "UNMERGED") open.push(`#${n} (PR closed unmerged)`)
+      else if (state !== "CLOSED" && state !== "MERGED") open.push(`#${n}`)
+    }
+    if (open.length) keep.push({ issue: issue.number, why: `blocked by ${open.join(", ")}` })
+    else flip.push({ issue: issue.number, blockers })
+  }
+  return { flip, keep }
+}

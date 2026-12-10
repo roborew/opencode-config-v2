@@ -1673,6 +1673,45 @@ export default Plugin.define({
         if (d.error) return { state: "error", why: d.why }
         return { state: "open" }
       },
+      blockedIssues: () => {
+        const res = gh(canonical, "issue list --state open --label slice --label status:blocked --limit 200 --json number,title,labels,state,body")
+        if (res.code !== 0) return "error"
+        try {
+          return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
+            number: raw.number,
+            title: raw.title ?? "",
+            labels: (raw.labels ?? []).map((l: any) => (typeof l === "string" ? l : l.name)),
+            state: raw.state ?? "OPEN",
+            body: raw.body ?? "",
+          }))
+        } catch {
+          return "error"
+        }
+      },
+      nativeBlockers: (issue) => {
+        const res = gh(canonical, `api repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by -q '[.[] | {number, state, repository_url}]'`)
+        if (res.code !== 0) {
+          // No dependency API on this GitHub: the body's section is all there is.
+          return /HTTP 404|Not Found/i.test(res.out) ? [] : "error"
+        }
+        try {
+          const repo = `/repos/${slug.owner}/${slug.name}`.toLowerCase()
+          return (JSON.parse(res.out || "[]") as any[]).map((b) => ({
+            number: Number(b.number),
+            sameRepo: !b.repository_url || String(b.repository_url).toLowerCase().endsWith(repo),
+            closed: String(b.state).toLowerCase() === "closed",
+          }))
+        } catch {
+          return "error"
+        }
+      },
+      unblock: (issue, blockers) => {
+        ensureLabel(canonical, "status:ready")
+        if (gh(canonical, `issue edit ${issue} --remove-label status:blocked --add-label status:ready`).code !== 0) return false
+        const list = blockers.map((n) => `#${n}`).join(", ")
+        gh(canonical, `issue comment ${issue} --body ${shellQuote(`Unblocked: ${list ? `blockers ${list} are closed/merged` : "every blocker is closed"} (automated, slice tick).`)}`)
+        return true
+      },
       readyIssues: () => {
         const res = gh(canonical, "issue list --state open --label status:ready --limit 200 --json number,title,labels,state,body")
         if (res.code !== 0) return "error"
@@ -1771,9 +1810,18 @@ export default Plugin.define({
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
           return outcome
         }
-        if (!/^[1-9]/.test(ready.out.trim())) {
-          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: "idle: no slices and nothing ready" } }))
-          return "idle: no slices and nothing ready"
+        // Blocked slices are work too: the pass may unblock them.
+        const blocked = /^[1-9]/.test(ready.out.trim())
+          ? ready
+          : gh(canonical, "issue list --state open --label slice --label status:blocked --limit 1 --json number -q length")
+        if (blocked.code !== 0) {
+          const outcome = `failed: could not list blocked issues (${blocked.out.trim().slice(0, 200)})`
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
+          return outcome
+        }
+        if (!/^[1-9]/.test(blocked.out.trim())) {
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: "idle: no slices and nothing ready or blocked" } }))
+          return "idle: no slices and nothing ready or blocked"
         }
       }
       const release = tryTickLock(canonical)

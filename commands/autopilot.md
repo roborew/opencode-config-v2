@@ -1,5 +1,5 @@
 ---
-description: Autopilot — show, run, pause or resume the scheduled slice tick for this project
+description: Autopilot — show, run, or turn on/off the scheduled slice tick for this project
 agent: build
 ---
 
@@ -13,6 +13,9 @@ The slice tick runs every 10 minutes on the server (the `slice-scheduler` servic
 
 - No argument or `status`: call `slice_tick` with `action: "status"` and show the result as it came back.
 - `run`: call `slice_tick` with `action: "run"` once and show what it did.
-- `pause` or `resume`: call `slice_tick` with that action and show the result.
+- `on` (or `resume`): call `slice_tick` with `action: "on"` and show the result. This session becomes the coordinator the tick reports to.
+- `off` (or `pause`): call `slice_tick` with `action: "off"` and show the result.
+
+The autopilot is OFF by default and after every server restart or rebuild: it only runs once the user turns it on with `/autopilot on`. Never turn it on unless the user asked in this session.
 
 Never run the tick in a loop yourself; the scheduler does that. Never merge.

@@ -735,6 +735,14 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.labelled(LABELS.claudeReview, "add")).toEqual([])
   })
 
+  it("starts nothing while there is no coordinator to report to", async () => {
+    const h = harness({ records: [slice(73)] })
+    h.world.ready = [74, 75].map((number) => ({ number, title: `Issue ${number}`, labels: ["status:ready"], state: "OPEN", body: "" }))
+    const report = await runTick({ ...h.deps(), dispatchBlocked: () => "no coordinator session recorded" })
+    expect(h.world.started).toEqual([])
+    expect(report.lines).toContain("dispatch skipped: no coordinator session recorded")
+  })
+
   it("retries a start that stopped before its worker was dispatched", async () => {
     const h = harness({ records: [slice(90, { state: "building", dispatchPending: true })] })
     h.world.prs.set(90, undefined)

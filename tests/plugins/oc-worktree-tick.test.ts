@@ -807,6 +807,26 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     await runTick(deps())
     expect(flips).toEqual([164])
     expect(h.world.started).toEqual([164])
+    expect(h.world.comments.filter((c) => c.number === 164).map((c) => c.body)).toEqual(["Unblocked: blockers #117 are closed/merged (automated, slice tick)."])
+  })
+
+  it("owes an unblock comment that failed instead of flipping the label again", async () => {
+    const h = harness({ records: [] })
+    const i: IssueInfo = { number: 164, title: "A", labels: ["slice", "status:blocked"], state: "OPEN", body: "## Blocked by\n\n- #117\n" }
+    h.world.items.set(117, "CLOSED")
+    h.world.failComment = 1
+    let flips = 0
+    await runTick({ ...h.deps(), blockedIssues: () => (i.labels.includes("status:blocked") ? [i] : []), unblock: () => { flips++; i.labels = ["slice", "status:ready"]; return true } })
+    expect(flips).toBe(1)
+    expect(h.world.owed).toEqual([{ issue: 164, comment: "Unblocked: blockers #117 are closed/merged (automated, slice tick)." }])
+  })
+
+  it("never starts a ready issue with a free-text gate", async () => {
+    const h = harness({ records: [] })
+    h.world.ready = [{ number: 74, title: "Gated", labels: ["status:ready"], state: "OPEN", body: "## Blocked by\n\n- External: vendor sign-off\n" }]
+    const report = await h.tick()
+    expect(h.world.started).toEqual([])
+    expect(report.lines).toContainEqual(expect.stringContaining("#74 waits: gate not checkable: External: vendor sign-off"))
   })
 
   it("starts nothing while there is no coordinator to report to", async () => {

@@ -305,21 +305,46 @@ export function classifyWorktreeError(error: unknown): { kind: "server-unreachab
   return { kind: "server-unreachable", hint: "the OpenCode server needs a restart" }
 }
 
+/** Words that make a "Blocked by" entry a gate even after a dash. */
+const GATE_WORDS = /\b(external|sign[- ]?off|approv\w*|after|until|wait\w*|release\w*|deadline|date|days?|weeks?|months?|manual\w*|launch\w*|legal|review(ed)?\s+by)\b/i
+const REF = /(?<![\w/])#(\d+)\b/g
+
 /**
- * The "Blocked by" section of an issue body, entry by entry. An entry that
- * starts with an issue reference ("#117", "- #117 — title") is a dependency;
- * "none" (or an empty section) is no entry; anything else ("External: …",
- * "30 days after launch", "owner/repo#5") is a gate this repo cannot check.
- * `found` is false when the body has no such section at all.
+ * One "Blocked by" entry: its issue references, and whether it is (or holds)
+ * a gate. Every `#N` is recorded. An entry is references joined by "and",
+ * "or", commas or "&", optionally followed by a title after a dash or colon
+ * ("#117 — Auth flow"). Anything else, and a title that reads like a gate
+ * ("#123 — external sign-off required"), is a gate this repo cannot check.
+ */
+function parseBlockedByEntry(text: string): { numbers: number[]; gate: boolean } {
+  const entry = text.trim()
+  const numbers = [...entry.matchAll(REF)].map((m) => Number(m[1]))
+  if (/^(none|n\/a|nothing|-|—)?\.?$/i.test(entry)) return { numbers: [], gate: false }
+  if (!numbers.length) return { numbers, gate: true }
+  const refs = /^((?:(?<![\w/])#\d+\b|\s|,|;|&|\band\b|\bor\b)+)(.*)$/i.exec(entry)
+  if (!refs) return { numbers, gate: true } // text before the first reference
+  const rest = refs[2].trim()
+  if (!rest || /^\.$/.test(rest)) return { numbers, gate: false }
+  const title = /^(?:—|–|-|:)\s*(.+)$/.exec(rest)
+  if (!title) return { numbers, gate: true }
+  return { numbers, gate: /(?<![\w/])#\d+\b/.test(title[1]) || GATE_WORDS.test(title[1]) }
+}
+
+/**
+ * The "Blocked by" section of an issue body, entry by entry (the heading line
+ * itself and an inline "Blocked by …" sentence count as entries). `gates`
+ * holds every entry the tick cannot check; `found` is false when the body has
+ * no such section at all.
  */
 export function parseBlockedBySection(body: string): { found: boolean; numbers: number[]; gates: string[] } {
   const numbers: number[] = []
   const gates: string[] = []
-  const add = (n: number) => {
-    if (Number.isFinite(n) && !numbers.includes(n)) numbers.push(n)
+  const take = (text: string) => {
+    const e = parseBlockedByEntry(text)
+    for (const n of e.numbers) if (Number.isFinite(n) && !numbers.includes(n)) numbers.push(n)
+    if (e.gate) gates.push(text.trim())
   }
-  const text = body.replace(/<!--[\s\S]*?-->/g, "")
-  const lines = text.split("\n")
+  const lines = body.replace(/<!--[\s\S]*?-->/g, "").split("\n")
   let found = false
   let collecting = false
   for (const raw of lines) {
@@ -327,34 +352,25 @@ export function parseBlockedBySection(body: string): { found: boolean; numbers: 
     const heading = /^#{1,6}\s+(.*)$/.exec(line)
     if (heading) {
       if (collecting) break // the next section starts
-      if (/^blocked by\b/i.test(heading[1])) {
+      const h = /^blocked by\b[:\s]*(.*)$/i.exec(heading[1])
+      if (h) {
         found = true
         collecting = true
-        for (const m of heading[1].matchAll(/(?<![\w/])#(\d+)\b/g)) add(Number(m[1]))
+        if (h[1].trim()) take(h[1])
       }
       continue
     }
     if (!collecting) {
       // Inline form in prose: "Blocked by #7 and #8".
-      const inline = /^(?:[-*]\s*)?blocked by\b(.*)$/i.exec(line)
+      const inline = /^(?:[-*]\s*)?blocked by\b[:\s]*(.*)$/i.exec(line)
       if (inline) {
         found = true
-        const rest = inline[1].replace(/^[:\s]+/, "")
-        if (/^(none|n\/a|nothing|-)?\.?$/i.test(rest)) continue
-        const refs = [...rest.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1]))
-        // Only references and joining words: anything else is a gate.
-        const leftover = rest.replace(/(?<![\w/])#\d+\b/g, "").replace(/\b(and|or)\b|[,;.&\s]/gi, "")
-        refs.forEach(add)
-        if (!refs.length || leftover) gates.push(rest)
+        take(inline[1])
       }
       continue
     }
     if (!line) continue
-    const entry = line.replace(/^([-*+]|\d+\.)\s+/, "").replace(/^\[[ xX]\]\s+/, "").trim()
-    if (/^(none|n\/a|nothing|-|—)\.?$/i.test(entry)) continue
-    const ref = /^#(\d+)\b/.exec(entry)
-    if (ref) add(Number(ref[1]))
-    else gates.push(entry)
+    take(line.replace(/^([-*+]|\d+\.)\s+/, "").replace(/^\[[ xX]\]\s+/, ""))
   }
   return { found, numbers, gates }
 }

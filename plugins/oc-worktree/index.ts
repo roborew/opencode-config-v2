@@ -15,6 +15,7 @@ import {
   slugify,
   statusRemovals,
   holdsSlotFromRecord,
+  type NativeBlocker,
 } from "./lib"
 import {
   destroySandbox,
@@ -1689,28 +1690,24 @@ export default Plugin.define({
         }
       },
       nativeBlockers: (issue) => {
-        const res = gh(canonical, `api repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by -q '[.[] | {number, state, repository_url}]'`)
+        // Every page: a blocker past the first page must still hold the issue.
+        const res = gh(canonical, `api --paginate 'repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by?per_page=100' -q '.[] | [.number, .state, .repository_url] | @tsv'`)
         if (res.code !== 0) {
           // No dependency API on this GitHub: the body's section is all there is.
           return /HTTP 404|Not Found/i.test(res.out) ? [] : "error"
         }
-        try {
-          const repo = `/repos/${slug.owner}/${slug.name}`.toLowerCase()
-          return (JSON.parse(res.out || "[]") as any[]).map((b) => ({
-            number: Number(b.number),
-            sameRepo: !b.repository_url || String(b.repository_url).toLowerCase().endsWith(repo),
-            closed: String(b.state).toLowerCase() === "closed",
-          }))
-        } catch {
-          return "error"
+        const repo = `/repos/${slug.owner}/${slug.name}`.toLowerCase()
+        const out: NativeBlocker[] = []
+        for (const line of res.out.split("\n").filter((l) => l.trim())) {
+          const [number, state, url] = line.split("\t")
+          if (!/^\d+$/.test(number ?? "")) return "error"
+          out.push({ number: Number(number), sameRepo: !url || url.toLowerCase().endsWith(repo), closed: String(state).toLowerCase() === "closed" })
         }
+        return out
       },
-      unblock: (issue, blockers) => {
+      unblock: (issue) => {
         ensureLabel(canonical, "status:ready")
-        if (gh(canonical, `issue edit ${issue} --remove-label status:blocked --add-label status:ready`).code !== 0) return false
-        const list = blockers.map((n) => `#${n}`).join(", ")
-        gh(canonical, `issue comment ${issue} --body ${shellQuote(`Unblocked: ${list ? `blockers ${list} are closed/merged` : "every blocker is closed"} (automated, slice tick).`)}`)
-        return true
+        return gh(canonical, `issue edit ${issue} --remove-label status:blocked --add-label status:ready`).code === 0
       },
       readyIssues: () => {
         const res = gh(canonical, "issue list --state open --label status:ready --limit 200 --json number,title,labels,state,body")

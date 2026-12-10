@@ -27,6 +27,20 @@ describe("parseBlockedBySection", () => {
     expect(parseBlockedBySection(section("- acme/other#5")).gates).toHaveLength(1)
   })
 
+  it("records every reference in an entry and keeps gate text after one", () => {
+    expect(parseBlockedBySection(section("- #117 and #156"))).toEqual({ found: true, numbers: [117, 156], gates: [] })
+    expect(parseBlockedBySection(section("- #123 — external sign-off required")).gates).toEqual(["#123 — external sign-off required"])
+    expect(parseBlockedBySection(section("- #123 waits for the vendor")).gates).toHaveLength(1)
+    expect(parseBlockedBySection(section("- see #123")).gates).toHaveLength(1)
+  })
+
+  it("keeps a gate written on the heading line", () => {
+    const body = "## Blocked by: External: legal approval\n\n- #117\n"
+    expect(parseBlockedBySection(body)).toEqual({ found: true, numbers: [117], gates: ["External: legal approval"] })
+    expect(parseBlockedBySection("## Blocked by #117\n")).toEqual({ found: true, numbers: [117], gates: [] })
+    expect(planUnblocks({ issues: [issue(9, body)], records: [], prBranches: [], itemState: () => "CLOSED", native: () => [] }).flip).toEqual([])
+  })
+
   it("reads the inline form", () => {
     expect(parseBlockedBySection("Blocked by #7 and #8.")).toEqual({ found: true, numbers: [7, 8], gates: [] })
     expect(parseBlockedBySection("Blocked by the production release").gates).toHaveLength(1)

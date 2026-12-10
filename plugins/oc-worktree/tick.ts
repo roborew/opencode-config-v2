@@ -11,7 +11,7 @@ import {
   type ClaudeReview,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
-import { isClaimed, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
+import { isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
  * The slice tick (ADR 0021): one idempotent pass over a project that keeps
@@ -93,8 +93,8 @@ export interface TickDeps {
   blockedIssues?(): IssueInfo[] | "error"
   /** GitHub's native blocked-by relationships of an issue */
   nativeBlockers?(issue: number): NativeBlocker[] | "error"
-  /** status:blocked → status:ready plus one comment; false when the label edit failed */
-  unblock?(issue: number, blockers: number[]): boolean
+  /** status:blocked → status:ready; false when the label edit failed */
+  unblock?(issue: number): boolean
   /** head branch names of the project's PRs in any state, or "error" */
   prBranches(): string[] | "error"
   /**
@@ -185,7 +185,13 @@ export function pickIssues(input: {
       // A closed issue or a merged PR is done; a PR closed unmerged is not.
       return state === undefined || (state !== "CLOSED" && state !== "MERGED")
     }
-    const open = parseBlockers(issue.body).filter(unresolved).map((n) => `#${n}`)
+    const section = parseBlockedBySection(issue.body ?? "")
+    if (section.gates.length) {
+      // A free-text gate (an external sign-off, a date) is the user's call.
+      skipped.push({ issue: issue.number, why: `gate not checkable: ${section.gates[0].slice(0, 80)}` })
+      continue
+    }
+    const open = [...new Set([...parseBlockers(issue.body), ...section.numbers])].filter(unresolved).map((n) => `#${n}`)
     const native = input.native?.(issue.number) ?? []
     if (native === "error") open.push("blocked-by relationships unreadable")
     else for (const b of native) if (b.sameRepo ? unresolved(b.number) && !open.includes(`#${b.number}`) : !b.closed) open.push(b.sameRepo ? `#${b.number}` : `another repo's #${b.number}`)
@@ -677,8 +683,15 @@ async function unblockPass(deps: TickDeps, report: TickReport) {
   for (const { issue, blockers } of flip) {
     if (deps.paused()) return
     const list = blockers.map((n) => `#${n}`).join(", ")
-    if (deps.unblock(issue, blockers)) report.lines.push(`unblocked: #${issue}${list ? ` (blockers ${list} closed/merged)` : ""}`)
-    else report.lines.push(`#${issue}: unblock failed (labels could not be changed); retried next tick`)
+    if (!deps.unblock(issue)) {
+      report.lines.push(`#${issue}: unblock failed (labels could not be changed); retried next tick`)
+      continue
+    }
+    report.lines.push(`unblocked: #${issue}${list ? ` (blockers ${list} closed/merged)` : ""}`)
+    const body = `Unblocked: ${list ? `blockers ${list} are closed/merged` : "every blocker is closed"} (automated, slice tick).`
+    // The label moved, so this issue is no candidate next time: a comment
+    // that failed is owed and retried, never the label change.
+    if (!deps.comment("issue", issue, body)) deps.setOwed([...deps.owed(), { issue, comment: body }])
   }
   if (keep.length) {
     const shown = keep.slice(0, 10).map((k) => `#${k.issue} (${k.why})`).join(", ")

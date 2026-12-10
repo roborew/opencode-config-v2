@@ -36,9 +36,9 @@
 ## Estimated scope
 
 {{estimated_scope}}
-<!-- N of at most 20 files, tests included and generated files excluded (the
-     slice-level file limit in place of planning-and-task-breakdown's per-task
-     count). A slice over 20 files is broken down before approval. -->
+<!-- N files: target about 12, over 15 is a signal to split, never over 20
+     (the slice-level limit in place of planning-and-task-breakdown's per-task
+     count). Tests count; all regenerated output counts as one file. -->
 
 ## Lifecycle workflows
 

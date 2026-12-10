@@ -36,8 +36,9 @@
 ## Estimated scope
 
 {{estimated_scope}}
-<!-- Small: 1-2 files | Medium: 3-5 files, per planning-and-task-breakdown's
-     Task Sizing Guidelines. A Large slice is broken down before approval. -->
+<!-- N files: target about 12, over 15 is a signal to split, never over 20
+     (the slice-level limit in place of planning-and-task-breakdown's per-task
+     count). Tests count; all regenerated output counts as one file. -->
 
 ## Lifecycle workflows
 

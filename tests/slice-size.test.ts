@@ -10,7 +10,7 @@ describe("slice size", () => {
   const line = "Production: N lines / M files · Tests: N lines · Generated: N lines"
 
   it("Plan keeps Addy's task sizing for every slice", () => {
-    for (const phrase of ["This replaces only where the tasks are recorded", "Task Sizing Guidelines", "no task touches more than ~5 files", "**Files likely touched**", "**Estimated scope**", "not part of the digest"]) {
+    for (const phrase of ["This replaces only where the tasks are recorded", "Task Sizing Guidelines", "a slice targets about **12 files**", "never exceeds **20 files**", "counts as one file", "**Files likely touched**", "**Estimated scope**", "not part of the digest"]) {
       expect(plan).toContain(phrase)
     }
   })

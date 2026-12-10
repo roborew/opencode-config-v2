@@ -1355,6 +1355,101 @@ export default Plugin.define({
       )
 
       tool(
+        "abandon",
+        "Abandon slices that were started but are not wanted (for example to re-size them). Without confirm it only REPORTS what would go, including uncommitted and unpushed work that would be lost. With confirm: true, after the user agreed, it stops each worker, tears down its sandbox, closes the open PR, deletes the remote and local branch, force-removes the worktree, deletes the worker sessions, drops the slice record, and takes every status:* label off the issue with a comment, so the issue is not started again until someone marks it status:ready. Never touches a slice whose PR is merged (use slice_finish). Main checkout only.",
+        {
+          issues: { type: "array", items: { type: "number" }, description: "slice issue numbers to abandon; omit with all: true for every active slice" },
+          all: { type: "boolean", description: "every active slice in this project" },
+          confirm: { type: "boolean", description: "false (default) reports only; true acts, after the user confirmed" },
+        },
+        async (input: { issues?: number[]; all?: boolean; confirm?: boolean }, context) => {
+          const dir = await sessionDir(context.sessionID)
+          if (dir !== canonical) return { content: `BLOCKED: run slice_abandon from the main checkout (${canonical}), not from ${dir}` }
+          const records = (await activeSlices()).filter((r) => !r.cleanupComplete)
+          const wanted = input.all ? records : records.filter((r) => (input.issues ?? []).includes(r.issue))
+          const unknown = (input.issues ?? []).filter((n) => !records.some((r) => r.issue === n))
+          if (!wanted.length) return { content: `nothing to abandon${unknown.length ? `: no active slice for ${unknown.map((n) => `#${n}`).join(", ")}` : ": pass issues or all: true"}` }
+          const out: string[] = [input.confirm ? "slice_abandon APPLY" : "slice_abandon REPORT (nothing changed yet)"]
+          for (const n of unknown) out.push(`#${n}: no active slice record, skipped`)
+
+          for (const record of wanted) {
+            const tag = `#${record.issue} (${record.branch})`
+            const prRes = gh(canonical, `pr view ${JSON.stringify(record.branch)} --json state,number`)
+            const pr = prRes.code === 0 ? (() => { try { return JSON.parse(prRes.out || "{}") } catch { return {} } })() : {}
+            const prState = String(pr.state ?? "").toUpperCase()
+            if (prState === "MERGED") {
+              out.push(`${tag}: PR is merged, skipped (slice_finish tears it down)`)
+              continue
+            }
+            const present = existsSync(record.directory)
+            const dirty = present ? gitIn(record.directory, "status --porcelain").out.trim().split("\n").filter(Boolean).length : 0
+            const unpushed = present
+              ? gitIn(record.directory, `log --oneline ${gitIn(record.directory, `rev-parse --verify --quiet ${JSON.stringify(`origin/${record.branch}`)}`).code === 0 ? `origin/${record.branch}` : "origin/main"}..HEAD`).out.trim().split("\n").filter(Boolean).length
+              : 0
+            const loses = [dirty ? `${dirty} uncommitted file(s)` : "", unpushed ? `${unpushed} unpushed commit(s)` : ""].filter(Boolean).join(", ")
+            if (!input.confirm) {
+              out.push(`${tag}: state ${record.state}${pr.number ? `, PR #${pr.number} ${prState.toLowerCase()} (would be closed)` : ", no PR"}${present ? "" : ", worktree already gone"}${loses ? `; LOSES ${loses}` : ""}`)
+              continue
+            }
+
+            const notes: string[] = []
+            await stopWorker(record, context.sessionID)
+            try {
+              const teardown = await teardownSandbox(record)
+              notes.push(teardown.skipped ?? "sandbox torn down")
+            } catch (error: any) {
+              out.push(`${tag}: NOT abandoned, sandbox teardown failed (${error?.message ?? error}); the worker is stopped and everything else is kept, retry slice_abandon`)
+              continue
+            }
+            if (prState === "OPEN" && pr.number) {
+              const closed = gh(canonical, `pr close ${pr.number} --comment ${shellQuote("Abandoned: this slice is being re-sized. The issue goes back to unlabelled until it is marked status:ready again.")}`)
+              notes.push(closed.code === 0 ? `PR #${pr.number} closed` : `PR #${pr.number} could NOT be closed (${closed.out.trim().split("\n").pop() || "gh failed"})`)
+            }
+            if (present) {
+              const guard = removalGuard(worktreeRoot, record.directory)
+              if (!guard.ok) {
+                out.push(`${tag}: NOT abandoned, ${guard.refused}; ${notes.join(", ")}`)
+                continue
+              }
+              try {
+                await ctx.worktree.remove({ projectID, directory: record.directory, force: true })
+              } catch (error: any) {
+                out.push(`${tag}: NOT abandoned, worktree removal failed (${error?.message ?? error}; ${classifyWorktreeError(error).hint}); ${notes.join(", ")}`)
+                continue
+              }
+              notes.push("worktree removed")
+            }
+            gitIn(canonical, `branch -D ${JSON.stringify(record.branch)}`)
+            if (gitIn(canonical, `ls-remote --exit-code --heads origin ${JSON.stringify(record.branch)}`).code === 0) {
+              const pushed = gitIn(canonical, `push origin --delete ${JSON.stringify(record.branch)}`)
+              notes.push(pushed.code === 0 ? "branch deleted" : "local branch deleted, remote branch could NOT be deleted")
+            } else {
+              notes.push("branch deleted")
+            }
+            clearGatePassed(canonical, String(record.issue))
+            notes.push(await removeWorker(record, context.sessionID))
+            const labels = gh(canonical, `issue view ${record.issue} --json labels -q '.labels[].name'`)
+            const status = labels.code === 0 ? labels.out.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("status:")) : []
+            if (status.length) {
+              const edited = gh(canonical, `issue edit ${record.issue} ${status.map((l) => `--remove-label ${shellQuote(l)}`).join(" ")}`)
+              notes.push(edited.code === 0 ? `removed ${status.join(", ")}` : `labels ${status.join(", ")} could NOT be removed`)
+            } else if (labels.code !== 0) {
+              notes.push("issue labels could NOT be read; check its status:* labels by hand")
+            }
+            gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`Slice abandoned${loses ? ` (discarded ${loses})` : ""}: worker stopped, sandbox, worktree, branch${pr.number ? ` and PR #${pr.number}` : ""} removed. Re-size it, then mark it status:ready to start again.`)}`)
+            try {
+              removeSlice(canonical, record.issue)
+              out.push(`${tag}: abandoned; ${notes.join(", ")}`)
+            } catch (error: any) {
+              out.push(`${tag}: torn down but the slice record could not be removed (${error?.message ?? error}); retry slice_abandon; ${notes.join(", ")}`)
+            }
+          }
+          if (!input.confirm) out.push("", "Ask the user to confirm, then call slice_abandon again with confirm: true and the same issues.")
+          return { content: out.join("\n") }
+        },
+      )
+
+      tool(
         "tick",
         "The slice autopilot (/autopilot, ADR 0021). action run (default): one pass that tears down merged slices, sends Claude review items, merge conflicts and missed CI to their workers, announces READY, starts ready issues into free slots and notes stuck slices. status: per-slice state, labels, session alive/gone, last activity and what it waits for. pause / resume: stop or restart the autopilot for this project. Main checkout only.",
         { action: { type: "string", enum: ["run", "status", "pause", "resume"], description: "run (default), status, pause or resume" } },

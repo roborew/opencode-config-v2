@@ -164,6 +164,15 @@ with `docker compose start slice-scheduler`). The in-session monitors keep
 running either way. `/autopilot run` runs one tick by hand (on the Mac, where
 there is no scheduler, this is the only way).
 
+**Abandon started slices** (for example to re-size them): `/abandon all` or
+`/abandon #12 #14` in the main checkout. It pauses autopilot, reports what
+goes (including uncommitted or unpushed work that would be lost), and after
+your yes stops the workers, tears down sandboxes, closes the open PRs, deletes
+the branches, worktrees and worker sessions, and takes every `status:*` label
+off the issues. Re-size the issues, mark them `status:ready`, then
+`/autopilot resume`. Merged slices are skipped (they are finished, not
+abandoned).
+
 **Labels** are created on first use; no repo needs them added by hand. The
 Claude-side merge gate should skip `status:changes-requested` and
 `status:conflict` as well as its existing list.

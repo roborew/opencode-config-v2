@@ -63,11 +63,19 @@ One slice = one issue = one worktree off `origin/main` on branch
   running sessions and live-worktree sessions are kept). Show the report, get
   the user's yes, then call it with `apply: true`. Merged slices go through
   `slice_finish`; nothing with uncommitted or unpushed work is touched.
+- `slice_abandon({ issues?, all?, confirm? })` — the `/abandon` command, for
+  slices that were started but are not wanted (for example to re-size them).
+  Without `confirm` it only reports, including uncommitted and unpushed work
+  that would be lost. With `confirm: true`, only after the user's yes, it stops
+  the worker, tears down the sandbox, closes the open PR, deletes the remote and
+  local branch, force-removes the worktree, deletes the worker sessions, drops
+  the record and takes every `status:*` label off the issue, so it is not
+  started again until it is marked `status:ready`. Merged slices are skipped.
 
 ## Rules
 
-- `slice_start`, `slice_status`, `slice_message`, `slice_sync`, `slice_finish` and
-  `slice_cleanup` run from the main checkout only. `slice_block` is the exception: a worker calls
+- `slice_start`, `slice_status`, `slice_message`, `slice_sync`, `slice_finish`,
+  `slice_cleanup` and `slice_abandon` run from the main checkout only. `slice_block` is the exception: a worker calls
   it only for its own slice. Never create worktrees by hand (`git worktree` is
   denied), and never start a slice from inside another slice worktree.
 - A slice worktree never waits on the human. The user-facing `question` tool is

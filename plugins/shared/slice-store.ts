@@ -226,12 +226,29 @@ export function removeSlice(canonical: string, issue: number): void {
  * flag, the coordinator session to tell, and the last tick's outcome.
  */
 export interface AutopilotState {
+  /** Off unless this is exactly false (ADR 0021 amendment: autopilot is opt-in). */
   paused?: boolean
   pausedAt?: number
+  /** when /autopilot on ran, and the start time of the server process it ran in */
+  resumedAt?: number
+  resumedBoot?: number
   coordinatorSessionID?: string
   lastTick?: { at: number; outcome: string }
   /** merge summaries still owed for slices whose record teardown removed */
   owed?: { issue: number; comment?: string; notice?: string }[]
+}
+
+/**
+ * Why the autopilot is off, or undefined when it is on. It is opt-in: a
+ * project that never ran /autopilot on is off, and so is one turned on before
+ * the server last started (bootStart is this server process's start time), so
+ * a restart or rebuild never starts work on its own.
+ */
+export function autopilotOff(state: AutopilotState, bootStart: number): string | undefined {
+  if (state.paused === true) return "paused"
+  if (state.paused !== false) return "off (never turned on in this project)"
+  if (state.resumedBoot === undefined || Math.abs(state.resumedBoot - bootStart) > 10_000) return "off since the server restarted"
+  return undefined
 }
 
 const autopilotPath = (canonical: string) => join(storeDir(canonical), "..", "autopilot.json")

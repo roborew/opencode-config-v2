@@ -11,7 +11,7 @@ Run from the main checkout. This is a utility, not a delivery phase.
 
 The arguments name issue numbers (`#12 #14`) or `all`. With no arguments, ask which slices with the `question` tool.
 
-1. Unless autopilot is already paused, call `slice_tick` with `action: "pause"` first, so the scheduler does not start the same issues again while you work. Say that you paused it and that `/autopilot resume` restarts it.
+1. Unless autopilot is already off, call `slice_tick` with `action: "off"` first, so the scheduler does not start the same issues again while you work. Say that you turned it off and that `/autopilot on` turns it back on.
 2. Call `slice_abandon` with the issues (or `all: true`) and without `confirm`. It changes nothing.
 3. Show the user the report as it came back. Say plainly that any uncommitted or unpushed work it lists is lost, and that open PRs are closed.
 4. Ask the user to confirm with the `question` tool. Accept only a clear yes.

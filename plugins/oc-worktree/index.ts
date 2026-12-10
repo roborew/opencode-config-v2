@@ -37,7 +37,7 @@ import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { fetchPRView } from "../shared/pr-fetch"
 import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
-import { listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
+import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
 
 /**
  * oc-worktree — namespace "slice": slice_start, slice_status, slice_message,
@@ -1456,9 +1456,9 @@ export default Plugin.define({
 
       tool(
         "tick",
-        "The slice autopilot (/autopilot, ADR 0021). action run (default): one pass that tears down merged slices, sends Claude review items, merge conflicts and missed CI to their workers, announces READY, starts ready issues into free slots and notes stuck slices. status: per-slice state, labels, session alive/gone, last activity and what it waits for. pause / resume: stop or restart the autopilot for this project. Main checkout only.",
-        { action: { type: "string", enum: ["run", "status", "pause", "resume"], description: "run (default), status, pause or resume" } },
-        async (input: { action?: "run" | "status" | "pause" | "resume" }, context) => {
+        "The slice autopilot (/autopilot, ADR 0021). action run (default): one pass that tears down merged slices, sends Claude review items, merge conflicts and missed CI to their workers, announces READY, starts ready issues into free slots and notes stuck slices. status: per-slice state, labels, session alive/gone, last activity and what it waits for. on / off (aliases resume / pause): the autopilot is OFF by default and after every server restart; on turns it on for this project and records the calling session as the coordinator that tick reports go to. Main checkout only.",
+        { action: { type: "string", enum: ["run", "status", "on", "off", "pause", "resume"], description: "run (default), status, on, off (pause and resume are aliases)" } },
+        async (input: { action?: "run" | "status" | "on" | "off" | "pause" | "resume" }, context) => {
           const dir = await sessionDir(context?.sessionID)
           if (dir !== canonical) return { content: `BLOCKED: run /autopilot from the main checkout (${canonical}), not from ${dir}` }
           if (context?.sessionID) rememberCoordinator(context.sessionID)
@@ -1646,24 +1646,40 @@ export default Plugin.define({
       },
       paused: () => {
         try {
-          return readAutopilot(canonical).paused === true
+          return autopilotOff(readAutopilot(canonical), serverStart()) !== undefined
         } catch {
           return true // unreadable: stop rather than guess
         }
       },
+      dispatchBlocked: async () => {
+        const coordinator = readAutopilot(canonical).coordinatorSessionID
+        if (!coordinator) return "no coordinator session recorded; run /autopilot on from Build in the main checkout"
+        if (!(await sessionAlive(coordinator))) return `the coordinator session ${coordinator} is gone; run /autopilot on from Build in the main checkout`
+        return undefined
+      },
       log: (message) => console.log(`[oc-worktree] tick: ${message}`),
     })
 
-    /** One tick for this project: run, report, or change the pause flag. */
-    const runSliceTick = async (action: "run" | "status" | "pause" | "resume" = "run"): Promise<string> => {
+    /** This server process's start time: an autopilot turned on before it is off. */
+    const serverStart = () => Date.now() - process.uptime() * 1000
+
+    /** One tick for this project: run, report, or turn the autopilot on or off. */
+    const runSliceTick = async (requested: "run" | "status" | "pause" | "resume" | "on" | "off" = "run"): Promise<string> => {
+      const action = requested === "on" ? "resume" : requested === "off" ? "pause" : requested
       if (ctx.location.directory !== canonical || !existsSync(join(canonical, ".git"))) {
         return `skipped: the slice tick runs only in a project's main checkout (this instance is ${ctx.location.directory})`
       }
       if (action === "pause" || action === "resume") {
-        updateAutopilot(canonical, (state) => ({ ...state, paused: action === "pause", pausedAt: action === "pause" ? Date.now() : undefined }))
-        return action === "pause"
-          ? "autopilot PAUSED for this project: no new tick starts until /autopilot resume, and a pass already running stops before its next slice or start (it finishes the one step it is on). The in-session monitors keep running."
-          : "autopilot RESUMED for this project: the next tick reconciles, cleans up and dispatches again."
+        updateAutopilot(canonical, (state) =>
+          action === "pause"
+            ? { ...state, paused: true, pausedAt: Date.now(), resumedAt: undefined, resumedBoot: undefined }
+            : { ...state, paused: false, pausedAt: undefined, resumedAt: Date.now(), resumedBoot: serverStart() },
+        )
+        if (action === "pause") {
+          return "autopilot OFF for this project: no new tick starts until /autopilot on, and a pass already running stops before its next slice or start (it finishes the one step it is on). Running workers and their in-session monitors keep going."
+        }
+        const coordinator = readAutopilot(canonical).coordinatorSessionID
+        return `autopilot ON for this project until you turn it off or the server restarts: every tick tears down merged slices, routes review, conflicts and CI to workers, announces READY and starts status:ready issues. Reports go to ${coordinator ? `this session (${coordinator})` : "no session: none is recorded, so nothing will be started"}.`
       }
       if (action === "status") return autopilotStatus()
       let state: ReturnType<typeof readAutopilot>
@@ -1673,9 +1689,10 @@ export default Plugin.define({
         // Never take an unreadable pause flag for "running".
         return `failed: the autopilot state could not be read (${error?.message ?? error}); nothing done`
       }
-      if (state.paused) {
-        updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: "paused" } }))
-        return "paused: nothing done (run /autopilot resume to continue)"
+      const off = autopilotOff(state, serverStart())
+      if (off) {
+        updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: off } }))
+        return `${off}: nothing done (run /autopilot on from Build in the main checkout to start)`
       }
       if (!listSlices<SliceRecord>(canonical).length && !(state.owed ?? []).length) {
         const ready = gh(canonical, "issue list --state open --label status:ready --limit 1 --json number -q length")
@@ -1718,8 +1735,8 @@ export default Plugin.define({
       const state = readAutopilot(canonical)
       const ago = (at?: number) => (at ? `${Math.round((Date.now() - at) / 60_000)} min ago` : "never")
       const lines = [
-        `autopilot: ${state.paused ? `PAUSED (${ago(state.pausedAt)})` : "running"}; last tick ${ago(state.lastTick?.at)}${state.lastTick ? ` — ${state.lastTick.outcome}` : ""}`,
-        `coordinator session: ${state.coordinatorSessionID ?? "none recorded (run /build or slice_status here)"}`,
+        `autopilot: ${(() => { const off = autopilotOff(state, serverStart()); return off ? `OFF — ${off}${state.pausedAt ? ` (${ago(state.pausedAt)})` : ""}` : `ON (since ${ago(state.resumedAt)})` })()}; last tick ${ago(state.lastTick?.at)}${state.lastTick ? ` — ${state.lastTick.outcome}` : ""}`,
+        `coordinator session: ${state.coordinatorSessionID ?? "none recorded (run /autopilot on from Build here; nothing is started until then)"}`,
         `slots: maxParallel ${maxParallel}`,
       ]
       for (const record of listSlices<SliceRecord>(canonical)) {

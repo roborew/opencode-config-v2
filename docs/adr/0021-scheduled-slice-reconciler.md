@@ -115,6 +115,17 @@ caller returns `busy` straight away.
 report; a pass already running checks the flag before each slice and each
 start, so it stops after the step it is on. Stopping the scheduler container pauses every project at once.
 
+**Opt-in (amended 2026-12-10).** The first rebuild started every
+`status:ready` issue in every project before the user had reviewed them. The
+autopilot is therefore OFF unless turned on: a project that never ran
+`/autopilot on` is off, and turning it on stores the server process's start
+time, so after any restart or rebuild it is off again until the user turns it
+on. `/autopilot on` must be run from a session (Build in the main checkout),
+which is recorded as the coordinator; the tick starts nothing while no
+coordinator is recorded or its session is gone, so no work starts without a
+session to report to. `on`/`off` are the names; `resume`/`pause` stay as
+aliases.
+
 On the Mac there is no scheduler container: the in-session monitor works as
 today, and `/autopilot run` runs one tick by hand.
 

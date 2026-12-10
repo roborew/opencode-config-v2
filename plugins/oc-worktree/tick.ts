@@ -94,6 +94,8 @@ export interface TickDeps {
   setOwed(list: Owed[]): void
   /** true once /autopilot pause was asked for, even in the middle of a pass */
   paused(): boolean
+  /** why new starts are not allowed right now (no coordinator to report to), or undefined */
+  dispatchBlocked?(): Promise<string | undefined> | string | undefined
   log(message: string): void
 }
 
@@ -434,7 +436,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   const busy = busyNow()
   const free = Math.max(0, maxParallel - busy.length)
   report.lines.push(`slots: ${busy.length}/${maxParallel} in use${busy.length ? ` (${busy.map((r) => `#${r.issue}`).join(", ")})` : ""}`)
-  if (free > 0) {
+  const blocked = free > 0 ? await deps.dispatchBlocked?.() : undefined
+  if (blocked) report.lines.push(`dispatch skipped: ${blocked}`)
+  else if (free > 0) {
     const issues = deps.readyIssues()
     const branches = deps.prBranches()
     if (issues === "error" || branches === "error") {

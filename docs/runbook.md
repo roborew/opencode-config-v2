@@ -150,28 +150,35 @@ calls:
    `priority:high` first, skipping unmerged "Blocked by" dependencies;
 5. comments on a slice that has not moved for `stuckHours` (default 3).
 
+**It is off by default.** A project's autopilot does nothing until you run
+`/autopilot on` from Build in its main checkout, and it switches itself off
+again whenever the OpenCode server restarts or is rebuilt, so a restart never
+starts work on its own. Turning it on records that Build session as the
+coordinator the tick reports to; with no coordinator recorded (or its session
+deleted) the tick reconciles but starts nothing.
+
 **Is it running?** In the project's main checkout, run `/autopilot` (or
-`/autopilot status`). It shows whether the project is paused, when the last
+`/autopilot status`). It shows whether the project is on or off, when the last
 tick ran and what it did, and per slice: state, labels, worker session alive
 or gone, last change, rounds used and the monitor's last poll. On the server
 host, `docker logs --since 30m slice-scheduler` shows one line per project
 per tick.
 
-**Pause:** `/autopilot pause` in a project stops its tick from doing anything
-but report; `/autopilot resume` starts it again. To pause every project at
+**Turn off:** `/autopilot off` in a project stops its tick from doing anything
+but report; `/autopilot on` starts it again. To stop every project at
 once: `docker compose stop slice-scheduler` in opencode-server (start it again
 with `docker compose start slice-scheduler`). The in-session monitors keep
 running either way. `/autopilot run` runs one tick by hand (on the Mac, where
 there is no scheduler, this is the only way).
 
 **Abandon started slices** (for example to re-size them): `/abandon all` or
-`/abandon #12 #14` in the main checkout. It pauses autopilot, reports what
+`/abandon #12 #14` in the main checkout. It turns autopilot off, reports what
 goes (including uncommitted or unpushed work that would be lost), and after
 your yes stops the workers, tears down sandboxes, closes the open PRs, deletes
 the branches, worktrees and worker sessions, and puts the issues back in the
 backlog (every `status:*` label plus `claude:rereview` and `claude:needs-human`
 come off; `priority:*`, `area:*`, `risk:*` and the other planning labels stay). Re-size the issues, mark them `status:ready`, then
-`/autopilot resume`. Merged slices are skipped (they are finished, not
+`/autopilot on`. Merged slices are skipped (they are finished, not
 abandoned).
 
 **Labels** are created on first use; no repo needs them added by hand. The

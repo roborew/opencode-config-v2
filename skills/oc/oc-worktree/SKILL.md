@@ -49,7 +49,8 @@ One slice = one issue = one worktree off `origin/main` on branch
   user: its PR is merged, or its issue is closed and its branch (local and
   pushed) has no commits that are not on main, in which case an open slice PR
   is closed with a comment. It refuses, and the user decides, only when the
-  branch holds commits that are not on main. In order: stops the worker
+  branch holds commits that are not on main or the worktree has uncommitted
+  changes, since that work would be lost. In order: stops the worker
   session, tears the sandbox down (refusing, and keeping the worktree, if
   teardown fails), then refuses dirty or unpushed worktrees — the sandbox is
   already gone at that point, the worktree and session are kept — and

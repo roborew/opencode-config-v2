@@ -175,7 +175,9 @@ there is no scheduler, this is the only way).
 no commits that are not on main (another PR delivered it) is torn down like a
 merged one, with no question: by `slice_finish` from Build, and by the tick
 when autopilot is on. If the branch does hold commits not on main, the tick
-marks the slice BLOCKED and nothing is removed until you decide.
+marks the slice BLOCKED and nothing is removed until you decide, or until
+those commits reach main through another PR, when the next tick cleans it up
+on its own.
 
 **Abandon started slices** (for example to re-size them): `/abandon all` or
 `/abandon #12 #14` in the main checkout. It turns autopilot off, reports what

@@ -1362,6 +1362,14 @@ export default Plugin.define({
           }
           const sandboxNote = teardown.skipped ?? "sandbox torn down"
 
+          if (deliveredNote) {
+            // The worker may have committed while it was being stopped: check
+            // again now that it is stopped, before anything is removed.
+            const again = deliveredElsewhere(record)
+            if (!again.delivered) {
+              return { content: `refused: ${again.why} (checked again after stopping the worker); ${sandboxNote}, worktree and session kept${again.ahead ? "; ask the user before removing those commits (/abandon)" : ""}` }
+            }
+          }
           const status = gitIn(record.directory, "status --porcelain")
           if (status.out.trim()) {
             return { content: `refused: worktree ${record.directory} is dirty — commit or stash first (unpushed work is never lost); ${sandboxNote}, worktree and session kept` }

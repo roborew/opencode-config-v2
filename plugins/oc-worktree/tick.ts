@@ -340,7 +340,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   const views = new Map<number, PRView | undefined | "error">()
   await payOwed(deps, report)
 
-  for (const record of deps.records()) {
+  for (let record of deps.records()) {
     if (deps.paused()) {
       report.paused = true
       report.lines.push("paused during the pass: stopped before the remaining slices")
@@ -353,7 +353,17 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       continue
     }
     if (pr === undefined || pr.state !== "MERGED") {
-      const delivered = deps.delivered?.(record)
+      // A delivered slice whose local cleanup already finished only has the
+      // rest to retry, whatever the issue says now.
+      const delivered = record.cleanupComplete && record.terminal?.kind === "delivered"
+        ? { state: "delivered" as const }
+        : deps.delivered?.(record)
+      if (delivered && delivered.state !== "delivered" && delivered.state !== "error" && record.terminal?.kind === "delivered" && !record.cleanupComplete) {
+        // Delivery no longer holds (the issue reopened, or new commits): the
+        // provisional mark goes, so the slice counts and is watched again.
+        deps.update(record.issue, (r) => (r ? { ...r, terminal: undefined } : r))
+        record = { ...record, terminal: undefined }
+      }
       if (delivered?.state === "delivered") {
         try {
           await terminal(deps, record, pr, report, "delivered")

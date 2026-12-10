@@ -760,6 +760,21 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.record(205)?.state).toBe("blocked")
   })
 
+  it("retries a delivered slice whose local cleanup finished, even if its issue reopened", async () => {
+    const h = harness({ records: [slice(206, { state: "in-review", cleanupComplete: true, terminal: { kind: "delivered", freed: true, notified: true } })] })
+    h.world.prs.set(206, undefined)
+    await runTick({ ...h.deps(), delivered: () => ({ state: "open" }) })
+    expect(h.world.finished).toEqual([206])
+  })
+
+  it("drops a provisional delivered mark once delivery no longer holds", async () => {
+    const h = harness({ records: [slice(207, { state: "building", terminal: { kind: "delivered", freed: true, notified: true } })] })
+    h.world.prs.set(207, undefined)
+    await runTick({ ...h.deps(), delivered: () => ({ state: "open" }) })
+    expect(h.world.finished).toEqual([])
+    expect(h.record(207)?.terminal).toBeUndefined()
+  })
+
   it("starts nothing while there is no coordinator to report to", async () => {
     const h = harness({ records: [slice(73)] })
     h.world.ready = [74, 75].map((number) => ({ number, title: `Issue ${number}`, labels: ["status:ready"], state: "OPEN", body: "" }))

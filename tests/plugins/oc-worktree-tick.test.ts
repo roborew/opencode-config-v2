@@ -880,3 +880,34 @@ describe("head drift after Claude's sign-off (ADR 0022)", () => {
     expect(h.record()!.readyLabelFixed).toBe(true)
   })
 })
+
+describe("stage labels on slice PRs (ADR 0023)", () => {
+  const prLabels = (h: ReturnType<typeof harness>) => h.world.labels.filter((l) => l.target === "pr")
+  const signedOff = [review(T0 + MINUTE), response(T0 + 2 * MINUTE), verify(T0 + 3 * MINUTE)]
+
+  it("CI running → status:in-review on the PR only", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "pending" }] }))
+    await h.tick()
+    expect(prLabels(h)).toContainEqual({ target: "pr", number: 77, add: ["status:in-review"], remove: [] })
+    expect(h.world.labels.filter((l) => l.target === "issue" && l.add.includes("status:in-review"))).toEqual([])
+  })
+
+  it("Claude signed off this version → status:merge-gate replaces status:claude-review", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ head: NEXT, comments: signedOff, labels: [LABELS.claudeReview] }))
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    expect(prLabels(h)).toContainEqual({ target: "pr", number: 77, add: ["status:merge-gate"], remove: [LABELS.claudeReview] })
+  })
+
+  it("a Claude review that times out → claude:needs-human", async () => {
+    const h = harness()
+    await h.tick()
+    expect(h.record()!.state).toBe("claude-review")
+    h.world.now += 4 * HOUR
+    h.world.prs.set(73, prView({ labels: [LABELS.claudeReview] }))
+    await h.tick()
+    expect(prLabels(h).some((l) => l.add.includes("claude:needs-human"))).toBe(true)
+  })
+})

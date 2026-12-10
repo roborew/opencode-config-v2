@@ -194,16 +194,19 @@ One comment after the worker has handled every `required` and `recommended` item
 
 Whatever the result, the PR goes to the human next. Verification never starts another fix loop on its own.
 
-## Labels nobody owns
+## A stage label at every step (ADR 0023)
 
-The slice tick runs a label pass every 10 minutes, autopilot on or off, over open non-draft PRs that no slice record owns (bots and `claude:skip` excluded). From the comments and head alone it sets:
+The slice tick owns the PR's stage label. Every 10 minutes, autopilot on or off, every open non-draft PR (bots excepted) gets exactly one, read off GitHub and swapped in one edit:
 
 | Where the PR is | Label |
 |---|---|
-| threads open, `ci-ok` not green, thread reviewers pending | unchanged |
+| threads open, `ci-ok` not green, thread reviewers pending | `status:in-review` |
+| conflicts with main | `status:conflict` |
 | no review yet; or a response with no verification; or head past the sign-off | `status:claude-review` |
 | changes-needed and no valid response | `status:changes-requested` |
-| sign-off covers the head | none (the merge gate's turn) |
-| verified at head with open items | `claude:needs-human` |
+| clear review or all-verified verification at the head | `status:merge-gate` (the merge gate decides) |
+| merge gate `decision=human` for the head; open items at verification; Claude timeout; `claude:skip`; no Claude stage | `claude:needs-human` |
 
-The issues it closes (closing keywords, or the `slice/<n>-` branch) that are slices still at `status:ready` or `status:in-progress` move to `status:in-review`.
+The ticker labels; it never decides. For a PR at `status:merge-gate`, the Claude merge gate is the only decider: it merges, or swaps `status:merge-gate` for `claude:needs-human` with its `<!-- claude-merge-gate v1 decision=human sha=<head> -->` comment. When the head moves past a hand-off, `claude:needs-human` comes off and the PR goes back to `status:claude-review`. A `claude:needs-human` with no hand-off on record is the owner's hold and is kept.
+
+The issues a PR with no slice record closes (closing keywords, or the `slice/<n>-` branch) that are slices still at `status:ready` or `status:in-progress` move to `status:in-review`.

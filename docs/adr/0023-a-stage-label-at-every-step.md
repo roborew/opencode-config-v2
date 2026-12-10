@@ -1,0 +1,77 @@
+# 0023 — A stage label at every step
+
+Status: proposed (2026-12-10)
+
+## Context
+
+Rekalled PR #209, 10 Dec 2026. The Claude review posted a clear verdict at
+22:10 and `status:claude-review` came off. The PR then had no label at all
+until the merge gate's next run at :34, and nothing showed who acted next.
+ADR 0022 had made this gap deliberate ("sign-off covers the head: none, the
+merge gate's turn"). The PR was blank at three other points too:
+
+- while CI, the bot reviews and review threads ran or were being fixed (the
+  issue said `status:in-review`, the PR said nothing);
+- after a Claude timeout, a `claude:skip` PR, or a repo with no Claude stage:
+  the merge gate only takes a PR Claude signed off, so these wait for the
+  owner, unlabelled;
+- with the autopilot off, PRs that a slice record owns were labelled by no
+  one but the in-session monitor.
+
+A `claude:needs-human` put on for one version also stayed after new commits.
+
+Nothing owned a PR's label from start to finish: the monitor, the tick, the
+label pass and the merge gate each set some labels at some steps.
+
+## Decision
+
+1. **The opencode ticker owns the stage label.** Every open non-draft PR
+   (bots excepted) carries exactly one of these, read off GitHub every tick
+   and swapped in one edit, so the PR is never without one:
+
+   | Stage | Label |
+   |---|---|
+   | CI, bot reviews or review threads running or being fixed | `status:in-review` |
+   | Conflicts with main | `status:conflict` |
+   | Waiting for the Claude review, or Claude's check of new commits | `status:claude-review` |
+   | opencode answering the Claude review | `status:changes-requested` |
+   | Claude signed off this version; the merge gate decides at :34 | `status:merge-gate` |
+   | The owner acts | `claude:needs-human` |
+
+   Each label carries a plain-English description on GitHub (created or
+   updated with `gh label create --force`), so the stage reads off the PR
+   for a person and for a sitrep alike.
+2. **The ticker labels; it never decides.** For a PR Claude signed off (a
+   clear review, or an all-verified verification, at the head), the Claude
+   merge gate is the only decider: it merges, or swaps `status:merge-gate`
+   for `claude:needs-human` and posts its `decision=human` comment. The
+   ticker reads that comment and keeps the label. Items Claude marks `human`
+   go through the merge gate too (its hard gate 4).
+3. **`claude:needs-human` from the ticker only where no decider exists:** a
+   repo without a Claude stage, `claude:skip`, a Claude timeout, or a
+   verification that left items open (the merge gate only takes
+   all-verified). By the review contract these go to the owner anyway.
+4. **A hand-off covers one version.** When the head moves past the version
+   the merge gate handed over (or Claude's open-items verification covered),
+   the ticker takes `claude:needs-human` off and the PR goes back to
+   `status:claude-review`. A `claude:needs-human` with no hand-off on record
+   is the owner's own hold and stays beside the stage label.
+5. **One owner, one function.** `planPipeline` (`plugins/oc-worktree/pipeline.ts`)
+   computes the stage. The slice tick runs it for slice PRs while the
+   autopilot is on (with the slice's Claude memory, so timeouts count); the
+   label pass runs it for every other PR, and for slice PRs too while the
+   autopilot is off. The in-session monitor still adds `status:claude-review`
+   but no longer removes it: the tick swaps it for the next label.
+
+## Consequences
+
+- After Claude answers, `status:claude-review` can stay up to one tick (10
+  minutes) before the tick swaps it. The review task ignores a stale label
+  (it never reviews the same state twice) and the merge gate runs half an
+  hour later.
+- The Claude merge gate task must remove `status:merge-gate` when it adds
+  `claude:needs-human` (a prompt change outside this repo).
+- A label the owner adds by hand is kept until he removes it; use
+  `claude:no-automerge` to stop the merge gate from merging.
+- Bot PRs (Dependabot) are still not labelled: labelling them
+  `status:claude-review` would start Claude reviews nobody asked for.

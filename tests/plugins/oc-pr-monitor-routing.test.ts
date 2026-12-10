@@ -763,7 +763,9 @@ describe("PR monitor coordinator lifecycle", () => {
       m.pr.comments = [review()]
       await m.tick(60)
       expect(m.state()).toBe("in-review")
-      expect(m.commands).toContainEqual(expect.stringContaining("gh pr edit 12 --remove-label status:claude-review"))
+      // The PR keeps its label: the slice tick swaps it for the next stage
+      // label in one edit (ADR 0023), so the PR is never unlabelled.
+      expect(m.commands).not.toContainEqual(expect.stringContaining("gh pr edit 12 --remove-label status:claude-review"))
       // The slice tick sends the items and counts the round (ADR 0021).
       expect(m.prompts("worker-7")).toHaveLength(0)
       expect(m.storage.values.get("watches/7").round).toBe(0)

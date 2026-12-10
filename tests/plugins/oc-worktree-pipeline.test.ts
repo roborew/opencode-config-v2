@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
 import { claudeGate, parseClaudeComment, type PRComment, type PRSnapshot } from "../../plugins/oc-pr-monitor/lib"
 import { issueStatus, type SliceRecord } from "../../plugins/oc-worktree/lib"
-import { closedIssues, issueMoves, pipelinePass, planPipeline, type OpenPR, type PipelineDeps } from "../../plugins/oc-worktree/pipeline"
+import { closedIssues, issueMoves, pipelinePass, planPipeline, STAGE_LABELS, type OpenPR, type PipelineDeps } from "../../plugins/oc-worktree/pipeline"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 
 const REVIEWED = "4bef202000000000000000000000000000000000"
@@ -141,13 +141,17 @@ describe("Claude gate: sign-off covers one head", () => {
   })
 })
 
-describe("planPipeline (PRs without a slice record)", () => {
+describe("planPipeline: every stage has a label", () => {
   const now = T0 + 3 * HOUR
   it("Fatebox #171: verified behind head and no labels → status:claude-review", () => {
     expect(planPipeline(view(HEAD, fatebox), config, now)).toMatchObject({ stage: "verify", add: ["status:claude-review"], remove: [] })
   })
-  it("verified at head with no new commits: no label, the merge gate takes it", () => {
-    expect(planPipeline(view(REVIEWED, fatebox, { labels: ["status:claude-review"] }), config, now)).toMatchObject({ stage: "signed-off", add: [], remove: ["status:claude-review"] })
+  it("verified at head with no new commits → status:merge-gate, the merge gate decides", () => {
+    expect(planPipeline(view(REVIEWED, fatebox, { labels: ["status:claude-review"] }), config, now)).toMatchObject({
+      stage: "merge-gate",
+      add: ["status:merge-gate"],
+      remove: ["status:claude-review"],
+    })
   })
   it("no Claude review yet → status:claude-review", () => {
     expect(planPipeline(view(HEAD, []), config, now)).toMatchObject({ stage: "review", add: ["status:claude-review"] })
@@ -160,22 +164,104 @@ describe("planPipeline (PRs without a slice record)", () => {
     })
   })
   it("verified at head with open items → claude:needs-human", () => {
-    expect(planPipeline(view(REVIEWED, [review(0.1), response(0.5), verify(2.5, REVIEWED, "open-items")]), config, now)).toMatchObject({ stage: "open-items", add: ["claude:needs-human"] })
+    expect(planPipeline(view(REVIEWED, [review(0.1), response(0.5), verify(2.5, REVIEWED, "open-items")]), config, now)).toMatchObject({ stage: "owner", add: ["claude:needs-human"] })
   })
   it("a clear re-review after open items is signed off, not open-items", () => {
     const rereview = view(REVIEWED, [review(0.1), response(0.5), verify(1, REVIEWED, "open-items"), review(2, REVIEWED, "clear")], {
       labels: ["claude:rereview"],
       labelEvents: [{ name: "claude:rereview", createdAt: at(1.5) }],
     })
-    expect(planPipeline(rereview, config, now).stage).toBe("signed-off")
+    expect(planPipeline(rereview, config, now).stage).toBe("merge-gate")
   })
-  it("CI or threads pending: labels left alone", () => {
-    expect(planPipeline(view(HEAD, fatebox, { checks: [{ name: "ci-ok", state: "pending" }] }), config, now)).toMatchObject({ stage: "ci", add: [], remove: [] })
+  it("CI or threads pending → status:in-review", () => {
+    expect(planPipeline(view(HEAD, fatebox, { checks: [{ name: "ci-ok", state: "pending" }] }), config, now)).toMatchObject({ stage: "ci", add: ["status:in-review"], remove: [] })
+    const threads = view(HEAD, fatebox, { threads: [{ id: "t", resolved: false, body: "b" }] as any, labels: ["status:merge-gate"] })
+    expect(planPipeline(threads, config, now)).toMatchObject({ stage: "ci", add: ["status:in-review"], remove: ["status:merge-gate"] })
   })
-  it("no Claude stage in the repo, or claude:skip: nothing", () => {
-    expect(planPipeline(view(HEAD, []), parseReviewConfig("", REVIEW_DEFAULTS), now).stage).toBe("skip")
-    expect(planPipeline(view(HEAD, [], { labels: ["claude:skip"] }), config, now).stage).toBe("skip")
+  it("no Claude stage in the repo, or claude:skip → claude:needs-human (no sign-off, so the owner merges)", () => {
+    expect(planPipeline(view(HEAD, []), parseReviewConfig("", REVIEW_DEFAULTS), now)).toMatchObject({ stage: "owner", add: ["claude:needs-human"] })
+    expect(planPipeline(view(HEAD, [], { labels: ["claude:skip"] }), config, now)).toMatchObject({ stage: "owner", add: ["claude:needs-human"] })
   })
+  it("conflicts → status:conflict, in place of the stage label", () => {
+    expect(planPipeline(view(REVIEWED, fatebox, { mergeable: "CONFLICTING", labels: ["status:merge-gate"] }), config, now)).toMatchObject({
+      stage: "conflict",
+      add: ["status:conflict"],
+      remove: ["status:merge-gate"],
+    })
+  })
+  it("mergeability still computing: labels left as they are", () => {
+    expect(planPipeline(view(REVIEWED, fatebox, { mergeable: "UNKNOWN", labels: ["status:merge-gate"] }), config, now)).toMatchObject({ stage: "unknown", add: [], remove: [] })
+  })
+  it("a clear review with items for the owner still goes to the merge gate (Rekalled #209): the merge gate decides", () => {
+    const owner = { id: "C3", severity: "human", title: "confirm retention", problem: "p", fix: "f", done_when: "d" }
+    const clear: PRComment = {
+      author: "roborew",
+      createdAt: at(1),
+      body: body({ schema: "claude-review/v1", kind: "review", pr: 171, reviewed_sha: REVIEWED, verdict: "clear", items: [owner] }, `claude-review v1 kind=review sha=${REVIEWED}`),
+    }
+    expect(planPipeline(view(REVIEWED, [clear]), config, now)).toMatchObject({ stage: "merge-gate", add: ["status:merge-gate"] })
+  })
+  it("a Claude review that times out → claude:needs-human (no sign-off for the merge gate)", () => {
+    const memory = { since: T0, phase: "review" as const }
+    expect(planPipeline(view(HEAD, []), config, T0 + 4 * HOUR, memory)).toMatchObject({ stage: "owner", add: ["claude:needs-human"] })
+  })
+})
+
+const gateComment = (hours: number, decision: "merge" | "human", sha: string): PRComment => ({
+  author: "roborew",
+  createdAt: at(hours),
+  body: `### 🟠 Claude merge gate · needs your review\n\n**Why:** x\n<!-- claude-merge-gate v1 decision=${decision} sha=${sha} -->`,
+})
+
+describe("planPipeline: the merge gate's hand-off", () => {
+  const now = T0 + 5 * HOUR
+  it("the merge gate handed this version over → claude:needs-human replaces status:merge-gate", () => {
+    const pr = view(REVIEWED, [...fatebox, gateComment(3.6, "human", REVIEWED)], { labels: ["status:merge-gate"] })
+    expect(planPipeline(pr, config, now)).toMatchObject({ stage: "owner", add: ["claude:needs-human"], remove: ["status:merge-gate"] })
+  })
+  it("the merge gate already swapped the labels: nothing to do", () => {
+    const pr = view(REVIEWED, [...fatebox, gateComment(3.6, "human", REVIEWED)], { labels: ["claude:needs-human"] })
+    expect(planPipeline(pr, config, now)).toMatchObject({ add: [], remove: [] })
+  })
+  it("new commits after the hand-off: back to Claude, and the old claude:needs-human comes off", () => {
+    const pr = view(HEAD, [...fatebox, gateComment(3.6, "human", REVIEWED)], { labels: ["claude:needs-human"] })
+    expect(planPipeline(pr, config, now)).toMatchObject({ stage: "verify", add: ["status:claude-review"], remove: ["claude:needs-human"] })
+  })
+  it("new commits after Claude left items open: the old claude:needs-human comes off too", () => {
+    const pr = view(HEAD, [review(0.1), response(0.5), verify(2.5, REVIEWED, "open-items")], { labels: ["claude:needs-human"] })
+    expect(planPipeline(pr, config, now)).toMatchObject({ stage: "verify", add: ["status:claude-review"], remove: ["claude:needs-human"] })
+  })
+  it("claude:needs-human with no hand-off on record is the owner's hold: kept beside the stage label", () => {
+    const pr = view(HEAD, [], { labels: ["claude:needs-human"] })
+    expect(planPipeline(pr, config, now)).toMatchObject({ stage: "review", add: ["status:claude-review"], remove: [] })
+    const signed = view(REVIEWED, fatebox, { labels: ["claude:needs-human"] })
+    expect(planPipeline(signed, config, now)).toMatchObject({ add: ["status:merge-gate"], remove: [] })
+  })
+})
+
+describe("planPipeline: never unlabelled", () => {
+  const now = T0 + 3 * HOUR
+  const cases: [string, PRView, object?][] = [
+    ["new PR, CI running", view(HEAD, [], { checks: [{ name: "ci-ok", state: "pending" }] })],
+    ["conflict", view(HEAD, [], { mergeable: "CONFLICTING" })],
+    ["waiting for review", view(HEAD, [])],
+    ["changes asked for", view(REVIEWED, [review(1)])],
+    ["response posted", view(REVIEWED, [review(0.1), response(0.5)])],
+    ["signed off", view(REVIEWED, fatebox)],
+    ["commits after sign-off", view(HEAD, fatebox)],
+    ["open items", view(REVIEWED, [review(0.1), response(0.5), verify(2.5, REVIEWED, "open-items")])],
+    ["handed over", view(REVIEWED, [...fatebox, gateComment(2.8, "human", REVIEWED)])],
+    ["claude:skip", view(HEAD, [], { labels: ["claude:skip"] })],
+  ]
+  for (const [name, pr, memory] of cases) {
+    it(`${name}: exactly one stage label after the change`, () => {
+      const plan = planPipeline(pr, config, now, memory)
+      const after = new Set([...(pr.labels ?? []).filter((l) => !plan.remove.includes(l)), ...plan.add])
+      expect(STAGE_LABELS.filter((l) => after.has(l))).toHaveLength(1)
+      // Applying the plan again changes nothing.
+      expect(planPipeline({ ...pr, labels: [...after] }, config, now, memory)).toMatchObject({ add: [], remove: [] })
+    })
+  }
 })
 
 describe("slice issues follow their PR", () => {
@@ -214,7 +300,7 @@ describe("pipelinePass", () => {
     body: "",
     ...extra,
   })
-  const run = async (prs: OpenPR[], records: Partial<SliceRecord>[] = []) => {
+  const run = async (prs: OpenPR[], records: Partial<SliceRecord>[] = [], options: { includeOwned?: boolean } = {}) => {
     const calls: { target: string; number: number; add: string[]; remove: string[] }[] = []
     const fetched: number[] = []
     const deps: PipelineDeps = {
@@ -232,7 +318,7 @@ describe("pipelinePass", () => {
         return true
       },
     }
-    const lines = await pipelinePass(deps)
+    const lines = await pipelinePass(deps, options)
     return { calls, fetched, lines }
   }
 
@@ -245,13 +331,17 @@ describe("pipelinePass", () => {
     expect(lines.join("\n")).toContain("PR #171 (no slice record): +status:claude-review")
   })
 
-  it("leaves claude:skip PRs and the issues they close alone", async () => {
-    const { calls, fetched } = await run([listed(5, { labels: ["claude:skip"], body: "Closes #156" })])
-    expect(calls).toEqual([])
-    expect(fetched).toEqual([])
+  it("labels claude:skip PRs for the owner (no Claude sign-off, so no merge gate)", async () => {
+    const { calls } = await run([listed(5, { labels: ["claude:skip"], body: "Closes #156" })])
+    expect(calls).toContainEqual({ target: "pr", number: 5, add: ["claude:needs-human"], remove: [] })
   })
 
-  it("skips drafts, bots and PRs a slice record owns", async () => {
+  it("with the autopilot off, labels PRs a slice record owns too, without touching their issues", async () => {
+    const { calls } = await run([listed(3, { headRefName: "slice/3-x", body: "Closes #156" })], [{ issue: 3, branch: "slice/3-x" }], { includeOwned: true })
+    expect(calls).toEqual([{ target: "pr", number: 3, add: ["status:claude-review"], remove: [] }])
+  })
+
+  it("skips drafts, bots and (autopilot on) PRs a slice record owns", async () => {
     const { calls, fetched } = await run(
       [listed(1, { isDraft: true }), listed(2, { bot: true }), listed(3, { headRefName: "slice/3-x" })],
       [{ issue: 3, branch: "slice/3-x" }],

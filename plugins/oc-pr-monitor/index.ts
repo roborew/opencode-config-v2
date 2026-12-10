@@ -271,9 +271,10 @@ export default Plugin.define({
         return { ...current, claude: casClaudeMemory(current.claude, observed, next) }
       })
 
+    // The label stays: the slice tick swaps it for the next stage label in
+    // one edit (ADR 0023), so the PR is never left without one.
     const leaveClaudeWait = (watch: WatchRecord) => {
       watch.claudeSince = undefined
-      setPRLabel(watch, false)
     }
 
     /** Post a reviewer's request comment, once per PR. */

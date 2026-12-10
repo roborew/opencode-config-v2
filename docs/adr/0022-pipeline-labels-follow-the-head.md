@@ -1,6 +1,6 @@
 # 0022 — Review labels follow the PR head, for every open PR
 
-Status: proposed (2026-12-10)
+Status: proposed (2026-12-10). The labels in decision 2 are superseded by ADR 0023: every stage now has a label, including `status:merge-gate` where this ADR left none.
 
 ## Context
 

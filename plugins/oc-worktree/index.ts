@@ -1561,8 +1561,10 @@ export default Plugin.define({
     }
     const ensureNewLabel = (label: string) => {
       const spec = LABEL_SPECS[label]
-      // Fails harmlessly when the label already exists (as ensureClaudeLabel does).
-      gh(canonical, `label create ${shellQuote(label)}${spec ? ` --color ${spec.color} --description ${shellQuote(spec.description)}` : ""}`)
+      // A stage label is created, or brought up to date, with its colour and
+      // plain-English description (--force updates an existing one). Other
+      // labels: fails harmlessly when the label already exists.
+      gh(canonical, `label create ${shellQuote(label)}${spec ? ` --color ${spec.color} --description ${shellQuote(spec.description)} --force` : ""}`)
     }
 
     const sessionAlive = async (sessionID: string): Promise<boolean> => {
@@ -1807,7 +1809,7 @@ export default Plugin.define({
       try {
         const slug = repoSlug()
         if (!slug) return "pipeline labels skipped: could not read this checkout's GitHub repository"
-        const lines = await pipelinePass(pipelineDeps(slug))
+        const lines = await pipelinePass(pipelineDeps(slug), { includeOwned: true })
         return lines.length ? `pipeline labels: ${lines.join("; ")}` : ""
       } catch (error: any) {
         return `pipeline labels failed: ${error?.message ?? error}`

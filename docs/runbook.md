@@ -159,13 +159,14 @@ starts work on its own. Turning it on records that Build session as the
 coordinator the tick reports to; with no coordinator recorded (or its session
 deleted) the tick reconciles but starts nothing.
 
-**The pipeline label pass runs even when the autopilot is off.** Every tick
-looks at open non-draft PRs that no slice record owns and sets the review
-label their Claude comments call for (`status:claude-review`,
-`status:changes-requested`, `claude:needs-human`, or none when Claude's
-sign-off covers the head), and moves the slice issue they close to
+**Every open PR always has one stage label** (ADR 0023): `status:in-review`
+(CI and bot reviews), `status:conflict`, `status:claude-review`,
+`status:changes-requested`, `status:merge-gate` (Claude signed off; the merge
+gate decides at :34) or `claude:needs-human` (the owner acts). The tick sets
+it every 10 minutes, even when the autopilot is off, for slice PRs and
+others alike, and moves the slice issue an unrecorded PR closes to
 `status:in-review`. It only changes labels: no worker is woken and nothing is
-started (ADR 0022).
+started. It never decides merge-or-owner: the merge gate does.
 
 **Is it running?** In the project's main checkout, run `/autopilot` (or
 `/autopilot status`). It shows whether the project is on or off, when the last

@@ -11,7 +11,7 @@ import {
   type ClaudeReview,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
-import { pipelinePass, type PipelineDeps } from "./pipeline"
+import { STAGE_LABEL_SPECS, planPipeline, pipelinePass, type PipelineDeps } from "./pipeline"
 import { isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
@@ -40,9 +40,8 @@ export const LABELS = {
 } as const
 
 export const LABEL_SPECS: Record<string, { color: string; description: string }> = {
-  [LABELS.claudeReview]: { color: "5319e7", description: "Waiting for the Claude review or verification." },
-  [LABELS.changesRequested]: { color: "d93f0b", description: "The worker is answering a Claude review." },
-  [LABELS.conflict]: { color: "b60205", description: "The PR conflicts with main; the worker is merging main in." },
+  ...STAGE_LABEL_SPECS,
+  [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review." },
 }
 
 export type TickOptions = {
@@ -215,7 +214,7 @@ export type Decision =
   | { kind: "terminal"; state: "MERGED" | "CLOSED" }
   | { kind: "dispatch"; followUp: Omit<FollowUp, "claimedAt">; text: string; seed: string; overlays: { add: string[]; remove: string[] } }
   | { kind: "ready"; notes: string[] }
-  | { kind: "labels"; add: string[]; remove: string[]; state?: SliceRecord["state"] }
+  | { kind: "labels"; add: string[]; remove: string[]; state?: SliceRecord["state"]; /** the PR's stage label only: not mirrored on the issue */ prOnly?: boolean }
   | { kind: "wait"; why: string }
 
 /**
@@ -235,6 +234,10 @@ export function decide(input: {
   const overlays = new Set(record.overlays ?? [])
   const prLabels = new Set(pr.labels ?? [])
   const has = (label: string) => overlays.has(label) || prLabels.has(label)
+  // The PR's stage label (ADR 0023), from the same reading as the steps
+  // below: every open PR carries exactly one, whatever else is decided.
+  const stage = planPipeline(pr, input.config, now, record.claude ?? {})
+  if (pr.complete && (stage.add.length || stage.remove.length)) decisions.push({ kind: "labels", add: stage.add, remove: stage.remove, prOnly: true })
 
   // 1. Conflicts with main. UNKNOWN means GitHub is still computing: wait.
   if (pr.mergeable === "CONFLICTING") {
@@ -449,7 +452,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         const current = fresh()
         if (!current || current.state === "blocked") break
         if (decision.kind === "labels") {
-          applyOverlays(deps, current, pr, decision.add, decision.remove)
+          applyOverlays(deps, current, pr, decision.add, decision.remove, decision.prOnly)
           if (decision.state && current.state !== decision.state && current.state !== "building") await deps.setState(current, decision.state)
         } else if (decision.kind === "dispatch") {
           await dispatch(deps, current, pr, decision, maxRounds, report)
@@ -545,11 +548,15 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
  * `overlays` remember what the issue was given. A failed call is retried on
  * the next tick.
  */
-function applyOverlays(deps: TickDeps, record: SliceRecord, pr: PRView, add: string[], remove: string[]) {
+function applyOverlays(deps: TickDeps, record: SliceRecord, pr: PRView, add: string[], remove: string[], prOnly = false) {
   const onPR = new Set(pr.labels ?? [])
   const prAdd = add.filter((l) => !onPR.has(l))
   const prRemove = remove.filter((l) => onPR.has(l))
-  if (prAdd.length || prRemove.length) deps.label("pr", pr.number, prAdd, prRemove)
+  if ((prAdd.length || prRemove.length) && deps.label("pr", pr.number, prAdd, prRemove)) {
+    // Later decisions in this pass read the PR's labels: keep them current.
+    pr.labels = [...[...onPR].filter((l) => !prRemove.includes(l)), ...prAdd]
+  }
+  if (prOnly) return
   const onIssue = new Set(record.overlays ?? [])
   const issueAdd = add.filter((l) => !onIssue.has(l))
   const issueRemove = remove.filter((l) => onIssue.has(l))

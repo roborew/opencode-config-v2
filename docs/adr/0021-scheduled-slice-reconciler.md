@@ -18,34 +18,50 @@ heard anything, so #74–#76 never started.
 
 ### Root cause
 
-> **PENDING: the server logs.** This section is completed from
-> `docker inspect`/`docker events`/`docker logs` for 00:00–08:00 UTC
-> on 10 Dec before this ADR is accepted. What the code already shows:
+Confirmed from the server logs for 00:00–08:00 UTC on 10 Dec and from the
+code. The container did **not** restart: it started at 22:51 on 9 Dec with 0
+restarts, no OOM and no Docker events in the window. Three things combined.
 
-1. **Every wait lived in one process's timers.** `oc-pr-monitor` polls with an
-   in-process `setInterval` per watch. The Claude wake, the Claude timeout,
-   READY, BLOCKED and MERGED all depend on that timer firing. If the timer is
-   not running, none of them happen, and nothing else notices.
-2. **Watches are re-armed only when the plugin is set up, and plugins are set
-   up per project location, on first use.** After a restart (OOM kill, image
-   rebuild, Docker restart) blocshed's `oc-pr-monitor` is not set up until a
-   client opens a blocshed session or a tool call touches that location. Until
-   then its stored watch is inert, even though it is marked `active`.
-3. **The coordinator is purely reactive.** `notifyCoordinator` fires only on
-   READY, BLOCKED, MERGED or CLOSED. Dispatch of the next slice is a model
-   decision in the central session (`oc-build-gateway` step 5), and that
-   session only runs when something prompts it. One dead timer therefore
-   stalls the whole queue.
+1. **Monitor timers live only as long as a location instance, and OpenCode
+   disposes idle instances.** The server sets a plugin up per project
+   directory and tears that instance down when it goes idle. The logs show the
+   same directories set up again and again (`apps` at 00:13, 01:19, 02:55 and
+   05:29; `fatebox` and `rekalled` several times), with no restart. The plugin's
+   cleanup clears its `setInterval` timers, so a watch polls only while its
+   project's instance happens to be alive. The blocshed worker's instance last
+   logged at 01:53 (`woke slice #73`). After that, no blocshed instance was set
+   up again until 05:29, so nothing in blocshed was polling at 03:06 when the
+   Claude review landed.
+2. **Every instance re-arms every project's watches, then kills the ones it
+   can't see.** `oc-pr-monitor` keeps watches in `ctx.storage` under
+   `watches/<slice>`. That storage is per plugin, not per project, so each
+   instance's setup re-arms all stored watches: the `fatebox`, `rekalled`,
+   `apps`, `/` and `/home/opencode` instances all logged "re-armed watch for
+   slice #73 (PR #77)". Two minutes later each one's first tick looks for the
+   slice record under *its own* canonical checkout, finds none, logs
+   "slice #73 record removed — stopping the watch", and **saves the watch as
+   inactive**. That happened to #73 at 02:57 (five times) and at 04:49. After
+   04:49 the stored watch stayed inactive, so when blocshed's instance was set
+   up again at 05:29 it did not re-arm #73 at all. The same code also keys
+   watches by issue number alone, so two projects' slice #73 would overwrite
+   each other.
+3. **Nothing else was watching.** `notifyCoordinator` only fires on READY,
+   BLOCKED, MERGED or CLOSED, and dispatching #74–#76 was a decision for the
+   central session, which only runs when prompted. With the one watch gone,
+   the queue stopped silently. The Claude timeout READY ("not received within
+   3 h") is computed by the same dead watch, so it never came either.
+
+Two more problems would have slowed the queue even with a live watch:
+
 4. **Slots are held while nobody works.** `slice_start` counts every
-   `building`, `in-review` and `claude-review` record as a busy slot. A slice
-   waiting hours for the Claude stage or for a merge holds a slot it does not
-   use.
-5. **Conflicts are nobody's job.** When another PR merges, a now-conflicting
-   PR sits there. `slice_sync` merges `origin/main` only into `building`
-   slices, and only when the coordinator runs it after a merge.
+   `building`, `in-review` and `claude-review` record as a busy slot, so a
+   slice waiting hours for Claude or for a merge holds one.
+5. **Conflicts are nobody's job.** `slice_sync` merges `origin/main` only into
+   `building` slices, and only when the coordinator runs it after a merge.
 
-(1)–(3) explain the stall. (4) and (5) would have slowed the queue even with a
-live timer.
+The logs show smaller symptoms of (2) too: three instances each woke slice
+#167 at 01:07:25 (three identical prompts), and instances whose canonical is
+`/`, `/home/opencode` or the config directory ran slice code at all.
 
 ## Decision
 
@@ -78,8 +94,9 @@ The tick is exposed three ways, all calling the same function:
 through the API and calls the tick RPC for each. It starts and restarts with
 the stack (`restart: unless-stopped`), so nobody has to run anything on the
 host. Calling the RPC for a location also sets that location's plugins up, so
-within one interval of a restart every project's `oc-pr-monitor` watches are
-re-armed too. That alone closes cause (2).
+within one interval every project's monitor is running again. The
+tick itself needs no timer to survive, so cause (1) no longer matters for
+correctness.
 
 A project-wide lock in the slice store (the same pid-checked lock files the
 store already uses) lets only one tick run per project at a time. A second
@@ -93,6 +110,15 @@ On the Mac there is no scheduler container: the in-session monitor works as
 today, and `/autopilot run` runs one tick by hand.
 
 ### 2. The in-session monitor keeps the fast path only
+
+**Watches are scoped to their project.** A watch is stored under
+`watches/<project id>/<slice>` and records its canonical checkout. Setup
+re-arms only its own project's watches. A missing slice record stops the watch
+only in the instance that owns that project, and a stop no longer writes
+another instance's watch as inactive. Instances with no git checkout (`/`, the
+home directory, the config directory) arm nothing. Existing `watches/<slice>`
+entries are migrated on first read, by matching their `repoDir` to a project.
+This closes cause (2).
 
 `oc-pr-monitor` keeps polling every 2 minutes for CI checks and thread
 reviewers (CodeRabbit and the like), and keeps waking the worker for those.
@@ -268,7 +294,7 @@ hourly, so this adds little.
 
 | Failure | Effect | Recovery |
 | --- | --- | --- |
-| Server restarts mid-wait | Monitor timers stop | Next tick re-arms the watches and reconciles from GitHub |
+| Server restarts, or OpenCode disposes an idle project instance, mid-wait | Monitor timers stop | Next tick reconciles from GitHub; calling the tick also sets the project up again, re-arming its watches |
 | Server down at tick time | Tick skipped | Next tick; nothing is time-critical within 10 minutes |
 | Scheduler container stopped | No ticks | `/autopilot status` shows the last tick time; heartbeat stops too, which status makes visible |
 | Two ticks overlap | Second returns `busy` | Project lock |

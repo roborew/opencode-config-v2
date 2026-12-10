@@ -400,6 +400,11 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   // going) are retried here: they already hold their slot and their worktree.
   for (const r of deps.records()) {
     if (r.state !== "building" || r.terminal || (!r.dispatchPending && r.sessionID)) continue
+    if (deps.paused()) {
+      report.paused = true
+      report.lines.push("paused during the pass: no more starts")
+      return report
+    }
     const result = await deps.start(r.issue)
     report.lines.push(`#${r.issue}: ${result}`)
   }

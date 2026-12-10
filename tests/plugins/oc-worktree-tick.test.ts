@@ -665,6 +665,20 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.world.started).toEqual([74])
   })
 
+  it("stops retrying half-finished starts once paused mid-pass", async () => {
+    const h = harness({ records: [slice(90, { state: "building", dispatchPending: true }), slice(91, { state: "building", dispatchPending: true })] })
+    h.world.prs.set(90, undefined)
+    h.world.prs.set(91, undefined)
+    const deps = h.deps()
+    deps.start = async (n) => {
+      h.world.started.push(n)
+      h.world.paused = true // /autopilot pause lands while this start runs
+      return `recovered #${n}`
+    }
+    await runTick(deps)
+    expect(h.world.started).toEqual([90])
+  })
+
   it("retries a start that stopped before its worker was dispatched", async () => {
     const h = harness({ records: [slice(90, { state: "building", dispatchPending: true })] })
     h.world.prs.set(90, undefined)

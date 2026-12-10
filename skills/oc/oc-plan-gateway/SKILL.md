@@ -52,7 +52,7 @@ Then continue to vertical slicing in this later, post-approval turn. Do not crea
 
 Before slicing, load `planning-and-task-breakdown` and `oc-github` (already attached by `/plan`). Follow the planning workflow, with these OC output conventions replacing the generic file defaults:
 
-- The plan record is the approved spec, PRD, and linked GitHub slice issues. **Do not create `tasks/plan.md` or `tasks/todo.md`.**
+- The plan record is the approved spec, PRD, and linked GitHub slice issues. **Do not create `tasks/plan.md` or `tasks/todo.md`.** This replaces only where the tasks are recorded: each slice is one of the workflow's tasks, and its task structure, Task Sizing Guidelines, "when to break a task down further" and Verification checks (including "no task touches more than ~5 files") still apply to every slice.
 - Drafting is read-only: do not edit app files or create issues before the breakdown is approved. This does not prohibit the Define outputs above or the post-approval issue creation below.
 
 Each independently mergeable slice fits one fresh context and crosses every applicable layer in one PR. Skip layers and generated artifacts the repo does not have; never split behavior into tier-only PRs. Record dependencies; use expand/contract for schema changes; hide incomplete behavior behind a flag and plan its `flag-removal` slice.
@@ -60,13 +60,14 @@ Each independently mergeable slice fits one fresh context and crosses every appl
 For every slice provide:
 
 - title, implementation scope, and testable acceptance criteria;
+- the workflow's **Files likely touched** (regenerated files included) and **Estimated scope**; a Large slice is broken down before the breakdown is shown;
 - blockers and dependency order;
 - `area:<app>` for every logical component touched, plus applicable `area:db` / `area:infra`;
 - contract-change status, `risk:security` where applicable, and the flag plan;
 - a compact **Lifecycle workflows** declaration: additional contextual Addy workflows and reasons, with declared judgment triggers explicitly considered. Do not list the standard core or add a 25-item checklist;
 - **Deferred requirements** with a named target issue and target acceptance criterion for each activation/deployment prerequisite.
 
-1. Show the numbered breakdown and canonical SHA-256 digest in chat. Compute the digest from the displayed ordered lines (`number | title | blockers | labels`), not from a later edited summary.
+1. Show the numbered breakdown, each slice's estimated scope and file count, and the canonical SHA-256 digest in chat. Compute the digest from the displayed ordered lines (`number | title | blockers | labels`), not from a later edited summary; the scope estimates are not part of the digest.
 2. Post the approval-request record yourself on the PRD, agent-authored. Its **first line is exactly** `BREAKDOWN-APPROVAL-REQUEST: <sha256> @ <full spec commit SHA>`, followed by the canonical ordered lines in one fenced ```` ```text ```` block. The digest is the SHA-256 hex of those lines joined by `\n` (no trailing newline); `oc-plan-approval` recomputes it and refuses a mismatch. Never include the approval keyword in the request body. This record is never approval evidence. Then tell the user they can reply **approve** in chat.
 3. Start the read-only background **Gate watcher** on the PRD immediately after posting the request.
 4. When the watcher reports `GATE APPROVAL PRESENT`, or a `[oc-plan-approval]` note says the record was posted from chat, read the approval back before creating anything. It must be an owner-authored PRD comment containing the gate keyword, the matching digest, and the full spec commit SHA. The canonical record is:

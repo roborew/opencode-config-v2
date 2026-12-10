@@ -6,6 +6,10 @@
 Closes #{{slice_issue}}
 Part of #{{prd_issue}}
 
+{{size_line}}
+<!-- measured against main as oc-github "Opening the PR" describes:
+     Production: N lines / M files · Tests: N lines · Generated: N lines -->
+
 ## What changed
 
 {{what_changed}}

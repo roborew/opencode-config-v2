@@ -36,8 +36,8 @@ superseded or bot-authored one. Standalone maintenance slices are exempt from
 PRD approval but still need their complete issue.
 
 1. Fill `templates/slice.md` per slice: Parent PRD, What to build, Acceptance
-   criteria, Apps touched, Lifecycle workflows, Contract change, Flag plan,
-   Blocked by, Deferred requirements. The lifecycle section lists only
+   criteria, Files likely touched, Estimated scope, Apps touched, Lifecycle
+   workflows, Contract change, Flag plan, Blocked by, Deferred requirements. The lifecycle section lists only
    additional contextual workflows/reasons and explicitly considers declared
    judgment triggers. Every deferral names its target issue and target
    acceptance criterion.
@@ -56,9 +56,26 @@ PRD approval but still need their complete issue.
 ## Opening the PR
 
 Push the slice branch, then `gh pr create --body-file <filled pr.md>` with the
-branch's changes: `Closes #N`, `Part of #PRD`, what changed, contract change and
+branch's changes: `Closes #N`, `Part of #PRD`, the size line, what changed, contract change and
 any regenerated artifacts, red/green evidence, `sandbox_gate` result, review summary,
 flag state, and Deploy notes.
+
+The size line is measured, not estimated, so the owner can compare it with
+the issue's Estimated scope. Lines are added plus deleted; production excludes
+the repo's `test_globs`, its generated globs and docs. Measure it again and
+edit the PR body after any later push that changes the diff, such as a review
+fix. A repo with no generated globs reports `Generated: 0 lines` and skips that
+`sum`, which with no pathspec would count the whole diff:
+
+```sh
+git fetch origin main || exit 1
+sum() { out=$(git diff --numstat origin/main...HEAD -- "$@") || return 1
+  printf '%s\n' "$out" | awk 'NF {n+=$1+$2; f++} END {print n+0" lines / "f+0" files"}'; }
+sum . ':(exclude,glob)docs/**' ':(exclude,glob)**/*.md' \
+  ':(exclude,glob)<each test glob>' ':(exclude,glob)<each generated glob>'  # production
+sum ':(glob)<each test glob>'       # tests
+sum ':(glob)<each generated glob>'  # generated, only when the repo has some
+```
 
 ## Labels
 

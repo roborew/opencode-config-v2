@@ -67,12 +67,13 @@ async function setup() {
 }
 
 describe("/autopilot on and off", () => {
-  it("does nothing in a project that never turned it on", async () => {
+  it("does no slice work in a project that never turned it on; only the pipeline label pass reads GitHub", async () => {
     const { canonical, tick } = await setup()
     writeSlice(canonical, { issue: 5, title: "x", labels: [], branch: "slice/5-x", directory: "/nowhere", state: "building", createdAt: 1 } as any)
     const result = await tick("run")
-    expect(result.content).toMatch(/^off \(never turned on in this project\): nothing done/)
-    expect(mocks.execSync).not.toHaveBeenCalled()
+    expect(result.content).toMatch(/^off \(never turned on in this project\): no slice work done/)
+    const commands = mocks.execSync.mock.calls.map((c) => String(c[0]))
+    expect(commands.every((c) => /^gh repo view /.test(c))).toBe(true)
   })
 
   it("turns on from Build, records that session as the coordinator, and is off again after a restart", async () => {

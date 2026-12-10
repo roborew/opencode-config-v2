@@ -1,0 +1,228 @@
+import { describe, expect, it } from "vitest"
+import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
+import { claudeGate, parseClaudeComment, type PRComment, type PRSnapshot } from "../../plugins/oc-pr-monitor/lib"
+import { issueStatus, type SliceRecord } from "../../plugins/oc-worktree/lib"
+import { closedIssues, issueMoves, pipelinePass, planPipeline, type OpenPR, type PipelineDeps } from "../../plugins/oc-worktree/pipeline"
+import type { PRView } from "../../plugins/shared/pr-fetch"
+
+const REVIEWED = "4bef202000000000000000000000000000000000"
+const RETRIGGER = "aaaaaaa000000000000000000000000000000000"
+const HEAD = "ceb1b22000000000000000000000000000000000"
+const T0 = Date.parse("2026-12-10T17:00:00Z")
+const HOUR = 3_600_000
+const at = (hours: number) => new Date(T0 + hours * HOUR).toISOString()
+
+const config = parseReviewConfig(
+  ["---", "review:", "  reviewers:", "    claude:", "      kind: claude-contract", "      authors: [roborew]", "      timeout_hours: 3", "---", ""].join("\n"),
+  REVIEW_DEFAULTS,
+)
+const claude = config.claude!
+
+const body = (json: unknown, marker: string) => `### heading\n\n\`\`\`json\n${JSON.stringify(json)}\n\`\`\`\n\n<!-- ${marker} -->`
+const required = { id: "C1", severity: "required", title: "t", problem: "p", fix: "f", done_when: "d" }
+const review = (hours: number, sha = REVIEWED, verdict = "changes-needed"): PRComment => ({
+  author: "roborew",
+  createdAt: at(hours),
+  body: body({ schema: "claude-review/v1", kind: "review", pr: 171, reviewed_sha: sha, verdict, items: verdict === "clear" ? [] : [required] }, `claude-review v1 kind=review sha=${sha}`),
+})
+const response = (hours: number, head = REVIEWED): PRComment => ({
+  author: "roborew",
+  createdAt: at(hours),
+  body: body(
+    { schema: "claude-review/v1", kind: "response", review_sha: REVIEWED, head_sha: head, items: [{ id: "C1", status: "fixed", commits: [head] }] },
+    `claude-review v1 kind=response review_sha=${REVIEWED} head=${head}`,
+  ),
+})
+const verify = (hours: number, sha: string, result = "all-verified"): PRComment => ({
+  author: "roborew",
+  createdAt: at(hours),
+  body: body(
+    { schema: "claude-review/v1", kind: "verify", review_sha: REVIEWED, verified_sha: sha, result, items: [{ id: "C1", check: result === "all-verified" ? "verified" : "not-addressed" }] },
+    `claude-review v1 kind=verify review_sha=${REVIEWED} sha=${sha}`,
+  ),
+})
+
+const snap = (head: string, comments: PRComment[], extra: Partial<PRSnapshot> = {}): PRSnapshot => ({
+  threads: [],
+  checks: [{ name: "ci-ok", state: "pass" }],
+  state: "OPEN",
+  createdAt: at(0),
+  head,
+  comments,
+  labels: [],
+  ...extra,
+})
+const view = (head: string, comments: PRComment[], extra: Partial<PRView> = {}): PRView => ({
+  ...snap(head, comments),
+  number: 171,
+  url: "https://github.com/o/fatebox/pull/171",
+  headRefName: "slice/156-thing",
+  mergeable: "MERGEABLE",
+  complete: true,
+  ...extra,
+})
+const gate = (s: PRSnapshot, hours: number, memory = {}) => claudeGate({ snapshot: s, reviewer: claude, pr: 171, now: T0 + hours * HOUR, memory })
+
+// Fatebox #171: verified at 4bef202, then four more commits.
+const fatebox = [review(0.1), response(0.5), verify(2.5, REVIEWED)]
+
+describe("verify comments name the head they cover", () => {
+  it("reads verified_sha", () => {
+    expect(parseClaudeComment(verify(1, HEAD), ["roborew"], 171)).toMatchObject({ kind: "verify", verifiedSha: HEAD })
+  })
+  it("rejects a verified_sha that disagrees with the marker", () => {
+    const c = verify(1, HEAD)
+    expect(parseClaudeComment({ ...c, body: c.body.replace(`sha=${HEAD} -->`, `sha=${RETRIGGER} -->`) }, ["roborew"], 171)).toMatchObject({ kind: "invalid" })
+  })
+})
+
+describe("Claude gate: sign-off covers one head", () => {
+  it("a verification of the head goes to ready", () => {
+    expect(gate(snap(REVIEWED, fatebox), 3)).toMatchObject({ action: "ready" })
+  })
+
+  it("commits after the verification (an empty retrigger included) wait for a new verification", () => {
+    expect(gate(snap(RETRIGGER, fatebox), 3)).toMatchObject({ action: "wait", phase: "verify" })
+    expect(gate(snap(HEAD, fatebox), 3)).toMatchObject({ action: "wait", phase: "verify" })
+  })
+
+  it("a new verification of the moved head goes to ready again", () => {
+    expect(gate(snap(HEAD, [...fatebox, verify(4, HEAD)]), 4.1)).toMatchObject({ action: "ready" })
+  })
+
+  it("commits after a clear review wait for a verification", () => {
+    expect(gate(snap(REVIEWED, [review(1, REVIEWED, "clear")]), 2)).toEqual({ action: "ready" })
+    expect(gate(snap(HEAD, [review(1, REVIEWED, "clear")]), 2)).toMatchObject({ action: "wait", phase: "verify" })
+  })
+
+  it("a stage closed before the commits reopens (a record written before closedHead existed, too)", () => {
+    expect(gate(snap(HEAD, fatebox), 3, { closedAt: T0 + 2.5 * HOUR, closedHead: REVIEWED })).toMatchObject({ action: "wait", phase: "verify" })
+    expect(gate(snap(HEAD, fatebox), 3, { closedAt: T0 + 2.5 * HOUR })).toMatchObject({ action: "wait", phase: "verify" })
+  })
+
+  it("a timeout at the moved head holds for that head only", () => {
+    const timedOut = gate(snap(HEAD, fatebox), 7, { since: T0 + 3 * HOUR, phase: "verify", closedAt: T0 + 2.5 * HOUR })
+    expect(timedOut).toEqual({ action: "ready", note: "Claude verification not received within 3 h" })
+    const closed = { closedAt: T0 + 7 * HOUR, closedHead: HEAD, note: "Claude verification not received within 3 h" }
+    expect(gate(snap(HEAD, fatebox), 8, closed)).toEqual({ action: "ready", note: closed.note })
+    expect(gate(snap(RETRIGGER, fatebox), 8, closed)).toMatchObject({ action: "wait", phase: "verify" })
+  })
+
+  it("a verification that names no head is taken to cover the head, as before", () => {
+    const legacy = verify(2.5, REVIEWED)
+    const noSha = { ...legacy, body: legacy.body.replace(/"verified_sha":"[0-9a-f]+",/, "").replace(` sha=${REVIEWED} -->`, " -->") }
+    expect(gate(snap(HEAD, [review(0.1), response(0.5), noSha]), 3)).toMatchObject({ action: "ready" })
+  })
+})
+
+describe("planPipeline (PRs without a slice record)", () => {
+  const now = T0 + 3 * HOUR
+  it("Fatebox #171: verified behind head and no labels → status:claude-review", () => {
+    expect(planPipeline(view(HEAD, fatebox), config, now)).toMatchObject({ stage: "verify", add: ["status:claude-review"], remove: [] })
+  })
+  it("verified at head with no new commits: no label, the merge gate takes it", () => {
+    expect(planPipeline(view(REVIEWED, fatebox, { labels: ["status:claude-review"] }), config, now)).toMatchObject({ stage: "signed-off", add: [], remove: ["status:claude-review"] })
+  })
+  it("no Claude review yet → status:claude-review", () => {
+    expect(planPipeline(view(HEAD, []), config, now)).toMatchObject({ stage: "review", add: ["status:claude-review"] })
+  })
+  it("changes asked for and no response → status:changes-requested", () => {
+    expect(planPipeline(view(REVIEWED, [review(1)], { labels: ["status:claude-review"] }), config, now)).toMatchObject({
+      stage: "changes",
+      add: ["status:changes-requested"],
+      remove: ["status:claude-review"],
+    })
+  })
+  it("verified at head with open items → claude:needs-human", () => {
+    expect(planPipeline(view(REVIEWED, [review(0.1), response(0.5), verify(2.5, REVIEWED, "open-items")]), config, now)).toMatchObject({ stage: "open-items", add: ["claude:needs-human"] })
+  })
+  it("CI or threads pending: labels left alone", () => {
+    expect(planPipeline(view(HEAD, fatebox, { checks: [{ name: "ci-ok", state: "pending" }] }), config, now)).toMatchObject({ stage: "ci", add: [], remove: [] })
+  })
+  it("no Claude stage in the repo, or claude:skip: nothing", () => {
+    expect(planPipeline(view(HEAD, []), parseReviewConfig("", REVIEW_DEFAULTS), now).stage).toBe("skip")
+    expect(planPipeline(view(HEAD, [], { labels: ["claude:skip"] }), config, now).stage).toBe("skip")
+  })
+})
+
+describe("slice issues follow their PR", () => {
+  it("reads closing keywords and the slice branch", () => {
+    expect(closedIssues({ body: "Closes #156\nfixes: #3 and Resolves #9", headRefName: "slice/156-x" })).toEqual([156, 3, 9])
+  })
+  it("Fatebox #156: status:ready with an open PR → status:in-review", () => {
+    const read = (n: number) => (n === 156 ? { number: 156, state: "OPEN", labels: ["slice", "status:ready"] } : undefined)
+    expect(issueMoves({ body: "Closes #156", headRefName: "feature/x" }, read)).toEqual([{ issue: 156, remove: ["status:ready"] }])
+  })
+  it("leaves non-slice, closed, blocked and already in-review issues alone", () => {
+    const issues: Record<number, { state: string; labels: string[] }> = {
+      1: { state: "OPEN", labels: ["bug", "status:ready"] },
+      2: { state: "CLOSED", labels: ["slice", "status:ready"] },
+      3: { state: "OPEN", labels: ["slice", "status:blocked"] },
+      4: { state: "OPEN", labels: ["slice", "status:in-review"] },
+    }
+    const read = (n: number) => (issues[n] ? { number: n, ...issues[n] } : undefined)
+    expect(issueMoves({ body: "Closes #1 closes #2 closes #3 closes #4", headRefName: "x" }, read)).toEqual([])
+  })
+  it("a READY slice keeps its issue at status:in-review, not status:ready", () => {
+    expect(issueStatus("ready")).toBe("in-review")
+    expect(issueStatus("building")).toBe("in-progress")
+    expect(issueStatus("claude-review")).toBe("claude-review")
+  })
+})
+
+describe("pipelinePass", () => {
+  const listed = (number: number, extra: Partial<OpenPR> = {}): OpenPR => ({
+    number,
+    headRefName: `feature/${number}`,
+    isDraft: false,
+    labels: [],
+    author: "roborew",
+    bot: false,
+    body: "",
+    ...extra,
+  })
+  const run = async (prs: OpenPR[], records: Partial<SliceRecord>[] = []) => {
+    const calls: { target: string; number: number; add: string[]; remove: string[] }[] = []
+    const fetched: number[] = []
+    const deps: PipelineDeps = {
+      now: () => T0 + 3 * HOUR,
+      records: () => records as SliceRecord[],
+      openPRs: () => prs,
+      prView: async (n) => {
+        fetched.push(n)
+        return view(HEAD, fatebox, { number: n, labels: prs.find((p) => p.number === n)?.labels ?? [] })
+      },
+      projectReviewConfig: () => config,
+      issue: (n) => ({ number: n, state: "OPEN", labels: n === 156 ? ["slice", "status:ready"] : ["slice", "status:in-review"] }),
+      label: (target, number, add, remove) => {
+        calls.push({ target, number, add, remove })
+        return true
+      },
+    }
+    const lines = await pipelinePass(deps)
+    return { calls, fetched, lines }
+  }
+
+  it("labels an orphaned PR and moves the issue it closes", async () => {
+    const { calls, lines } = await run([listed(171, { body: "Closes #156" })])
+    expect(calls).toEqual([
+      { target: "issue", number: 156, add: ["status:in-review"], remove: ["status:ready"] },
+      { target: "pr", number: 171, add: ["status:claude-review"], remove: [] },
+    ])
+    expect(lines.join("\n")).toContain("PR #171 (no slice record): +status:claude-review")
+  })
+
+  it("skips drafts, bots and PRs a slice record owns", async () => {
+    const { calls, fetched } = await run(
+      [listed(1, { isDraft: true }), listed(2, { bot: true }), listed(3, { headRefName: "slice/3-x" })],
+      [{ issue: 3, branch: "slice/3-x" }],
+    )
+    expect(calls).toEqual([])
+    expect(fetched).toEqual([])
+  })
+
+  it("is idempotent: a PR already labelled is left alone", async () => {
+    const { calls } = await run([listed(171, { labels: ["status:claude-review"] })])
+    expect(calls).toEqual([])
+  })
+})

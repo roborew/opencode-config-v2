@@ -18,7 +18,7 @@ import {
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { casClaudeMemory, isClaimed, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { casClaudeMemory, isClaimed, issueStatus, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { feedbackKey } from "../oc-worktree/tick"
 import { readSlice, updateSlice } from "../shared/slice-store"
@@ -88,6 +88,7 @@ type WatchRecord = {
   claudeSince?: number
   claudePhase?: "review" | "verify"
   claudeClosedAt?: number
+  claudeClosedHead?: string
   claudeNote?: string
   claudeWokenFor?: string
   claudeWakePending?: string
@@ -258,7 +259,7 @@ export default Plugin.define({
     const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"]) =>
       updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
         if (!current) return current
-        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
+        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, closedHead: watch.claudeClosedHead, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
         return { ...current, claude: casClaudeMemory(current.claude, observed, next) }
       })
 
@@ -398,7 +399,7 @@ export default Plugin.define({
           if (state === "claude-review") current.claudeStage = true
           current.state = state
           current.prURL = watch.prURL ?? current.prURL
-          current.pendingLabel = state === "building" ? "in-progress" : state
+          current.pendingLabel = issueStatus(state)
           record = current
           applied = true
           return current
@@ -648,6 +649,7 @@ export default Plugin.define({
         watch.claudeSince = shared.since ?? watch.claudeSince
         watch.claudePhase = shared.phase ?? watch.claudePhase
         watch.claudeClosedAt = shared.closedAt ?? watch.claudeClosedAt
+        watch.claudeClosedHead = shared.closedHead ?? watch.claudeClosedHead
         watch.claudeNote = shared.note ?? watch.claudeNote
         watch.claudeWokenFor = shared.wokenFor ?? watch.claudeWokenFor
         claude = claudeGate({
@@ -655,11 +657,11 @@ export default Plugin.define({
           reviewer: config.claude,
           pr: watch.pr,
           now,
-          memory: { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor },
+          memory: { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, closedHead: watch.claudeClosedHead, note: watch.claudeNote, wokenFor: watch.claudeWokenFor },
           log: (message) => console.warn(`[oc-pr-monitor] PR #${watch.pr}: ${message}`),
         })
         if (claude.reopened) {
-          watch.claudeClosedAt = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
+          watch.claudeClosedAt = watch.claudeClosedHead = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
           shareClaude(watch, sharedClaude)
         }
       }
@@ -687,7 +689,7 @@ export default Plugin.define({
         setPRLabel(watch, true)
         resetReady(watch, observed)
         if (wasReady) {
-          await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview asked for another Claude review.`)
+          await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: it is back with Claude (new commits after Claude's sign-off, or claude:rereview).`)
         }
         await save(watch)
         return
@@ -714,6 +716,7 @@ export default Plugin.define({
       if (baseReady && (!claude || claude.action === "ready")) {
         if (claude?.action === "ready") {
           watch.claudeClosedAt ??= now
+          watch.claudeClosedHead = snapshot.head ?? watch.claudeClosedHead
           watch.claudeNote = claude.note
           watch.claudeSince = undefined
           shareClaude(watch, sharedClaude)
@@ -984,8 +987,8 @@ export default Plugin.define({
           const previous = liveWatches.get(input.slice)
           const stored = (await ctx.storage.get(watchKey(input.slice))) as WatchRecord | undefined
           if (stored?.pr === input.pr) {
-            const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled } = stored
-            Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled })
+            const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled } = stored
+            Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled })
             const { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead } = stored
             Object.assign(watch, { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead })
           }

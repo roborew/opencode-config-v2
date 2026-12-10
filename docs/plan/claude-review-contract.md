@@ -15,12 +15,16 @@ opencode opens PR
   → worker fixes or declines each item, pushes, posts ONE response comment
   → ci-ok green again → label status:claude-review
   → Claude: verification pass only         (comment kind=verify; no new review)
-  → monitor sets status:ready (human), whatever the verify result
+  → monitor hands the PR to the human, whatever the verify result
+  → new commits after Claude's sign-off (any, even an empty retrigger)
+       → label status:claude-review again
+       → Claude: verification of the new head (comment kind=verify, sha=<new head>)
   → human reviews, tests and merges
 ```
 
 Rules:
-- Claude does one full review per PR and at most one verification. It never re-reviews because of new commits. The only way to get a second full review is the human adding the label `claude:rereview`.
+- Claude does one full review per PR. It never re-reviews because of new commits. The only way to get a second full review is the human adding the label `claude:rereview`.
+- **A sign-off covers one head.** Claude's sign-off is the newest verification of the newest review (its `sha=`), or a `clear` review (its `sha=`). When the PR head moves past that SHA, the monitor and the slice tick put `status:claude-review` back. Claude then posts another verification (same `review_sha`, `sha=` the new head) that checks only the commits since the last signed-off SHA: did they regress a verified item, or add something that would have been `required`? The merge gate only acts on a PR whose head is covered.
 - PRs labelled `claude:skip` (e.g. Dependabot, docs-only) go straight from CodeRabbit-READY to `status:ready`.
 - If no Claude review arrives within 3 hours of `status:claude-review` being set, the monitor goes to `status:ready` anyway and says so in its READY comment, so a missed or failed Claude run never blocks the human.
 - Items with severity `human` are never acted on by opencode; they are for the owner (merge order, spec contradictions, product decisions).
@@ -185,4 +189,21 @@ One comment after the worker has handled every `required` and `recommended` item
 - `check` is one of `verified`, `not-addressed`, `regressed`, `decline-accepted` or `decline-disputed`. The two `decline-` values apply to both declined and deferred items.
 - `result` is one of `all-verified` or `open-items`. With `open-items`, the human part names each open item.
 
+- The `sha=` attribute (and `verified_sha` in the JSON, which must match it) is required: it is how the merge gate and the monitor know which head is covered.
+- A head-drift verification after a `clear` review uses that review's SHA as `review_sha` and lists no items unless the new commits need one.
+
 Whatever the result, the PR goes to the human next. Verification never starts another fix loop on its own.
+
+## Labels nobody owns
+
+The slice tick runs a label pass every 10 minutes, autopilot on or off, over open non-draft PRs that no slice record owns (bots and `claude:skip` excluded). From the comments and head alone it sets:
+
+| Where the PR is | Label |
+|---|---|
+| threads open, `ci-ok` not green, thread reviewers pending | unchanged |
+| no review yet; or a response with no verification; or head past the sign-off | `status:claude-review` |
+| changes-needed and no valid response | `status:changes-requested` |
+| sign-off covers the head | none (the merge gate's turn) |
+| verified at head with open items | `claude:needs-human` |
+
+The issues it closes (closing keywords, or the `slice/<n>-` branch) that are slices still at `status:ready` or `status:in-progress` move to `status:in-review`.

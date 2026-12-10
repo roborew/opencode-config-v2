@@ -145,7 +145,9 @@ calls:
    (`status:conflict`, a merge of `origin/main`, never a rebase) and CI or
    threads the in-session monitor missed to the slice's worker, resuming its
    session or starting a new one on the same worktree;
-3. announces READY (CI green, threads resolved, Claude stage passed);
+3. announces READY (CI green, threads resolved, Claude stage passed at the
+   current head: commits after Claude's sign-off send it back to
+   `status:claude-review`);
 4. starts `status:ready` issues into free slots (`maxParallel`, default 4),
    `priority:high` first, skipping unmerged "Blocked by" dependencies;
 5. comments on a slice that has not moved for `stuckHours` (default 3).
@@ -156,6 +158,14 @@ again whenever the OpenCode server restarts or is rebuilt, so a restart never
 starts work on its own. Turning it on records that Build session as the
 coordinator the tick reports to; with no coordinator recorded (or its session
 deleted) the tick reconciles but starts nothing.
+
+**The pipeline label pass runs even when the autopilot is off.** Every tick
+looks at open non-draft PRs that no slice record owns and sets the review
+label their Claude comments call for (`status:claude-review`,
+`status:changes-requested`, `claude:needs-human`, or none when Claude's
+sign-off covers the head), and moves the slice issue they close to
+`status:in-review`. It only changes labels: no worker is woken and nothing is
+started (ADR 0022).
 
 **Is it running?** In the project's main checkout, run `/autopilot` (or
 `/autopilot status`). It shows whether the project is on or off, when the last

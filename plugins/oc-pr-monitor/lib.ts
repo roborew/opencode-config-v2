@@ -219,14 +219,15 @@ type CommentBase = { key: string; createdAt: string; reviewSha: string }
 export type ClaudeReview = CommentBase & { kind: "review"; verdict: "clear" | "changes-needed"; items: ClaudeItem[] }
 export type ClaudeAnswer = { id: string; status: "fixed" | "declined" | "deferred"; commits?: unknown; issue?: unknown; reason?: unknown }
 export type ClaudeResponse = CommentBase & { kind: "response"; items: ClaudeAnswer[] }
-export type ClaudeVerify = CommentBase & { kind: "verify"; result: "all-verified" | "open-items"; openItems: number }
+/** `verifiedSha`: the head this verification covers (marker `sha=`, JSON `verified_sha`), when it names one. */
+export type ClaudeVerify = CommentBase & { kind: "verify"; result: "all-verified" | "open-items"; openItems: number; verifiedSha?: string }
 export type InvalidComment = { kind: "invalid"; of: "review" | "response" | "verify"; createdAt: string; reason: string }
 export type ClaudeComment = ClaudeReview | ClaudeResponse | ClaudeVerify | InvalidComment
 
 const MARKER = /^<!-- claude-review v1 kind=(review|response|verify)((?: [a-z_]+=\S+)*) -->$/
 
 /** Contract SHAs may be abbreviated in places; compare by prefix. */
-const sameSha = (a: unknown, b: unknown): boolean => {
+export const sameSha = (a: unknown, b: unknown): boolean => {
   const x = String(a ?? "").toLowerCase()
   const y = String(b ?? "").toLowerCase()
   return x.length >= 7 && y.length >= 7 && (x.startsWith(y) || y.startsWith(x))
@@ -285,7 +286,9 @@ export function parseClaudeComment(comment: PRComment, authors: string[], pr: nu
   if (json.result !== "all-verified" && json.result !== "open-items") return invalid("unknown result")
   const openItems = items.filter((i) => ["not-addressed", "regressed", "decline-disputed"].includes(i.check)).length
   if (json.result === "all-verified" && openItems > 0) return invalid("all-verified with open items")
-  return { ...base, kind, reviewSha: json.review_sha, result: json.result, openItems }
+  const verified = json.verified_sha ?? attributes.sha
+  if (json.verified_sha !== undefined && attributes.sha !== undefined && !sameSha(json.verified_sha, attributes.sha)) return invalid("verified_sha does not match the marker")
+  return { ...base, kind, reviewSha: json.review_sha, result: json.result, openItems, ...(verified ? { verifiedSha: String(verified) } : {}) }
 }
 
 /** Where a response falls short of the contract for the review it answers. */
@@ -312,8 +315,10 @@ export type ClaudeMemory = {
   /** when status:claude-review was set, and what was being waited for */
   since?: number
   phase?: ClaudePhase
-  /** when the stage let the PR go to the human; only claude:rereview reopens it */
+  /** when the stage let the PR go to the human; claude:rereview, or new commits after Claude's sign-off, reopen it */
   closedAt?: number
+  /** the PR head when the stage closed: a close that Claude's sign-off does not cover (a timeout) holds for this head only */
+  closedHead?: string
   /** the note that READY carried */
   note?: string
   /** key of the last wake sent to the worker */
@@ -338,24 +343,30 @@ export function claudeGate(input: {
 }): ClaudeDecision {
   const { snapshot, reviewer, pr, now, memory, log } = input
   const labels = snapshot.labels ?? []
+  const head = snapshot.head
   const rereviewAt = labels.includes("claude:rereview")
     ? Math.max(0, ...(snapshot.labelEvents ?? []).filter((e) => e.name === "claude:rereview").map((e) => time(e.createdAt)))
     : 0
   const reopened = memory.closedAt !== undefined && rereviewAt > memory.closedAt
-  if (memory.closedAt !== undefined && !reopened) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
-  const state = reopened ? { reopened } : {}
-  if (labels.includes("claude:skip")) return { ...state, action: "ready" }
-
   const parsed = (snapshot.comments ?? [])
     .map((c) => parseClaudeComment(c, reviewer.authors, pr))
     .filter((c): c is ClaudeComment => c !== undefined)
-  for (const c of parsed) if (c.kind === "invalid") log?.(`ignoring an invalid Claude comment — ${c.reason}`)
   const newest = <T extends ClaudeComment["kind"]>(kind: T, match: (c: Extract<ClaudeComment, { kind: T }>) => boolean) =>
     parsed
       .filter((c): c is Extract<ClaudeComment, { kind: T }> => c.kind === kind)
       .filter(match)
       .sort((a: any, b: any) => time(a.createdAt) - time(b.createdAt))
       .at(-1)
+  // Claude's sign-off covers one head. Commits after it (even an empty
+  // retrigger) leave the merge gate nothing it may act on, so the stage
+  // reopens for a verification of the new head.
+  const covered = signedOffSha(parsed, rereviewAt)
+  const drifted = Boolean(head && covered && !sameSha(head, covered))
+  const heldHere = !drifted || (memory.closedHead !== undefined && sameSha(memory.closedHead, head))
+  if (memory.closedAt !== undefined && !reopened && heldHere) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
+  const state = reopened ? { reopened } : {}
+  if (labels.includes("claude:skip")) return { ...state, action: "ready" }
+  for (const c of parsed) if (c.kind === "invalid") log?.(`ignoring an invalid Claude comment — ${c.reason}`)
 
   const since = reopened || memory.since === undefined ? undefined : Math.max(memory.since, rereviewAt)
   const waitFor = (phase: ClaudePhase): ClaudeDecision => {
@@ -367,12 +378,13 @@ export function claudeGate(input: {
 
   const review = newest("review", (c) => time(c.createdAt) >= rereviewAt)
   if (!review) return waitFor("review")
-  if (review.verdict === "clear") return { ...state, action: "ready" }
+  if (review.verdict === "clear") return drifted ? waitFor("verify") : { ...state, action: "ready" }
 
   // Only answers newer than this review count: a re-review may reuse its SHA.
   const answers = (c: CommentBase) => time(c.createdAt) >= time(review.createdAt) && sameSha(c.reviewSha, review.reviewSha)
   const verify = newest("verify", answers)
   if (verify) {
+    if (drifted && verify.verifiedSha) return waitFor("verify")
     const summary =
       verify.result === "all-verified" ? "all verified" : `${verify.openItems} items open, see comment`
     return { ...state, action: "ready", note: `Claude verification: ${summary}` }
@@ -389,6 +401,23 @@ export function claudeGate(input: {
   const woken = memory.wokenFor === key || memory.wokenFor === correction
   if (woken && !reopened) return { ...state, action: "hold" }
   return { ...state, action: "wake", review, key, ...(problems.length ? { problems } : {}) }
+}
+
+/**
+ * The head Claude last signed off: a verification of the newest review (its
+ * verified sha), or a clear review (its reviewed sha). Undefined when there
+ * is no sign-off yet, or the sign-off names no head (then it is taken to cover
+ * whatever head there is, as before).
+ */
+export function signedOffSha(parsed: ClaudeComment[], since = 0): string | undefined {
+  const sorted = parsed.filter((c) => c.kind !== "invalid" && time(c.createdAt) >= since).sort((a, b) => time(a.createdAt) - time(b.createdAt))
+  const review = sorted.filter((c): c is ClaudeReview => c.kind === "review").at(-1)
+  if (!review) return undefined
+  const verify = sorted
+    .filter((c): c is ClaudeVerify => c.kind === "verify" && time(c.createdAt) >= time(review.createdAt) && sameSha(c.reviewSha, review.reviewSha))
+    .at(-1)
+  if (verify) return verify.verifiedSha
+  return review.verdict === "clear" ? review.reviewSha : undefined
 }
 
 /** The wake text carrying the Claude items the worker must act on. */

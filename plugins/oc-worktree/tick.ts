@@ -11,6 +11,7 @@ import {
   type ClaudeReview,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
+import { pipelinePass, type PipelineDeps } from "./pipeline"
 import { isClaimed, parseBlockers, sameClaudeMemory, type FollowUp, type IssueInfo, type SliceRecord } from "./lib"
 
 /**
@@ -19,7 +20,8 @@ import { isClaimed, parseBlockers, sameClaudeMemory, type FollowUp, type IssueIn
  *
  *   1. merge-watch and teardown of merged or closed slice PRs
  *   2. reconcile each open slice PR: conflicts, missed CI and threads, the
- *      Claude stage, READY
+ *      Claude stage, READY; then label the open PRs no slice record owns
+ *      (pipeline.ts, ADR 0022)
  *   3. dispatch ready issues into free slots
  *   4. heartbeat: note slices that stopped moving
  *
@@ -103,6 +105,8 @@ export interface TickDeps {
   /** why new starts are not allowed right now (no coordinator to report to), or undefined */
   dispatchBlocked?(): Promise<string | undefined> | string | undefined
   log(message: string): void
+  /** the pipeline label pass over open PRs without a slice record (pipeline.ts) */
+  pipeline?: PipelineDeps
 }
 
 /** A merge summary that could not be posted yet; kept outside the slice record, which teardown removes. */
@@ -284,7 +288,7 @@ export function decide(input: {
       decisions.push({ kind: "wait", why: "the worker's answer to the Claude review" })
       return { decisions, claude: memory }
     }
-    memory = { ...memory, since: undefined, closedAt: memory.closedAt ?? now, note: gate.note ?? memory.note }
+    memory = { ...memory, since: undefined, closedAt: memory.closedAt ?? now, closedHead: pr.head ?? memory.closedHead, note: gate.note ?? memory.note }
     if (gate.note) notes.push(gate.note)
   }
   const remove = [LABELS.claudeReview, LABELS.changesRequested].filter(has)
@@ -446,6 +450,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
     report.lines.push("paused during the pass: nothing started")
     return report
   }
+
+  // Open PRs no slice record owns still need a review-stage label (ADR 0022).
+  if (deps.pipeline) report.lines.push(...(await pipelinePass(deps.pipeline)))
 
   // Starts that stopped half-way (the worker session or its /build never got
   // going) are retried here: they already hold their slot and their worktree.

@@ -145,7 +145,9 @@ calls:
    (`status:conflict`, a merge of `origin/main`, never a rebase) and CI or
    threads the in-session monitor missed to the slice's worker, resuming its
    session or starting a new one on the same worktree;
-3. announces READY (CI green, threads resolved, Claude stage passed);
+3. announces READY (CI green, threads resolved, Claude stage passed at the
+   current head: commits after Claude's sign-off send it back to
+   `status:claude-review`);
 4. starts `status:ready` issues into free slots (`maxParallel`, default 4),
    `priority:high` first, skipping unmerged "Blocked by" dependencies;
 5. comments on a slice that has not moved for `stuckHours` (default 3).
@@ -156,6 +158,15 @@ again whenever the OpenCode server restarts or is rebuilt, so a restart never
 starts work on its own. Turning it on records that Build session as the
 coordinator the tick reports to; with no coordinator recorded (or its session
 deleted) the tick reconciles but starts nothing.
+
+**Every open PR always has one stage label** (ADR 0023): `status:in-review`
+(CI and bot reviews), `status:conflict`, `status:claude-review`,
+`status:changes-requested`, `status:merge-gate` (Claude signed off; the merge
+gate decides at :34) or `claude:needs-human` (the owner acts). The tick sets
+it every 10 minutes, even when the autopilot is off, for slice PRs and
+others alike, and moves the slice issue an unrecorded PR closes to
+`status:in-review`. It only changes labels: no worker is woken and nothing is
+started. It never decides merge-or-owner: the merge gate does.
 
 **Is it running?** In the project's main checkout, run `/autopilot` (or
 `/autopilot status`). It shows whether the project is on or off, when the last

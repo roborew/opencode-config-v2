@@ -844,3 +844,93 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.world.started).toContain(90)
   })
 })
+
+describe("head drift after Claude's sign-off (ADR 0022)", () => {
+  const LATER = "c0ffee0000000000000000000000000000000000"
+  const verifyAt = (at: number, sha: string) => contract(
+    { schema: "claude-review/v1", kind: "verify", review_sha: HEAD, verified_sha: sha, result: "all-verified", items: [{ id: "C1", check: "verified" }] },
+    `claude-review v1 kind=verify review_sha=${HEAD} sha=${sha}`,
+    at,
+  )
+  const signedOff = [review(T0 + MINUTE), response(T0 + 2 * MINUTE), verifyAt(T0 + 3 * MINUTE, NEXT)]
+
+  it("sends a READY slice back to Claude when commits land after the verification, and withdraws READY", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ head: NEXT, comments: signedOff }))
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    h.world.prs.set(73, prView({ head: LATER, comments: signedOff }))
+    await h.tick()
+    expect(h.record()!.state).toBe("claude-review")
+    expect(h.labelled(LABELS.claudeReview, "add").filter((l) => l.target === "pr").length).toBeGreaterThan(0)
+    expect(h.world.notices.at(-1)).toContain("no longer READY")
+    h.world.prs.set(73, prView({ head: LATER, comments: [...signedOff, verifyAt(T0 + HOUR, LATER)], labels: [LABELS.claudeReview] }))
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    expect(h.world.notices.filter((n) => n.includes("is READY"))).toHaveLength(2)
+  })
+
+  it("moves the issue of a slice that went READY before this change from status:ready to status:in-review, once", async () => {
+    const h = harness({ config: parseReviewConfig("", REVIEW_DEFAULTS), records: [slice(73, { state: "ready" })] })
+    await h.tick()
+    await h.tick()
+    expect(h.world.labels.filter((l) => l.target === "issue" && l.remove.includes("status:ready"))).toEqual([
+      { target: "issue", number: 73, add: ["status:in-review"], remove: ["status:ready"] },
+    ])
+    expect(h.record()!.readyLabelFixed).toBe(true)
+  })
+})
+
+describe("stage labels on slice PRs (ADR 0023)", () => {
+  const prLabels = (h: ReturnType<typeof harness>) => h.world.labels.filter((l) => l.target === "pr")
+  const signedOff = [review(T0 + MINUTE), response(T0 + 2 * MINUTE), verify(T0 + 3 * MINUTE)]
+
+  it("CI running → status:in-review on the PR only", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "pending" }] }))
+    await h.tick()
+    expect(prLabels(h)).toContainEqual({ target: "pr", number: 77, add: ["status:in-review"], remove: [] })
+    expect(h.world.labels.filter((l) => l.target === "issue" && l.add.includes("status:in-review"))).toEqual([])
+  })
+
+  it("Claude signed off this version → status:merge-gate replaces status:claude-review", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ head: NEXT, comments: signedOff, labels: [LABELS.claudeReview] }))
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    expect(prLabels(h)).toContainEqual({ target: "pr", number: 77, add: ["status:merge-gate"], remove: [LABELS.claudeReview] })
+  })
+
+  it("a Claude review that times out → claude:needs-human", async () => {
+    const h = harness()
+    await h.tick()
+    expect(h.record()!.state).toBe("claude-review")
+    h.world.now += 4 * HOUR
+    h.world.prs.set(73, prView({ labels: [LABELS.claudeReview] }))
+    await h.tick()
+    expect(prLabels(h).some((l) => l.add.includes("claude:needs-human"))).toBe(true)
+  })
+})
+
+describe("stage labels: CodeRabbit review of PR 31", () => {
+  it("a blocked slice's PR still gets its stage label, and nothing else happens", async () => {
+    const h = harness({ records: [slice(73, { state: "blocked" })] })
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "pending" }] }))
+    await h.tick()
+    expect(h.world.labels).toContainEqual({ target: "pr", number: 77, add: ["status:in-review"], remove: [] })
+    expect(h.world.prompts).toEqual([])
+  })
+  it("a failed stage swap never leaves the PR without its old label", async () => {
+    const h = harness()
+    const signedOff = [review(T0 + MINUTE), response(T0 + 2 * MINUTE), verify(T0 + 3 * MINUTE)]
+    h.world.prs.set(73, prView({ head: NEXT, comments: signedOff, labels: [LABELS.claudeReview] }))
+    const deps = h.deps()
+    const label = deps.label
+    deps.label = (target, number, add, remove) => {
+      if (target === "pr" && add.includes("status:merge-gate")) return false
+      return label(target, number, add, remove)
+    }
+    await runTick(deps)
+    expect(h.world.labels.filter((l) => l.target === "pr" && l.remove.includes(LABELS.claudeReview))).toEqual([])
+  })
+})

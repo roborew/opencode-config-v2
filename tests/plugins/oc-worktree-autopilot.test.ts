@@ -1,12 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 
-const mocks = vi.hoisted(() => ({ execSync: vi.fn() }))
+const mocks = vi.hoisted(() => ({ execSync: vi.fn(), execFile: vi.fn() }))
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>()
-  return { ...actual, execSync: mocks.execSync }
+  return { ...actual, execSync: mocks.execSync, execFile: mocks.execFile }
 })
 
 import worktreePlugin from "../../plugins/oc-worktree/index"
@@ -63,16 +63,52 @@ async function setup() {
   }
   await worktreePlugin.setup(ctx as any)
   const tick = (action: string, sessionID = "build-1") => tools.get("tick").execute({ action }, { sessionID })
-  return { canonical, tick }
+  return { canonical, tick, ctx }
 }
 
 describe("/autopilot on and off", () => {
-  it("does nothing in a project that never turned it on", async () => {
+  it("does no slice work in a project that never turned it on; only the pipeline label pass reads GitHub", async () => {
     const { canonical, tick } = await setup()
     writeSlice(canonical, { issue: 5, title: "x", labels: [], branch: "slice/5-x", directory: "/nowhere", state: "building", createdAt: 1 } as any)
     const result = await tick("run")
-    expect(result.content).toMatch(/^off \(never turned on in this project\): nothing done/)
-    expect(mocks.execSync).not.toHaveBeenCalled()
+    expect(result.content).toMatch(/^off \(never turned on in this project\): no slice work done/)
+    const commands = mocks.execSync.mock.calls.map((c) => String(c[0]))
+    expect(commands.every((c) => /^gh repo view /.test(c))).toBe(true)
+  })
+
+  it("with the autopilot off, still labels an orphaned PR, and wakes or starts nothing", async () => {
+    const { canonical, tick, ctx } = await setup()
+    writeFileSync(join(canonical, "AGENTS.md"), "---\nreview:\n  reviewers:\n    claude:\n      kind: claude-contract\n      authors: [roborew]\n      timeout_hours: 3\n---\n")
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.startsWith("gh repo view")) return Buffer.from("https://github.com/o/fatebox\n")
+      if (command.startsWith("gh pr list --state open")) {
+        return Buffer.from(JSON.stringify([{ number: 171, headRefName: "feature/x", isDraft: false, labels: [], author: { login: "roborew", is_bot: false }, body: "Closes #156" }]))
+      }
+      if (command.startsWith("gh issue view 156")) return Buffer.from(JSON.stringify({ state: "OPEN", labels: [{ name: "slice" }, { name: "status:ready" }] }))
+      return Buffer.from("")
+    })
+    const graphql = {
+      data: {
+        viewer: { login: "roborew" },
+        repository: {
+          pullRequest: {
+            number: 171, url: "u", state: "OPEN", mergeable: "MERGEABLE", headRefName: "feature/x", headRefOid: "ceb1b22000000000000000000000000000000000",
+            createdAt: new Date().toISOString(),
+            reviews: { nodes: [] }, comments: { pageInfo: { hasPreviousPage: false }, nodes: [] }, labels: { nodes: [] }, labelEvents: { nodes: [] },
+            reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+            statusCheckRollup: { state: "SUCCESS", contexts: { pageInfo: { hasNextPage: false }, nodes: [{ name: "ci-ok", conclusion: "SUCCESS" }] } },
+          },
+        },
+      },
+    }
+    mocks.execFile.mockImplementation((_file: string, _args: string[], _opts: any, callback: any) => callback(null, Buffer.from(JSON.stringify(graphql)), Buffer.from("")))
+    const result = await tick("run")
+    expect(result.content).toMatch(/^off \(never turned on in this project\): no slice work done/)
+    expect(result.content).toContain("PR #171 (no slice record): +status:claude-review")
+    const commands = mocks.execSync.mock.calls.map((c) => String(c[0]))
+    expect(commands.some((c) => c.startsWith("gh pr edit 171") && c.includes("--add-label") && c.includes("status:claude-review"))).toBe(true)
+    expect(commands.some((c) => c.startsWith("gh issue edit 156") && c.includes("status:in-review") && c.includes("--remove-label") && c.includes("status:ready"))).toBe(true)
+    expect(ctx.session.prompt).not.toHaveBeenCalled()
   })
 
   it("turns on from Build, records that session as the coordinator, and is off again after a restart", async () => {

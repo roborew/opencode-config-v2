@@ -14,6 +14,7 @@ import {
   removalGuard,
   slugify,
   statusRemovals,
+  issueStatus,
   holdsSlotFromRecord,
   readNativeBlockers,
   NATIVE_PAGE_SIZE,
@@ -38,6 +39,7 @@ import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionP
 import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { fetchPRView } from "../shared/pr-fetch"
+import { pipelinePass, type PipelineDeps } from "./pipeline"
 import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
 import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
 
@@ -164,7 +166,7 @@ export default Plugin.define({
         if (latest.state === "blocked" && state !== "blocked" && !resume) return latest
         Object.assign(latest, patch)
         latest.state = state
-        latest.pendingLabel = state === "building" ? "in-progress" : state
+        latest.pendingLabel = issueStatus(state)
         current = latest
         applied = true
         return latest
@@ -784,13 +786,7 @@ export default Plugin.define({
               // label, leave it to slice_status instead of replacing it.
               const effective = saved ?? claimed
               if (!effective.pendingLabel) {
-                const label = effective.state === "ready"
-                  ? "ready"
-                  : effective.state === "in-review" || effective.state === "claude-review"
-                    ? effective.state
-                    : effective.state === "building"
-                      ? "in-progress"
-                      : "blocked"
+                const label = issueStatus(effective.state)
                 ensureLabel(canonical, `status:${label}`)
                 const removals = statusRemovals(label, effective)
                 const labelUpdate = gh(canonical, `issue edit ${input.issue} --add-label status:${label}${removals}`)
@@ -1565,8 +1561,10 @@ export default Plugin.define({
     }
     const ensureNewLabel = (label: string) => {
       const spec = LABEL_SPECS[label]
-      // Fails harmlessly when the label already exists (as ensureClaudeLabel does).
-      gh(canonical, `label create ${shellQuote(label)}${spec ? ` --color ${spec.color} --description ${shellQuote(spec.description)}` : ""}`)
+      // A stage label is created, or brought up to date, with its colour and
+      // plain-English description (--force updates an existing one). Other
+      // labels: fails harmlessly when the label already exists.
+      gh(canonical, `label create ${shellQuote(label)}${spec ? ` --color ${spec.color} --description ${shellQuote(spec.description)} --force` : ""}`)
     }
 
     const sessionAlive = async (sessionID: string): Promise<boolean> => {
@@ -1756,7 +1754,70 @@ export default Plugin.define({
         return undefined
       },
       log: (message) => console.log(`[oc-worktree] tick: ${message}`),
+      pipeline: pipelineDeps(slug),
     })
+
+    /** What the pipeline label pass reads and writes (pipeline.ts, ADR 0022). */
+    const pipelineDeps = (slug: { owner: string; name: string }): PipelineDeps => ({
+      now: () => Date.now(),
+      records: () => listSlices<SliceRecord>(canonical),
+      openPRs: () => {
+        const res = gh(canonical, "pr list --state open --limit 200 --json number,headRefName,isDraft,labels,author,body")
+        if (res.code !== 0) return "error"
+        try {
+          return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
+            number: Number(raw.number),
+            headRefName: String(raw.headRefName ?? ""),
+            isDraft: raw.isDraft === true,
+            labels: (raw.labels ?? []).map((l: any) => (typeof l === "string" ? l : l.name)),
+            author: String(raw.author?.login ?? ""),
+            bot: raw.author?.is_bot === true || /\[bot\]$|^app\//.test(String(raw.author?.login ?? "")),
+            body: String(raw.body ?? ""),
+          }))
+        } catch {
+          return "error"
+        }
+      },
+      prView: (number) => fetchPRView(slug.owner, slug.name, number, canonical),
+      projectReviewConfig: () => parseReviewConfig(readFrontMatter(canonical), REVIEW_DEFAULTS),
+      issue: (number) => {
+        const res = gh(canonical, `issue view ${number} --json number,state,labels`)
+        if (res.code !== 0) return undefined
+        try {
+          const raw = JSON.parse(res.out)
+          return { number, state: String(raw.state ?? ""), labels: (raw.labels ?? []).map((l: any) => (typeof l === "string" ? l : l.name)) }
+        } catch {
+          return undefined
+        }
+      },
+      comment: (number, body) => gh(canonical, `pr comment ${number} --body ${shellQuote(body)}`).code === 0,
+      label: (target, number, add, remove) => {
+        for (const label of add) ensureNewLabel(label)
+        const flags = [...add.map((l) => `--add-label ${shellQuote(l)}`), ...remove.map((l) => `--remove-label ${shellQuote(l)}`)].join(" ")
+        if (!flags) return true
+        return gh(canonical, `${target} edit ${number} ${flags}`).code === 0
+      },
+    })
+
+    /**
+     * The pipeline label pass alone, for ticks that do nothing else (the
+     * autopilot is off, or there are no slices): labels only, no worker is
+     * woken and nothing is started, so a PR never drops out of review.
+     */
+    const pipelineOnly = async (): Promise<string> => {
+      const release = tryTickLock(canonical)
+      if (!release) return "pipeline labels: another tick is running"
+      try {
+        const slug = repoSlug()
+        if (!slug) return "pipeline labels skipped: could not read this checkout's GitHub repository"
+        const lines = await pipelinePass(pipelineDeps(slug), { includeOwned: true })
+        return lines.length ? `pipeline labels: ${lines.join("; ")}` : ""
+      } catch (error: any) {
+        return `pipeline labels failed: ${error?.message ?? error}`
+      } finally {
+        release()
+      }
+    }
 
     /** This server process's start time: an autopilot turned on before it is off. */
     const serverStart = () => Date.now() - process.uptime() * 1000
@@ -1789,8 +1850,10 @@ export default Plugin.define({
       }
       const off = autopilotOff(state, serverStart())
       if (off) {
-        updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: off } }))
-        return `${off}: nothing done (run /autopilot on from Build in the main checkout to start)`
+        const labels = await pipelineOnly()
+        const outcome = labels ? `${off}; ${labels}` : off
+        updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: outcome.slice(0, 2000) } }))
+        return `${off}: no slice work done (run /autopilot on from Build in the main checkout to start)${labels ? `; ${labels}` : ""}`
       }
       if (!listSlices<SliceRecord>(canonical).length && !(state.owed ?? []).length) {
         const ready = gh(canonical, "issue list --state open --label status:ready --limit 1 --json number -q length")
@@ -1809,8 +1872,10 @@ export default Plugin.define({
           return outcome
         }
         if (!/^[1-9]/.test(blocked.out.trim())) {
-          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: "idle: no slices and nothing ready or blocked" } }))
-          return "idle: no slices and nothing ready or blocked"
+          const labels = await pipelineOnly()
+          const outcome = `idle: no slices and nothing ready or blocked${labels ? `; ${labels}` : ""}`
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: outcome.slice(0, 2000) } }))
+          return outcome
         }
       }
       const release = tryTickLock(canonical)

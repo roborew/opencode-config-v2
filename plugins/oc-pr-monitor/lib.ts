@@ -37,7 +37,7 @@ export type CheckSnapshot = {
   state: string // pass | fail | pending | skipping | cancelled | neutral
 }
 
-export type PRComment = { author: string; createdAt: string; body: string }
+export type PRComment = { author: string; createdAt: string; body: string; /** last edit (CodeRabbit edits its summary comment in place) */ updatedAt?: string }
 
 export type PRSnapshot = {
   threads: ThreadSnapshot[]
@@ -50,7 +50,7 @@ export type PRSnapshot = {
   head?: string
   viewer?: string
   createdAt?: string
-  reviews?: { author: string; state: string }[]
+  reviews?: { author: string; state: string; submittedAt?: string }[]
   comments?: PRComment[]
   labels?: string[]
   labelEvents?: { name: string; createdAt: string }[]
@@ -149,8 +149,8 @@ export function parsePRGraphql(json: any): PRSnapshot {
     viewer: json?.data?.viewer?.login ? String(json.data.viewer.login) : undefined,
     createdAt: pr?.createdAt ? String(pr.createdAt) : undefined,
     commentCursor: pr?.comments?.pageInfo?.hasPreviousPage ? String(pr.comments.pageInfo.startCursor ?? "") || undefined : undefined,
-    reviews: nodes(pr?.reviews).map((r) => ({ author: login(r.author), state: String(r.state ?? "") })),
-    comments: nodes(pr?.comments).map((c) => ({ author: login(c.author), createdAt: String(c.createdAt ?? ""), body: String(c.body ?? "") })),
+    reviews: nodes(pr?.reviews).map((r) => ({ author: login(r.author), state: String(r.state ?? ""), ...(r.submittedAt ? { submittedAt: String(r.submittedAt) } : {}) })),
+    comments: nodes(pr?.comments).map((c) => ({ author: login(c.author), createdAt: String(c.createdAt ?? ""), body: String(c.body ?? ""), ...(c.updatedAt ? { updatedAt: String(c.updatedAt) } : {}) })),
     labels: nodes(pr?.labels).map((l) => String(l.name)),
     labelEvents: nodes(pr?.labelEvents)
       .filter((e) => e.label?.name)
@@ -174,13 +174,55 @@ export type ThreadGate = {
   waiting: string[]
   /** reviewers that have submitted a PR review, now or earlier */
   reviewed: string[]
-  /** reviewers due their one request comment */
-  requests: ThreadsReviewer[]
+  /** reviewers due a request comment; `key` names the request (once per key) */
+  requests: (ThreadsReviewer & { key: string })[]
   /** reviewers given up on */
   notes: string[]
+  /** reviewers whose bot said it is rate-limited, and when it can review again */
+  limited: { name: string; until: number }[]
 }
 
-/** Reviewed means a submitted PR review by an allowed author, on any head. */
+const LIMIT_NOTICE = /review limit reached|rate limited by coderabbit|rate limit exceeded/i
+
+/** Minutes until the bot can review again, from its notice ("available in 1 hour and 20 minutes"). */
+export function limitMinutes(body: string): number | undefined {
+  const m = body.match(/available in\s+(?:(\d+)\s*hours?)?\s*(?:and\s*)?(?:(\d+)\s*minutes?)?/i)
+  if (!m || (m[1] === undefined && m[2] === undefined)) return undefined
+  return Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)
+}
+
+/**
+ * A reviewer's rate-limit notice that is newer than its last review: the
+ * review it owes is held back, not refused (ADR 0023). Its time is the
+ * notice's last edit, since CodeRabbit edits its summary comment in place.
+ */
+export function limitNotice(snapshot: PRSnapshot, reviewer: ThreadsReviewer): { at: number; until: number } | undefined {
+  const allowed = byAuthor(reviewer.authors)
+  const notice = (snapshot.comments ?? [])
+    .filter((c) => allowed(c.author) && LIMIT_NOTICE.test(c.body))
+    .map((c) => ({ at: time(c.updatedAt ?? c.createdAt), body: c.body }))
+    .sort((x, y) => x.at - y.at)
+    .at(-1)
+  if (!notice) return undefined
+  const lastReview = Math.max(0, ...(snapshot.reviews ?? []).filter((r) => allowed(r.author) && r.state.toUpperCase() !== "PENDING").map((r) => time(r.submittedAt)))
+  if (lastReview >= notice.at) return undefined
+  return { at: notice.at, until: notice.at + (limitMinutes(notice.body) ?? 60) * 60_000 }
+}
+
+/** Whether a request comment for this reviewer was posted after `since`. */
+function requestedSince(snapshot: PRSnapshot, reviewer: ThreadsReviewer, since: number): boolean {
+  const text = reviewer.request?.trim()
+  if (!text) return false
+  return (snapshot.comments ?? []).some((c) => c.body.trim().startsWith(text) && time(c.createdAt) > since)
+}
+
+/**
+ * Reviewed means a submitted PR review by an allowed author, on any head,
+ * unless the reviewer has since said it is rate-limited: then the review it
+ * owes is waited for. A rate-limited reviewer is asked again once the time it
+ * gave has passed (once per notice), and given up on `rateLimitMaxHours`
+ * after the PR opened or its last review.
+ */
 export function threadGate(
   snapshot: PRSnapshot,
   reviewers: ThreadsReviewer[],
@@ -188,17 +230,32 @@ export function threadGate(
   openedAt: number,
   alreadyReviewed: string[] = [],
 ): ThreadGate {
-  const gate: ThreadGate = { waiting: [], reviewed: [], requests: [], notes: [] }
+  const gate: ThreadGate = { waiting: [], reviewed: [], requests: [], notes: [], limited: [] }
   const submitted = (snapshot.reviews ?? []).filter((r) => r.state.toUpperCase() !== "PENDING")
   for (const reviewer of reviewers) {
     const allowed = byAuthor(reviewer.authors)
-    if (alreadyReviewed.includes(reviewer.name) || submitted.some((r) => allowed(r.author))) {
+    const limit = limitNotice(snapshot, reviewer)
+    if (limit) {
+      const lastReview = Math.max(openedAt, ...submitted.filter((r) => allowed(r.author)).map((r) => time(r.submittedAt)))
+      const asked = requestedSince(snapshot, reviewer, limit.at)
+      if (now - lastReview >= (reviewer.rateLimitMaxHours ?? 6) * HOUR) {
+        gate.notes.push(`${reviewer.name} stayed rate-limited for ${reviewer.rateLimitMaxHours ?? 6} h`)
+      } else if (now >= limit.until + reviewer.timeoutHours * HOUR) {
+        gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h of its rate limit lifting`)
+      } else {
+        gate.waiting.push(reviewer.name)
+        gate.limited.push({ name: reviewer.name, until: limit.until })
+        if (reviewer.request && now >= limit.until && !asked) gate.requests.push({ ...reviewer, key: `${reviewer.name}@${limit.at}` })
+      }
+    } else if (alreadyReviewed.includes(reviewer.name) || submitted.some((r) => allowed(r.author))) {
       gate.reviewed.push(reviewer.name)
     } else if (now - openedAt >= reviewer.timeoutHours * HOUR) {
       gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h`)
     } else {
       gate.waiting.push(reviewer.name)
-      if (reviewer.request && now - openedAt >= reviewer.requestAfterMinutes * 60_000) gate.requests.push(reviewer)
+      if (reviewer.request && now - openedAt >= reviewer.requestAfterMinutes * 60_000 && !requestedSince(snapshot, reviewer, openedAt - 1)) {
+        gate.requests.push({ ...reviewer, key: reviewer.name })
+      }
     }
   }
   return gate
@@ -219,14 +276,15 @@ type CommentBase = { key: string; createdAt: string; reviewSha: string }
 export type ClaudeReview = CommentBase & { kind: "review"; verdict: "clear" | "changes-needed"; items: ClaudeItem[] }
 export type ClaudeAnswer = { id: string; status: "fixed" | "declined" | "deferred"; commits?: unknown; issue?: unknown; reason?: unknown }
 export type ClaudeResponse = CommentBase & { kind: "response"; items: ClaudeAnswer[] }
-export type ClaudeVerify = CommentBase & { kind: "verify"; result: "all-verified" | "open-items"; openItems: number }
+/** `verifiedSha`: the head this verification covers (marker `sha=`, JSON `verified_sha`), when it names one. */
+export type ClaudeVerify = CommentBase & { kind: "verify"; result: "all-verified" | "open-items"; openItems: number; verifiedSha?: string }
 export type InvalidComment = { kind: "invalid"; of: "review" | "response" | "verify"; createdAt: string; reason: string }
 export type ClaudeComment = ClaudeReview | ClaudeResponse | ClaudeVerify | InvalidComment
 
 const MARKER = /^<!-- claude-review v1 kind=(review|response|verify)((?: [a-z_]+=\S+)*) -->$/
 
 /** Contract SHAs may be abbreviated in places; compare by prefix. */
-const sameSha = (a: unknown, b: unknown): boolean => {
+export const sameSha = (a: unknown, b: unknown): boolean => {
   const x = String(a ?? "").toLowerCase()
   const y = String(b ?? "").toLowerCase()
   return x.length >= 7 && y.length >= 7 && (x.startsWith(y) || y.startsWith(x))
@@ -285,7 +343,9 @@ export function parseClaudeComment(comment: PRComment, authors: string[], pr: nu
   if (json.result !== "all-verified" && json.result !== "open-items") return invalid("unknown result")
   const openItems = items.filter((i) => ["not-addressed", "regressed", "decline-disputed"].includes(i.check)).length
   if (json.result === "all-verified" && openItems > 0) return invalid("all-verified with open items")
-  return { ...base, kind, reviewSha: json.review_sha, result: json.result, openItems }
+  const verified = json.verified_sha ?? attributes.sha
+  if (json.verified_sha !== undefined && attributes.sha !== undefined && !sameSha(json.verified_sha, attributes.sha)) return invalid("verified_sha does not match the marker")
+  return { ...base, kind, reviewSha: json.review_sha, result: json.result, openItems, ...(verified ? { verifiedSha: String(verified) } : {}) }
 }
 
 /** Where a response falls short of the contract for the review it answers. */
@@ -312,8 +372,10 @@ export type ClaudeMemory = {
   /** when status:claude-review was set, and what was being waited for */
   since?: number
   phase?: ClaudePhase
-  /** when the stage let the PR go to the human; only claude:rereview reopens it */
+  /** when the stage let the PR go to the human; claude:rereview, or new commits after Claude's sign-off, reopen it */
   closedAt?: number
+  /** the PR head when the stage closed: a close that Claude's sign-off does not cover (a timeout) holds for this head only */
+  closedHead?: string
   /** the note that READY carried */
   note?: string
   /** key of the last wake sent to the worker */
@@ -338,24 +400,31 @@ export function claudeGate(input: {
 }): ClaudeDecision {
   const { snapshot, reviewer, pr, now, memory, log } = input
   const labels = snapshot.labels ?? []
-  const rereviewAt = labels.includes("claude:rereview")
-    ? Math.max(0, ...(snapshot.labelEvents ?? []).filter((e) => e.name === "claude:rereview").map((e) => time(e.createdAt)))
-    : 0
+  const head = snapshot.head
+  const rereviewAt = rereviewTime(snapshot)
   const reopened = memory.closedAt !== undefined && rereviewAt > memory.closedAt
-  if (memory.closedAt !== undefined && !reopened) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
-  const state = reopened ? { reopened } : {}
-  if (labels.includes("claude:skip")) return { ...state, action: "ready" }
-
   const parsed = (snapshot.comments ?? [])
     .map((c) => parseClaudeComment(c, reviewer.authors, pr))
     .filter((c): c is ClaudeComment => c !== undefined)
-  for (const c of parsed) if (c.kind === "invalid") log?.(`ignoring an invalid Claude comment — ${c.reason}`)
   const newest = <T extends ClaudeComment["kind"]>(kind: T, match: (c: Extract<ClaudeComment, { kind: T }>) => boolean) =>
     parsed
       .filter((c): c is Extract<ClaudeComment, { kind: T }> => c.kind === kind)
       .filter(match)
       .sort((a: any, b: any) => time(a.createdAt) - time(b.createdAt))
       .at(-1)
+  // Claude's sign-off covers one head. Commits after it (even an empty
+  // retrigger) leave the merge gate nothing it may act on, so the stage
+  // reopens for a verification of the new head.
+  const covered = signedOffSha(parsed, rereviewAt)
+  const drifted = Boolean(head && covered && !sameSha(head, covered))
+  // A close holds for the head it was made at. One recorded before closedHead
+  // existed holds only when there is no sign-off to read (a timeout): with a
+  // sign-off the result is read again, so its note is never a stale one.
+  const heldHere = !head || (memory.closedHead !== undefined ? sameSha(memory.closedHead, head) : covered === undefined)
+  if (memory.closedAt !== undefined && !reopened && heldHere) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
+  const state = reopened ? { reopened } : {}
+  if (labels.includes("claude:skip")) return { ...state, action: "ready" }
+  for (const c of parsed) if (c.kind === "invalid") log?.(`ignoring an invalid Claude comment — ${c.reason}`)
 
   const since = reopened || memory.since === undefined ? undefined : Math.max(memory.since, rereviewAt)
   const waitFor = (phase: ClaudePhase): ClaudeDecision => {
@@ -367,16 +436,17 @@ export function claudeGate(input: {
 
   const review = newest("review", (c) => time(c.createdAt) >= rereviewAt)
   if (!review) return waitFor("review")
-  if (review.verdict === "clear") return { ...state, action: "ready" }
-
   // Only answers newer than this review count: a re-review may reuse its SHA.
   const answers = (c: CommentBase) => time(c.createdAt) >= time(review.createdAt) && sameSha(c.reviewSha, review.reviewSha)
+  // A verification answers a clear review too (head drift after it).
   const verify = newest("verify", answers)
   if (verify) {
+    if (drifted && verify.verifiedSha) return waitFor("verify")
     const summary =
       verify.result === "all-verified" ? "all verified" : `${verify.openItems} items open, see comment`
     return { ...state, action: "ready", note: `Claude verification: ${summary}` }
   }
+  if (review.verdict === "clear") return drifted ? waitFor("verify") : { ...state, action: "ready" }
   const answered = newest("response", answers)
   const broken = newest("invalid", (c) => c.of === "response" && time(c.createdAt) >= time(review.createdAt))
   const latestIsBroken = broken && (!answered || time(broken.createdAt) > time(answered.createdAt))
@@ -389,6 +459,36 @@ export function claudeGate(input: {
   const woken = memory.wokenFor === key || memory.wokenFor === correction
   if (woken && !reopened) return { ...state, action: "hold" }
   return { ...state, action: "wake", review, key, ...(problems.length ? { problems } : {}) }
+}
+
+/**
+ * The head Claude last signed off: a verification of the newest review (its
+ * verified sha), or a clear review (its reviewed sha). Undefined when there
+ * is no sign-off yet, or the sign-off names no head (then it is taken to cover
+ * whatever head there is, as before).
+ */
+export function signedOffSha(parsed: ClaudeComment[], since = 0): string | undefined {
+  const { review, verify } = currentClaudeRound(parsed, since)
+  if (!review) return undefined
+  if (verify) return verify.verifiedSha
+  return review.verdict === "clear" ? review.reviewSha : undefined
+}
+
+/** The newest review since `since` (a claude:rereview), and the newest verification answering it. */
+export function currentClaudeRound(parsed: ClaudeComment[], since = 0): { review?: ClaudeReview; verify?: ClaudeVerify } {
+  const sorted = parsed.filter((c) => c.kind !== "invalid" && time(c.createdAt) >= since).sort((a, b) => time(a.createdAt) - time(b.createdAt))
+  const review = sorted.filter((c): c is ClaudeReview => c.kind === "review").at(-1)
+  if (!review) return {}
+  const verify = sorted
+    .filter((c): c is ClaudeVerify => c.kind === "verify" && time(c.createdAt) >= time(review.createdAt) && sameSha(c.reviewSha, review.reviewSha))
+    .at(-1)
+  return { review, verify }
+}
+
+/** When claude:rereview was last added, if it is on the PR; 0 otherwise. */
+export function rereviewTime(snapshot: PRSnapshot): number {
+  if (!(snapshot.labels ?? []).includes("claude:rereview")) return 0
+  return Math.max(0, ...(snapshot.labelEvents ?? []).filter((e) => e.name === "claude:rereview").map((e) => time(e.createdAt)))
 }
 
 /** The wake text carrying the Claude items the worker must act on. */

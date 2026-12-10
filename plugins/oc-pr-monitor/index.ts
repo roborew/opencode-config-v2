@@ -18,7 +18,7 @@ import {
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { casClaudeMemory, isClaimed, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { casClaudeMemory, isClaimed, issueStatus, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { feedbackKey } from "../oc-worktree/tick"
 import { readSlice, updateSlice } from "../shared/slice-store"
@@ -88,10 +88,13 @@ type WatchRecord = {
   claudeSince?: number
   claudePhase?: "review" | "verify"
   claudeClosedAt?: number
+  claudeClosedHead?: string
   claudeNote?: string
   claudeWokenFor?: string
   claudeWakePending?: string
   prLabelled?: boolean
+  /** the PR labels the latest poll read */
+  seenLabels?: string[]
   gateStatus?: string
   /** the canonical checkout of the project this watch belongs to */
   canonical?: string
@@ -109,8 +112,8 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
       state
       headRefOid
       createdAt
-      reviews(last:100){nodes{state author{__typename login}}}
-      comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
+      reviews(last:100){nodes{state submittedAt author{__typename login}}}
+      comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt updatedAt body author{__typename login}}}
       labels(first:50){nodes{name}}
       labelEvents:timelineItems(itemTypes:[LABELED_EVENT],last:50){nodes{... on LabeledEvent{createdAt label{name}}}}
       reviewThreads(first:100){nodes{id isResolved comments(last:1){nodes{body}}}}
@@ -123,7 +126,7 @@ const COMMENTS_QUERY = `
 query($owner:String!,$name:String!,$number:Int!,$before:String!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      comments(last:100,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
+      comments(last:100,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt updatedAt body author{__typename login}}}
     }
   }
 }`
@@ -247,10 +250,16 @@ export default Plugin.define({
 
     /** Mirror the waiting state on the PR itself, where the reviewer looks. */
     const setPRLabel = (watch: WatchRecord, on: boolean) => {
-      if (on === Boolean(watch.prLabelled)) return
+      // The labels this poll read are the truth; the cache only stands in
+      // when there was no read (the tick may have changed the label since).
+      const has = watch.seenLabels ? watch.seenLabels.includes(CLAUDE_LABEL) : Boolean(watch.prLabelled)
+      if (on === has) return
       if (on) ensureClaudeLabel(watch)
       const update = gh(`pr edit ${watch.pr} --${on ? "add" : "remove"}-label ${CLAUDE_LABEL}`, watch.repoDir)
-      if (update.code === 0) watch.prLabelled = on
+      if (update.code === 0) {
+        watch.prLabelled = on
+        if (watch.seenLabels) watch.seenLabels = on ? [...watch.seenLabels, CLAUDE_LABEL] : watch.seenLabels.filter((l) => l !== CLAUDE_LABEL)
+      }
       else console.error(`[oc-pr-monitor] PR #${watch.pr}: could not ${on ? "add" : "remove"} ${CLAUDE_LABEL}; will retry`)
     }
 
@@ -258,20 +267,22 @@ export default Plugin.define({
     const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"]) =>
       updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
         if (!current) return current
-        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
+        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, closedHead: watch.claudeClosedHead, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
         return { ...current, claude: casClaudeMemory(current.claude, observed, next) }
       })
 
+    // The label stays: the slice tick swaps it for the next stage label in
+    // one edit (ADR 0023), so the PR is never left without one.
     const leaveClaudeWait = (watch: WatchRecord) => {
       watch.claudeSince = undefined
-      setPRLabel(watch, false)
     }
 
     /** Post a reviewer's request comment, once per PR. */
-    const postRequest = async (watch: WatchRecord, reviewer: ThreadsReviewer) => {
-      if (watch.requested?.includes(reviewer.name)) return
+    /** Once per key: the reviewer's name for the first ask, name@notice after a rate limit. */
+    const postRequest = async (watch: WatchRecord, reviewer: ThreadsReviewer & { key: string }) => {
+      if (watch.requested?.includes(reviewer.key)) return
       // Recorded first, so a restart mid-post cannot repeat it.
-      watch.requested = [...(watch.requested ?? []), reviewer.name]
+      watch.requested = [...(watch.requested ?? []), reviewer.key]
       await save(watch)
       try {
         // An argument vector: the text comes from the repo and must not reach a shell.
@@ -279,7 +290,7 @@ export default Plugin.define({
       } catch (e: any) {
         console.error(`[oc-pr-monitor] could not request a ${reviewer.name} review on PR #${watch.pr}: ${e?.message ?? e}`)
         // Retry only when gh itself reported failure; a timeout may have posted.
-        if (typeof e?.code === "number") watch.requested = watch.requested.filter((n) => n !== reviewer.name)
+        if (typeof e?.code === "number") watch.requested = watch.requested.filter((n) => n !== reviewer.key)
       }
     }
 
@@ -398,7 +409,7 @@ export default Plugin.define({
           if (state === "claude-review") current.claudeStage = true
           current.state = state
           current.prURL = watch.prURL ?? current.prURL
-          current.pendingLabel = state === "building" ? "in-progress" : state
+          current.pendingLabel = issueStatus(state)
           record = current
           applied = true
           return current
@@ -557,6 +568,7 @@ export default Plugin.define({
       if (!isCurrent(watch)) return
       if (!fetched) return
       const snapshot = fetched.snapshot
+      watch.seenLabels = snapshot.labels
       if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") setPRLabel(watch, false)
       if (snapshot.state === "MERGED") {
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
@@ -643,23 +655,29 @@ export default Plugin.define({
       if (baseReady && config.claude) {
         // One Claude memory per slice, shared with the slice tick (ADR 0021):
         // the record's wins, so a stage the tick closed stays closed here too.
-        const shared = fresh.claude ?? {}
+        // A field the record has cleared (say, the tick closed a wait and
+        // dropped its deadline) stays cleared: an old deadline must not time
+        // out the next wait at once.
         sharedClaude = fresh.claude
-        watch.claudeSince = shared.since ?? watch.claudeSince
-        watch.claudePhase = shared.phase ?? watch.claudePhase
-        watch.claudeClosedAt = shared.closedAt ?? watch.claudeClosedAt
-        watch.claudeNote = shared.note ?? watch.claudeNote
-        watch.claudeWokenFor = shared.wokenFor ?? watch.claudeWokenFor
+        if (fresh.claude) {
+          const shared = fresh.claude
+          watch.claudeSince = shared.since
+          watch.claudePhase = shared.phase
+          watch.claudeClosedAt = shared.closedAt
+          watch.claudeClosedHead = shared.closedHead
+          watch.claudeNote = shared.note
+          watch.claudeWokenFor = shared.wokenFor
+        }
         claude = claudeGate({
           snapshot,
           reviewer: config.claude,
           pr: watch.pr,
           now,
-          memory: { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor },
+          memory: { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, closedHead: watch.claudeClosedHead, note: watch.claudeNote, wokenFor: watch.claudeWokenFor },
           log: (message) => console.warn(`[oc-pr-monitor] PR #${watch.pr}: ${message}`),
         })
         if (claude.reopened) {
-          watch.claudeClosedAt = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
+          watch.claudeClosedAt = watch.claudeClosedHead = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
           shareClaude(watch, sharedClaude)
         }
       }
@@ -687,7 +705,7 @@ export default Plugin.define({
         setPRLabel(watch, true)
         resetReady(watch, observed)
         if (wasReady) {
-          await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: claude:rereview asked for another Claude review.`)
+          await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: it is back with Claude (new commits after Claude's sign-off, or claude:rereview).`)
         }
         await save(watch)
         return
@@ -714,6 +732,7 @@ export default Plugin.define({
       if (baseReady && (!claude || claude.action === "ready")) {
         if (claude?.action === "ready") {
           watch.claudeClosedAt ??= now
+          watch.claudeClosedHead = snapshot.head ?? watch.claudeClosedHead
           watch.claudeNote = claude.note
           watch.claudeSince = undefined
           shareClaude(watch, sharedClaude)
@@ -984,8 +1003,8 @@ export default Plugin.define({
           const previous = liveWatches.get(input.slice)
           const stored = (await ctx.storage.get(watchKey(input.slice))) as WatchRecord | undefined
           if (stored?.pr === input.pr) {
-            const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled } = stored
-            Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeNote, claudeWokenFor, prLabelled })
+            const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled } = stored
+            Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled })
             const { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead } = stored
             Object.assign(watch, { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead })
           }

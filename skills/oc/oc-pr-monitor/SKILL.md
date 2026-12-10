@@ -87,10 +87,12 @@ items only) or `deferred` (needs `issue` and `reason`).
   Claude reviewer, resolved threads and a green `ci-ok` lead to
   `status:claude-review`: go idle and wait. Claude reviews once; after your
   response it verifies once, and the PR goes to the human whatever the result.
-  `claude:skip` bypasses the stage and only `claude:rereview` restarts it.
+  `claude:skip` bypasses the stage and only `claude:rereview` asks for a new
+  full review. Commits pushed after Claude's sign-off (even an empty one) put
+  `status:claude-review` back for a verification of the new head.
 - READY means every review thread is resolved, `ci-ok` passed and any declared
   gates are through: the monitor
-  sets `status:ready`, posts a short PR comment and notifies both the worker and
+  moves the slice to READY (its issue stays `status:in-review`), posts a short PR comment and notifies both the worker and
   central build session. It keeps watching for late feedback until merge.
 - READY is announced once per PR head. Calling `prmon_watch` again or restarting
   the server does not repeat it. A new head, or a PR that stops being ready and

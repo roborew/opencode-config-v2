@@ -11,6 +11,7 @@ import {
   type ClaudeReview,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
+import { STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
 import { isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
@@ -19,7 +20,8 @@ import { isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClau
  *
  *   1. merge-watch and teardown of merged or closed slice PRs
  *   2. reconcile each open slice PR: conflicts, missed CI and threads, the
- *      Claude stage, READY
+ *      Claude stage, READY; then label the open PRs no slice record owns
+ *      (pipeline.ts, ADR 0022)
  *   3. unblock: status:blocked slices whose blockers are all closed or merged
  *      go back to status:ready (the label is a cache of the dependency graph)
  *   4. dispatch ready issues into free slots
@@ -38,9 +40,8 @@ export const LABELS = {
 } as const
 
 export const LABEL_SPECS: Record<string, { color: string; description: string }> = {
-  [LABELS.claudeReview]: { color: "5319e7", description: "Waiting for the Claude review or verification." },
-  [LABELS.changesRequested]: { color: "d93f0b", description: "The worker is answering a Claude review." },
-  [LABELS.conflict]: { color: "b60205", description: "The PR conflicts with main; the worker is merging main in." },
+  ...STAGE_LABEL_SPECS,
+  [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review." },
 }
 
 export type TickOptions = {
@@ -111,6 +112,8 @@ export interface TickDeps {
   /** why new starts are not allowed right now (no coordinator to report to), or undefined */
   dispatchBlocked?(): Promise<string | undefined> | string | undefined
   log(message: string): void
+  /** the pipeline label pass over open PRs without a slice record (pipeline.ts) */
+  pipeline?: PipelineDeps
 }
 
 /** A merge summary that could not be posted yet; kept outside the slice record, which teardown removes. */
@@ -211,8 +214,10 @@ export type Decision =
   | { kind: "terminal"; state: "MERGED" | "CLOSED" }
   | { kind: "dispatch"; followUp: Omit<FollowUp, "claimedAt">; text: string; seed: string; overlays: { add: string[]; remove: string[] } }
   | { kind: "ready"; notes: string[] }
-  | { kind: "labels"; add: string[]; remove: string[]; state?: SliceRecord["state"] }
+  | { kind: "labels"; add: string[]; remove: string[]; state?: SliceRecord["state"]; /** the PR's stage label only: not mirrored on the issue */ prOnly?: boolean }
   | { kind: "wait"; why: string }
+  /** ask a thread reviewer for its review (the monitor is down, or its rate limit has lifted) */
+  | { kind: "request"; key: string; body: string }
 
 /**
  * What one open slice PR needs, from GitHub alone. The Claude stage uses the
@@ -231,6 +236,10 @@ export function decide(input: {
   const overlays = new Set(record.overlays ?? [])
   const prLabels = new Set(pr.labels ?? [])
   const has = (label: string) => overlays.has(label) || prLabels.has(label)
+  // The PR's stage label (ADR 0023), from the same reading as the steps
+  // below: every open PR carries exactly one, whatever else is decided.
+  const stage = planPipeline(pr, input.config, now, record.claude ?? {})
+  if (pr.complete && (stage.add.length || stage.remove.length)) decisions.push({ kind: "labels", add: stage.add, remove: stage.remove, prOnly: true })
 
   // 1. Conflicts with main. UNKNOWN means GitHub is still computing: wait.
   if (pr.mergeable === "CONFLICTING") {
@@ -271,8 +280,12 @@ export function decide(input: {
 
   // 3. The human hand-off: threads, ci-ok, thread reviewers, then Claude.
   const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || record.createdAt)
+  // A reviewer due a request (its rate limit has lifted) is asked here when no
+  // live monitor will ask; the request is read back from the comments, so it
+  // is posted once.
+  if (!input.monitorAlive) for (const r of reviewers.requests) if (r.request) decisions.push({ kind: "request", key: r.key, body: r.request })
   if (!isReady(pr) || reviewers.waiting.length) {
-    const why = reviewers.waiting.length ? `a review from ${reviewers.waiting.join(", ")}` : "CI and review threads"
+    const why = reviewers.waiting.length ? `a review from ${waitingText(reviewers)}` : "CI and review threads"
     decisions.push({ kind: "wait", why })
     return { decisions }
   }
@@ -304,7 +317,7 @@ export function decide(input: {
       decisions.push({ kind: "wait", why: "the worker's answer to the Claude review" })
       return { decisions, claude: memory }
     }
-    memory = { ...memory, since: undefined, closedAt: memory.closedAt ?? now, note: gate.note ?? memory.note }
+    memory = { ...memory, since: undefined, closedAt: memory.closedAt ?? now, closedHead: pr.head ?? memory.closedHead, note: gate.note ?? memory.note }
     if (gate.note) notes.push(gate.note)
   }
   const remove = [LABELS.claudeReview, LABELS.changesRequested].filter(has)
@@ -408,6 +421,11 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         continue
       }
       if (pr.head && record.prHead !== pr.head) deps.update(record.issue, (r) => (r ? { ...r, prHead: pr.head } : r))
+      // Slices that went READY before READY kept its issue at status:in-review
+      // (ADR 0022) still say status:ready there: move them once.
+      if (record.state === "ready" && !record.readyLabelFixed && !record.pendingLabel) {
+        if (deps.label("issue", record.issue, ["status:in-review"], ["status:ready"])) deps.update(record.issue, (r) => (r ? { ...r, readyLabelFixed: true } : r))
+      }
       // A monitor that polls but cannot reach its worker (the session was
       // deleted) is no use: the tick then delivers, on a new session if needed.
       // The same goes for a monitor still prompting a session the tick replaced.
@@ -432,23 +450,34 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         continue
       }
       const fresh = () => deps.records().find((r) => r.issue === record.issue)
+      // READY may be left for another state below (back to Claude after new
+      // commits): the withdrawal is owed either way.
+      const wasReady = fresh()?.state === "ready"
       let why = "nothing"
       for (const decision of decisions) {
         const current = fresh()
-        if (!current || current.state === "blocked") break
+        if (!current) break
+        if (current.state === "blocked") {
+          // A blocked slice's PR still shows its stage; nothing else is done.
+          if (decision.kind === "labels" && decision.prOnly) applyOverlays(deps, current, pr, decision.add, decision.remove, true)
+          if (decision.kind === "labels" && decision.prOnly) continue
+          break
+        }
         if (decision.kind === "labels") {
-          applyOverlays(deps, current, pr, decision.add, decision.remove)
+          applyOverlays(deps, current, pr, decision.add, decision.remove, decision.prOnly)
           if (decision.state && current.state !== decision.state && current.state !== "building") await deps.setState(current, decision.state)
         } else if (decision.kind === "dispatch") {
           await dispatch(deps, current, pr, decision, maxRounds, report)
         } else if (decision.kind === "ready") {
           await announceReady(deps, current, pr, decision.notes, report)
+        } else if (decision.kind === "request") {
+          if (deps.comment("pr", pr.number, decision.body)) report.lines.push(`#${current.issue}: asked for a review again (${decision.key})`)
         } else if (decision.kind === "wait") {
           why = decision.why
         }
       }
       const after = fresh()
-      if (after && after.state === "ready" && !decisions.some((d) => d.kind === "ready")) await withdrawReady(deps, after, pr, why)
+      if (after && (after.state === "ready" || wasReady) && !decisions.some((d) => d.kind === "ready")) await withdrawReady(deps, after, pr, why)
       const latest = fresh()
       if (latest) {
         const waiting = waitingFor(latest, decisions) || why
@@ -466,6 +495,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
     report.lines.push("paused during the pass: nothing started")
     return report
   }
+
+  // Open PRs no slice record owns still need a review-stage label (ADR 0022).
+  if (deps.pipeline) report.lines.push(...(await pipelinePass(deps.pipeline)))
 
   // Starts that stopped half-way (the worker session or its /build never got
   // going) are retried here: they already hold their slot and their worktree.
@@ -530,11 +562,23 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
  * `overlays` remember what the issue was given. A failed call is retried on
  * the next tick.
  */
-function applyOverlays(deps: TickDeps, record: SliceRecord, pr: PRView, add: string[], remove: string[]) {
+/** PRs whose stage-label swap failed this pass: no later edit may strip their old label. */
+const stageSwapFailed = new WeakSet<PRView>()
+
+function applyOverlays(deps: TickDeps, record: SliceRecord, pr: PRView, add: string[], remove: string[], prOnly = false) {
   const onPR = new Set(pr.labels ?? [])
   const prAdd = add.filter((l) => !onPR.has(l))
-  const prRemove = remove.filter((l) => onPR.has(l))
-  if (prAdd.length || prRemove.length) deps.label("pr", pr.number, prAdd, prRemove)
+  // A failed swap left the old stage label as the only one: keep it.
+  const prRemove = stageSwapFailed.has(pr) ? [] : remove.filter((l) => onPR.has(l))
+  if (prAdd.length || prRemove.length) {
+    if (deps.label("pr", pr.number, prAdd, prRemove)) {
+      // Later decisions in this pass read the PR's labels: keep them current.
+      pr.labels = [...[...onPR].filter((l) => !prRemove.includes(l)), ...prAdd]
+    } else if (prOnly) {
+      stageSwapFailed.add(pr)
+    }
+  }
+  if (prOnly) return
   const onIssue = new Set(record.overlays ?? [])
   const issueAdd = add.filter((l) => !onIssue.has(l))
   const issueRemove = remove.filter((l) => onIssue.has(l))
@@ -778,7 +822,9 @@ async function payOwed(deps: TickDeps, report: TickReport, issue?: number) {
  * The monitor does the same; whichever comes first does it, once.
  */
 async function withdrawReady(deps: TickDeps, record: SliceRecord, pr: PRView, why: string) {
-  if (!(await deps.setState(record, "in-review"))) return
+  // A slice that already left READY (for the Claude stage) keeps its new state.
+  if (record.state === "ready" && !(await deps.setState(record, "in-review"))) return
+  if (record.state === "blocked" || record.state === "building") return
   let withdrawn = false
   deps.update(record.issue, (r) => {
     const known = r?.announced

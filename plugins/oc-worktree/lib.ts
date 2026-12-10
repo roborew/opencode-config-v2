@@ -206,7 +206,7 @@ export type SliceRecord = {
   /** follow-up work the tick dispatched, by key: claimed first, then confirmed sent */
   followUps?: FollowUp[]
   /** the tick's memory of the Claude stage (the monitor keeps its own) */
-  claude?: { since?: number; phase?: "review" | "verify"; closedAt?: number; note?: string; wokenFor?: string }
+  claude?: { since?: number; phase?: "review" | "verify"; closedAt?: number; closedHead?: string; note?: string; wokenFor?: string }
   /** overlay labels the tick applied, so it only removes labels it knows exist */
   overlays?: string[]
   /** sessions the tick created for this slice when the worker was gone */
@@ -227,6 +227,8 @@ export type SliceRecord = {
   prHead?: string
   /** the PR head GitHub merged, so finish deletes the remote branch only at that tip */
   mergedHead?: string
+  /** a READY slice's issue was moved from status:ready to status:in-review (ADR 0022) */
+  readyLabelFixed?: boolean
 }
 
 /** One dispatch of follow-up work to a slice's worker. */
@@ -237,6 +239,17 @@ export type FollowUp = {
   claimedAt: number
   /** set once the prompt was accepted; an unsent claim is retried */
   sentAt?: number
+}
+
+/**
+ * The status label a slice's issue carries for a slice state. An open PR keeps
+ * its issue at status:in-review, READY included: status:ready on an issue
+ * means "ready to start", which the dispatcher and the owner's board read.
+ */
+export function issueStatus(state: SliceRecord["state"]): string {
+  if (state === "building") return "in-progress"
+  if (state === "ready") return "in-review"
+  return state
 }
 
 /**

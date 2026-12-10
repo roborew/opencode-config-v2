@@ -1,0 +1,290 @@
+import type { ReviewConfig } from "../oc-pr-monitor/config"
+import {
+  claudeGate,
+  currentClaudeRound,
+  isReady,
+  parseClaudeComment,
+  rereviewTime,
+  signedOffSha,
+  threadGate,
+  type ClaudeComment,
+  type ClaudeDecision,
+  type ClaudeMemory,
+  type ThreadGate,
+} from "../oc-pr-monitor/lib"
+import type { PRView } from "../shared/pr-fetch"
+import type { SliceRecord } from "./lib"
+
+/**
+ * The stage label pass (ADR 0022, ADR 0023): every tick, every open non-draft
+ * PR carries exactly one stage label saying where it is and who acts next, so
+ * a PR is never unlabelled and a sitrep can read the stage off GitHub.
+ *
+ * The ticker owns the stage labels. It decides nothing: it reads the stage
+ * from GitHub (mergeability, CI, threads, the Claude comments, the merge
+ * gate's comments) and labels it. The Claude merge gate is the only thing that
+ * decides merge-or-owner for a PR Claude signed off; the ticker marks the
+ * owner directly only where no automated decider exists.
+ *
+ * Slice PRs with a record are labelled by `decide` in tick.ts while the
+ * autopilot is on (same `planPipeline`, with the slice's Claude memory). This
+ * pass labels the rest, and every PR when the autopilot is off. It reads only
+ * GitHub, writes only labels, wakes no worker and posts no comment.
+ */
+
+export const PIPELINE = {
+  inReview: "status:in-review",
+  conflict: "status:conflict",
+  claudeReview: "status:claude-review",
+  changesRequested: "status:changes-requested",
+  mergeGate: "status:merge-gate",
+  needsHuman: "claude:needs-human",
+} as const
+
+/** The stage labels, in pipeline order. A PR carries exactly one (claude:needs-human may also be an owner's hold). */
+export const STAGE_LABELS: readonly string[] = [
+  PIPELINE.inReview,
+  PIPELINE.conflict,
+  PIPELINE.claudeReview,
+  PIPELINE.changesRequested,
+  PIPELINE.mergeGate,
+  PIPELINE.needsHuman,
+]
+
+/** Colour and plain-English meaning of each stage label, shown on GitHub. */
+export const STAGE_LABEL_SPECS: Record<string, { color: string; description: string }> = {
+  [PIPELINE.inReview]: { color: "c5def5", description: "Stage 1: CI, bot reviews and review threads are running or being fixed." },
+  [PIPELINE.conflict]: { color: "b60205", description: "Conflicts with main: main is being merged in." },
+  [PIPELINE.claudeReview]: { color: "5319e7", description: "Stage 2: waiting for the Claude review, or Claude's check of new commits." },
+  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review." },
+  [PIPELINE.mergeGate]: { color: "0e8a16", description: "Stage 4: Claude signed off this version; the merge gate (hourly at :34) merges it or hands it to the owner." },
+  [PIPELINE.needsHuman]: { color: "fbca04", description: "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage." },
+}
+
+/** One open PR as `gh pr list` gives it. */
+export type OpenPR = {
+  number: number
+  headRefName: string
+  isDraft: boolean
+  labels: string[]
+  author: string
+  /** true when GitHub says the author is a bot (Dependabot, Renovate) */
+  bot: boolean
+  body: string
+}
+
+export type IssueState = { number: number; state: string; labels: string[] }
+
+export interface PipelineDeps {
+  now(): number
+  records(): SliceRecord[]
+  openPRs(): OpenPR[] | "error"
+  prView(number: number): Promise<PRView | undefined>
+  /** the project's review block (AGENTS.md front matter in the main checkout) */
+  projectReviewConfig(): ReviewConfig
+  issue(number: number): IssueState | undefined
+  label(target: "issue" | "pr", number: number, add: string[], remove: string[]): boolean
+  /** post a PR comment (a review request); absent: the pass asks no reviewer */
+  comment?(number: number, body: string): boolean
+}
+
+export type PipelineStage =
+  | "unknown" // GitHub is still computing mergeability: labels left as they are
+  | "conflict" // conflicts with main
+  | "ci" // CI, threads or thread reviewers still pending
+  | "review" // waiting for Claude's review
+  | "verify" // waiting for Claude's verification (also: new commits after sign-off)
+  | "changes" // Claude asked for changes and the worker is answering
+  | "merge-gate" // Claude's sign-off covers the head: the merge gate decides
+  | "owner" // the owner acts: merge gate handed it over, items open, timeout, no Claude stage, or an owner hold
+
+export type PipelinePlan = {
+  stage: PipelineStage
+  label?: string
+  add: string[]
+  remove: string[]
+  why: string
+  /** thread reviewers due a request (first ask, or their rate limit has lifted) */
+  requests?: { key: string; body: string }[]
+}
+
+/** "CodeRabbit (rate-limited until 23:09 UTC)" for the reviewers still awaited. */
+export function waitingText(gate: ThreadGate): string {
+  return gate.waiting
+    .map((name) => {
+      const limited = gate.limited.find((l) => l.name === name)
+      return limited ? `${name} (rate-limited until ${new Date(limited.until).toISOString().slice(11, 16)} UTC)` : name
+    })
+    .join(", ")
+}
+
+const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b/gi
+
+/** The issues a PR closes: closing keywords in its body, and a slice/<n>- branch. */
+export function closedIssues(pr: Pick<OpenPR, "body" | "headRefName">): number[] {
+  const found = [...(pr.body ?? "").matchAll(CLOSING)].map((m) => Number(m[1]))
+  const slice = pr.headRefName.match(/^slice\/(\d+)-/)
+  if (slice) found.push(Number(slice[1]))
+  return [...new Set(found)].filter((n) => n > 0)
+}
+
+/**
+ * Where one PR stands in the pipeline, and the label change that says so.
+ * `memory` is the slice's shared Claude memory when there is one (timeouts,
+ * a closed stage); an orphaned PR has none, so it never times out.
+ */
+export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}): PipelinePlan {
+  const labels = new Set(pr.labels ?? [])
+  const target = (stage: PipelineStage, label: string, why: string): PipelinePlan => {
+    const hold = labels.has(PIPELINE.needsHuman) && label !== PIPELINE.needsHuman && !staleHandoff(pr, config, memory)
+    const remove = STAGE_LABELS.filter((l) => l !== label && labels.has(l) && !(l === PIPELINE.needsHuman && hold))
+    return { stage, label, add: labels.has(label) ? [] : [label], remove, why: hold ? `${why} (claude:needs-human kept: an owner hold)` : why }
+  }
+  if (pr.mergeable === "CONFLICTING") return target("conflict", PIPELINE.conflict, "conflicts with main")
+  if (pr.mergeable !== "MERGEABLE") return { stage: "unknown", add: [], remove: [], why: "GitHub is still computing mergeability" }
+  const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || now)
+  if (!isReady(pr) || reviewers.waiting.length) {
+    const plan = target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${waitingText(reviewers)}` : "waiting for CI and review threads")
+    const requests = reviewers.requests.filter((r) => r.request).map((r) => ({ key: r.key, body: r.request! }))
+    return requests.length ? { ...plan, requests } : plan
+  }
+  if (!config.claude) return target("owner", PIPELINE.needsHuman, "this repo has no Claude stage, so the owner merges")
+  if (labels.has("claude:skip")) return target("owner", PIPELINE.needsHuman, "claude:skip: no Claude sign-off, so the owner merges")
+  const gate = claudeGate({ snapshot: pr, reviewer: config.claude, pr: pr.number, now, memory })
+  if (gate.action === "wait") {
+    return target(gate.phase === "review" ? "review" : "verify", PIPELINE.claudeReview, gate.phase === "review" ? "waiting for the Claude review" : "waiting for Claude's check of the head")
+  }
+  if (gate.action === "wake" || gate.action === "hold") return target("changes", PIPELINE.changesRequested, "opencode is answering the Claude review")
+  const handoff = afterClaude(pr, config, gate)
+  return target(handoff.stage, handoff.label, handoff.why)
+}
+
+/**
+ * Who acts once the Claude stage has let the PR go. The merge gate decides
+ * for every PR it can take (Claude's clear review, or an all-verified
+ * verification, at the head); the owner gets the rest.
+ */
+function afterClaude(pr: PRView, config: ReviewConfig, gate: Extract<ClaudeDecision, { action: "ready" }>): { stage: PipelineStage; label: string; why: string } {
+  const owner = (why: string) => ({ stage: "owner" as const, label: PIPELINE.needsHuman, why })
+  const decided = mergeGateDecision(pr, config)
+  if (decided?.decision === "human" && sameHead(decided.sha, pr.head)) return owner("the merge gate handed this version to the owner")
+  const parsed = claudeComments(pr, config)
+  const round = currentClaudeRound(parsed, rereviewTime(pr))
+  // A timeout can let a PR go whose sign-off is for an older head: the merge
+  // gate cannot take it, so it is the owner's.
+  const covered = signedOffSha(parsed, rereviewTime(pr))
+  if (covered && pr.head && !sameHead(covered, pr.head)) return owner(gate.note ? `${gate.note}; Claude's sign-off is for an older version` : "Claude's sign-off is for an older version")
+  if (!round.review) return owner(gate.note ? `${gate.note}; no Claude sign-off, so the owner merges` : "no Claude sign-off, so the owner merges")
+  if (round.verify?.result === "open-items") return owner("Claude's check left items open; the merge gate only takes all-verified")
+  if (!round.verify && round.review.verdict !== "clear") return owner(gate.note ? `${gate.note}; the owner decides` : "Claude's review was never verified; the owner decides")
+  return { stage: "merge-gate", label: PIPELINE.mergeGate, why: "Claude signed off this version; the merge gate decides" }
+}
+
+function claudeComments(pr: PRView, config: ReviewConfig): ClaudeComment[] {
+  if (!config.claude) return []
+  return (pr.comments ?? []).map((c) => parseClaudeComment(c, config.claude!.authors, pr.number)).filter((c): c is ClaudeComment => c !== undefined)
+}
+
+const MERGE_GATE = /<!-- claude-merge-gate v1 decision=(merge|human) sha=([0-9a-f]{7,40}) -->\s*$/
+
+/** The merge gate's newest decision on this PR (a comment by a Claude author). */
+export function mergeGateDecision(pr: PRView, config: ReviewConfig): { decision: "merge" | "human"; sha: string; at: number } | undefined {
+  const authors = config.claude?.authors ?? []
+  const found = (pr.comments ?? [])
+    .filter((c) => authors.length === 0 || authors.includes(c.author))
+    .map((c) => ({ at: Date.parse(c.createdAt) || 0, m: c.body.trim().match(MERGE_GATE) }))
+    .filter((x) => x.m)
+    .sort((a, b) => a.at - b.at)
+    .at(-1)
+  return found?.m ? { decision: found.m[1] as "merge" | "human", sha: found.m[2], at: found.at } : undefined
+}
+
+/**
+ * claude:needs-human put on for an older version: the newest hand-off on
+ * record (the merge gate's, a verification that left items open, or a Claude
+ * timeout in the slice's memory) names a head the PR has moved past. A label
+ * with no hand-off on record is the owner's own hold and is never stale.
+ */
+function staleHandoff(pr: PRView, config: ReviewConfig, memory: ClaudeMemory = {}): boolean {
+  if (!pr.head) return false
+  const handoffs: { sha: string; at: number }[] = []
+  const decided = mergeGateDecision(pr, config)
+  if (decided?.decision === "human") handoffs.push({ sha: decided.sha, at: decided.at })
+  const round = currentClaudeRound(claudeComments(pr, config), rereviewTime(pr))
+  if (round.verify?.result === "open-items" && round.verify.verifiedSha) handoffs.push({ sha: round.verify.verifiedSha, at: Date.parse(round.verify.createdAt) || 0 })
+  if (memory.closedHead && /not received within/.test(memory.note ?? "")) handoffs.push({ sha: memory.closedHead, at: memory.closedAt ?? 0 })
+  const newest = handoffs.sort((a, b) => a.at - b.at).at(-1)
+  return Boolean(newest && !sameHead(newest.sha, pr.head))
+}
+
+function sameHead(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false
+  const [x, y] = [a.toLowerCase(), b.toLowerCase()]
+  return x.startsWith(y) || y.startsWith(x)
+}
+
+/**
+ * Keep the issues a PR closes at status:in-review while it is open: a slice
+ * issue still at status:ready or status:in-progress is moved. Other issues
+ * (no `slice` label and not named by a slice branch) are left alone.
+ */
+export function issueMoves(pr: Pick<OpenPR, "body" | "headRefName">, read: (n: number) => IssueState | undefined): { issue: number; remove: string[] }[] {
+  const branchIssue = Number(pr.headRefName.match(/^slice\/(\d+)-/)?.[1] ?? 0)
+  const moves: { issue: number; remove: string[] }[] = []
+  for (const n of closedIssues(pr)) {
+    const issue = read(n)
+    if (!issue || issue.state.toUpperCase() !== "OPEN") continue
+    if (n !== branchIssue && !issue.labels.includes("slice")) continue
+    if (issue.labels.includes(PIPELINE.inReview) || issue.labels.includes("status:blocked")) continue
+    const stale = ["status:ready", "status:in-progress"].filter((l) => issue.labels.includes(l))
+    if (!stale.length) continue
+    moves.push({ issue: n, remove: stale })
+  }
+  return moves
+}
+
+/**
+ * One pass over the open PRs. With `includeOwned` (the autopilot is off, so
+ * `decide` does not run) slice PRs are labelled here too, from their slice's
+ * Claude memory. Returns report lines.
+ */
+export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?: boolean } = {}): Promise<string[]> {
+  const lines: string[] = []
+  const prs = deps.openPRs()
+  if (prs === "error") return ["pipeline labels skipped: open PRs could not be read"]
+  const records = new Map(deps.records().map((r) => [r.branch, r]))
+  const config = deps.projectReviewConfig()
+  const now = deps.now()
+  for (const listed of prs) {
+    if (listed.isDraft || listed.bot) continue
+    const record = records.get(listed.headRefName)
+    if (record && !options.includeOwned) continue
+    if (!record && !listed.labels.includes("claude:skip")) {
+      for (const move of issueMoves(listed, (n) => deps.issue(n))) {
+        if (deps.label("issue", move.issue, [PIPELINE.inReview], move.remove)) lines.push(`#${move.issue}: ${move.remove.join(", ")} → ${PIPELINE.inReview} (PR #${listed.number} is open)`)
+        else lines.push(`#${move.issue}: could not set ${PIPELINE.inReview}; retried next tick`)
+      }
+    }
+    const pr = await deps.prView(listed.number)
+    if (!pr || !pr.complete || pr.state !== "OPEN") {
+      if (!pr || !pr.complete) lines.push(`PR #${listed.number}: could not be read in full; labels left as they are`)
+      continue
+    }
+    const plan = planPipeline(pr, config, now, record?.claude ?? {})
+    // Slice PRs are asked by their monitor or the tick; a PR no record owns
+    // is asked here, once per request (read back from its comments).
+    if (!record && deps.comment) {
+      for (const request of plan.requests ?? []) {
+        if (deps.comment(pr.number, request.body)) lines.push(`PR #${pr.number}: asked for a review (${request.key})`)
+      }
+    }
+    if (!plan.add.length && !plan.remove.length) continue
+    if (deps.label("pr", pr.number, plan.add, plan.remove)) {
+      const change = [...plan.add.map((l) => `+${l}`), ...plan.remove.map((l) => `-${l}`)].join(" ")
+      lines.push(`PR #${pr.number}${record ? "" : " (no slice record)"}: ${change} — ${plan.why}`)
+    } else {
+      lines.push(`PR #${pr.number}: label update failed; retried next tick`)
+    }
+  }
+  return lines
+}

@@ -25,8 +25,8 @@ query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       number url state mergeable headRefName headRefOid baseRefOid createdAt
-      reviews(last:100){nodes{state author{__typename login}}}
-      comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
+      reviews(last:100){nodes{state submittedAt author{__typename login}}}
+      comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt updatedAt body author{__typename login}}}
       labels(first:50){nodes{name}}
       labelEvents:timelineItems(itemTypes:[LABELED_EVENT],last:50){nodes{... on LabeledEvent{createdAt label{name}}}}
       reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(last:1){nodes{body}}}}
@@ -57,7 +57,7 @@ const OLDER = `
 query($owner:String!,$name:String!,$number:Int!,$before:String!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      comments(last:100,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
+      comments(last:100,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt updatedAt body author{__typename login}}}
     }
   }
 }`

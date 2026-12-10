@@ -14,6 +14,7 @@ Use read-only `explore`/`general` research to locate the current spec, PRD, deci
 - **No approved spec for a new project, feature, significant change, or delta:** start **Define**, even when the user invoked `/plan` or merely selected Plan. Never ask the user to invoke `/spec` separately.
 - **Approved spec, or PRD verifiably linked to an approved spec, without an approved slice breakdown:** resume at **Plan slices**. If an existing PRD cannot prove that its spec was approved, stay in Define and establish the spec/approval before any slicing.
 - **Approved slice breakdown:** report the ready handoff; dismantling or replanning it needs an explicit request.
+- **Re-size open slices** (the user asks to check open slices against the size rule): t-shirt size each open slice issue not yet started (no worker or PR) as `oc-github` "Slice size" describes, and propose S splits for every M and L as a revised numbered breakdown. Take it through the breakdown gate below before editing, closing or creating any issue.
 - **Small planning question:** answer directly without manufacturing a lifecycle. When uncertain whether a change is significant, ask rather than silently skipping the spec.
 
 Never write app code or require a switch to Build for spec files, decisions, spec PRs, PRDs, or slice issues.
@@ -57,16 +58,19 @@ Before slicing, load `planning-and-task-breakdown` and `oc-github` (already atta
 
 Each independently mergeable slice fits one fresh context and crosses every applicable layer in one PR. Skip layers and generated artifacts the repo does not have; never split behavior into tier-only PRs. Record dependencies; use expand/contract for schema changes; hide incomplete behavior behind a flag and plan its `flag-removal` slice.
 
+**Every slice is a small.** Size each slice as `oc-github` "Slice size" describes before showing the breakdown, from the files and code it will actually touch, regenerated code included. Be conservative: when a slice could turn into a bigger job, treat it as one. Split an M into two S slices and an L into several, so the work lands as a sequence of small, incremental changes that can each be checked on their own. Small slices are what will let review and merge run without a human. Only S slices go into the breakdown.
+
 For every slice provide:
 
 - title, implementation scope, and testable acceptance criteria;
+- the **size line** (always S, with its production, test and generated estimate);
 - blockers and dependency order;
 - `area:<app>` for every logical component touched, plus applicable `area:db` / `area:infra`;
 - contract-change status, `risk:security` where applicable, and the flag plan;
 - a compact **Lifecycle workflows** declaration: additional contextual Addy workflows and reasons, with declared judgment triggers explicitly considered. Do not list the standard core or add a 25-item checklist;
 - **Deferred requirements** with a named target issue and target acceptance criterion for each activation/deployment prerequisite.
 
-1. Show the numbered breakdown and canonical SHA-256 digest in chat. Compute the digest from the displayed ordered lines (`number | title | blockers | labels`), not from a later edited summary.
+1. Show the numbered breakdown, each slice's size line, and the canonical SHA-256 digest in chat. Compute the digest from the displayed ordered lines (`number | title | blockers | labels`), not from a later edited summary; the size lines sit beside those lines and are not part of the digest.
 2. Post the approval-request record yourself on the PRD, agent-authored. Its **first line is exactly** `BREAKDOWN-APPROVAL-REQUEST: <sha256> @ <full spec commit SHA>`, followed by the canonical ordered lines in one fenced ```` ```text ```` block. The digest is the SHA-256 hex of those lines joined by `\n` (no trailing newline); `oc-plan-approval` recomputes it and refuses a mismatch. Never include the approval keyword in the request body. This record is never approval evidence. Then tell the user they can reply **approve** in chat.
 3. Start the read-only background **Gate watcher** on the PRD immediately after posting the request.
 4. When the watcher reports `GATE APPROVAL PRESENT`, or a `[oc-plan-approval]` note says the record was posted from chat, read the approval back before creating anything. It must be an owner-authored PRD comment containing the gate keyword, the matching digest, and the full spec commit SHA. The canonical record is:

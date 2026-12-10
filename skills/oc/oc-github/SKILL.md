@@ -36,8 +36,8 @@ superseded or bot-authored one. Standalone maintenance slices are exempt from
 PRD approval but still need their complete issue.
 
 1. Fill `templates/slice.md` per slice: Parent PRD, What to build, Acceptance
-   criteria, Apps touched, Lifecycle workflows, Contract change, Flag plan,
-   Blocked by, Deferred requirements. The lifecycle section lists only
+   criteria, Apps touched, Size, Lifecycle workflows, Contract change, Flag
+   plan, Blocked by, Deferred requirements. The lifecycle section lists only
    additional contextual workflows/reasons and explicitly considers declared
    judgment triggers. Every deferral names its target issue and target
    acceptance criterion.
@@ -53,10 +53,43 @@ PRD approval but still need their complete issue.
    verify every deferred requirement now exists in its named target's
    acceptance criteria.
 
+## Slice size
+
+Every slice is planned as a **small**: one incremental change that one developer
+could reasonably finish, and a reviewer could check in one sitting. Plan
+t-shirt sizes each slice from the files and code it will touch, conservatively:
+count regenerated code in the estimate, round up, and when unsure between two
+sizes pick the larger.
+
+- **S**: up to about 300 production lines across about 20 production files.
+- **M**: up to about twice that. Split it into two S slices.
+- **L**: anything bigger. Split it into several S slices.
+
+Production is everything except tests (the repo's `test_globs`), generated code
+(its `contract` generated globs, such as a generated API client) and docs.
+Splits are vertical: each slice ships working, tested behavior. Split by layer
+(an API slice, then a UI slice) only when the API change is useful on its own.
+Issues and PRs carry one size line, estimated on the issue and measured on the
+PR:
+
+`Size: S · Production: N lines / M files · Tests: N lines · Generated: N lines`
+
+To measure a branch, fill in the globs from `AGENTS.md` (lines are added plus
+deleted):
+
+```sh
+git fetch origin main
+sum() { git diff --numstat origin/main...HEAD -- "$@" | awk '{n+=$1+$2; f++} END {print n+0" lines / "f+0" files"}'; }
+sum . ':(exclude,glob)docs/**' ':(exclude,glob)**/*.md' \
+  ':(exclude,glob)<each test glob>' ':(exclude,glob)<each generated glob>'  # production
+sum ':(glob)<each test glob>'       # tests
+sum ':(glob)<each generated glob>'  # generated
+```
+
 ## Opening the PR
 
 Push the slice branch, then `gh pr create --body-file <filled pr.md>` with the
-branch's changes: `Closes #N`, `Part of #PRD`, what changed, contract change and
+branch's changes: `Closes #N`, `Part of #PRD`, the measured size line, what changed, contract change and
 any regenerated artifacts, red/green evidence, `sandbox_gate` result, review summary,
 flag state, and Deploy notes.
 

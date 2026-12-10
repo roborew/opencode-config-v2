@@ -27,6 +27,14 @@
      front matter apps: keys; plus area:db / area:infra / area:docs /
      risk:security where they apply. These become the issue's labels. -->
 
+## Size
+
+{{size}}
+<!-- Size: S · Production: ~N lines / M files · Tests: ~N lines · Generated: ~N lines
+     Conservative estimate from the code this slice will touch, regenerated
+     code included (oc-github "Slice size"). Every slice is an S: an M or L is
+     split before the breakdown is approved. -->
+
 ## Lifecycle workflows
 
 {{lifecycle_workflows}}

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs"
 import { join } from "node:path"
 
 /**
@@ -230,17 +230,25 @@ export interface AutopilotState {
   pausedAt?: number
   coordinatorSessionID?: string
   lastTick?: { at: number; outcome: string }
+  /** merge summaries still owed for slices whose record teardown removed */
+  owed?: { issue: number; comment?: string; notice?: string }[]
 }
 
 const autopilotPath = (canonical: string) => join(storeDir(canonical), "..", "autopilot.json")
 const tickLockPath = (canonical: string) => join(storeDir(canonical), "..", "tick.lock")
 
+/** No file yet is the default state; anything unreadable throws, never "not paused". */
 export function readAutopilot(canonical: string): AutopilotState {
+  let text: string
   try {
-    return JSON.parse(readFileSync(autopilotPath(canonical), "utf8")) as AutopilotState
-  } catch {
-    return {}
+    text = readFileSync(autopilotPath(canonical), "utf8")
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return {}
+    throw error
   }
+  const state = JSON.parse(text)
+  if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error(`${autopilotPath(canonical)} is not an autopilot record`)
+  return state as AutopilotState
 }
 
 /** Serialised through a reserved record lock (issue 0 is never a slice). */
@@ -255,48 +263,87 @@ export function updateAutopilot(canonical: string, mutate: (current: AutopilotSt
   })
 }
 
-/** A tick that has held the lock this long has died inside a live process. */
-export const TICK_LOCK_STALE_MS = 30 * 60_000
+/**
+ * A tick lock not refreshed for this long belongs to a tick that died or hung:
+ * its owner refreshes it every TICK_LOCK_REFRESH_MS while it runs.
+ */
+export const TICK_LOCK_STALE_MS = 10 * 60_000
+export const TICK_LOCK_REFRESH_MS = 60_000
+
+/** Tokens of the ticks this process is running now. */
+const liveTicks = new Set<string>()
 
 /**
  * Take the project's tick lock without waiting. Returns a release function,
- * or undefined when another tick holds it. A lock left by a dead process, or
- * one older than TICK_LOCK_STALE_MS, is taken over.
+ * or undefined when another tick holds it.
+ *
+ * The lock is published with its owner already in it (a hard link of a full
+ * temp file), so nobody ever reads an empty lock. A held lock is taken over
+ * only with proof its owner stopped: a token of this process that is no
+ * longer running (a restart reuses the pid), a dead pid, or no refresh for
+ * TICK_LOCK_STALE_MS. The takeover itself runs under the store's recovery
+ * lock and re-checks the lock it is about to remove.
  */
 export function tryTickLock(canonical: string, now = Date.now()): (() => void) | undefined {
   ensureDir(canonical)
   const lock = tickLockPath(canonical)
   const token = `${process.pid} ${randomUUID()}`
+  const stale = (contents: string, mtime: number): boolean => {
+    const [pidText, id] = contents.split(" ")
+    const pid = Number(pidText)
+    if (!Number.isInteger(pid) || pid <= 0 || !id) return now - mtime >= TICK_LOCK_STALE_MS
+    if (pid === process.pid) return !liveTicks.has(contents)
+    if (!processAlive(pid)) return true
+    return now - mtime >= TICK_LOCK_STALE_MS
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
+    const temp = `${lock}.${process.pid}.${randomUUID()}.tmp`
+    writeFileSync(temp, token)
+    let taken = false
     try {
-      const fd = openSync(lock, "wx")
-      try {
-        writeSync(fd, token)
-      } finally {
-        closeSync(fd)
-      }
-      return () => {
-        try {
-          if (readFileSync(lock, "utf8") === token) unlinkSync(lock)
-        } catch { }
-      }
+      linkSync(temp, lock)
+      taken = true
     } catch (error: any) {
       if (error?.code !== "EEXIST") throw error
-      let contents = ""
-      let age = 0
+    } finally {
+      try {
+        unlinkSync(temp)
+      } catch { }
+    }
+    if (taken) {
+      liveTicks.add(token)
+      const refresh = setInterval(() => {
+        try {
+          if (readFileSync(lock, "utf8") === token) utimesSync(lock, new Date(), new Date())
+        } catch { }
+      }, TICK_LOCK_REFRESH_MS)
+      refresh.unref?.()
+      return () => {
+        clearInterval(refresh)
+        liveTicks.delete(token)
+        withLock(canonical, 0, () => {
+          try {
+            if (readFileSync(lock, "utf8") === token) unlinkSync(lock)
+          } catch { }
+        })
+      }
+    }
+    const removed = withLock(canonical, 0, () => {
+      let contents: string
+      let mtime: number
       try {
         contents = readFileSync(lock, "utf8")
-        age = now - statSync(lock).mtimeMs
+        mtime = statSync(lock).mtimeMs
       } catch {
-        continue // released between the open and the read: try once more
+        return true // released meanwhile: try again
       }
-      const pid = Number(contents.split(" ")[0])
-      const dead = !(Number.isInteger(pid) && pid > 0 && processAlive(pid))
-      if (!dead && age < TICK_LOCK_STALE_MS) return undefined
+      if (!stale(contents, mtime)) return false
       try {
         unlinkSync(lock)
       } catch { }
-    }
+      return true
+    })
+    if (!removed) return undefined
   }
   return undefined
 }

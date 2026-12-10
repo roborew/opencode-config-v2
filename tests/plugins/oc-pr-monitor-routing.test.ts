@@ -12,6 +12,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 import monitorPlugin from "../../plugins/oc-pr-monitor/index"
 import { watchStorageKey } from "../../plugins/oc-pr-monitor/lib"
 import type { SliceRecord } from "../../plugins/oc-worktree/lib"
+import { feedbackKey } from "../../plugins/oc-worktree/tick"
 import { readSlice, removeSlice, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
 
 const prURL = "https://github.com/example/app/pull/12"
@@ -553,6 +554,25 @@ describe("PR monitor coordinator lifecycle", () => {
     expect(wake.text).toContain("Fix B")
     expect(storage.values.get("watches/7").pendingWake).toBeUndefined()
     expect(storage.values.get("watches/7").round).toBe(1)
+  })
+
+  it("does not prompt feedback the slice tick already delivered", async () => {
+    const thread = { id: "a", isResolved: false, comments: { nodes: [{ body: "Fix A" }] } }
+    const response = { data: { repository: { pullRequest: { state: "OPEN", reviewThreads: { nodes: [thread] }, statusCheckRollup: { contexts: { nodes: [] } } } } } }
+    const { tools, storage, prompt, canonical } = await setupMonitor(5, () => response)
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
+      return Buffer.from("")
+    })
+    const key = feedbackKey({ head: undefined, threads: [{ id: "a", resolved: false, lastBody: "Fix A" }], checks: [] })!
+    updateSlice<SliceRecord>(canonical, 7, (r) => (r ? { ...r, state: "in-review", followUps: [{ kind: "feedback", key, claimedAt: 1, sentAt: 2 }] } : r))
+
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    prompt.mockClear()
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(prompt.mock.calls.filter(([input]) => input.sessionID === "worker-7")).toEqual([])
+    expect(storage.values.get("watches/7").round).toBe(0)
   })
 
   it("refuses to clear a pending push until the PR head contains the synced commit", async () => {

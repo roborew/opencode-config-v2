@@ -85,8 +85,11 @@ The tick is exposed three ways, all calling the same function:
 
 - as an OpenCode RPC method, `POST /api/rpc/oc-slices/tick?location[directory]=<canonical>`;
 - as the `slice_tick` tool and the `/autopilot` command (status, pause,
-  resume, run now), so it is managed from inside OpenCode;
-- from the in-session monitor's merge event, when the monitor is alive.
+  resume, run now), so it is managed from inside OpenCode.
+
+The in-session monitor does not call the tick. On a merge it tells the
+coordinator at once, and the next scheduled tick (within one interval) tears
+the slice down and fills the slot.
 
 **The schedule** is a small `slice-scheduler` service in opencode-server's
 `docker-compose.yml`: a shell loop in a minimal container that, every
@@ -108,8 +111,9 @@ store already uses) lets only one tick run per project at a time. A second
 caller returns `busy` straight away.
 
 **Pausing** is a flag in the slice store, set by `/autopilot pause` (or
-`slice_tick` with `pause: true`). A paused project's tick does nothing but
-report. Stopping the scheduler container pauses every project at once.
+`slice_tick` with `action: "pause"`). A paused project's tick does nothing but
+report; a pass already running checks the flag before each slice and each
+start, so it stops after the step it is on. Stopping the scheduler container pauses every project at once.
 
 On the Mac there is no scheduler container: the in-session monitor works as
 today, and `/autopilot run` runs one tick by hand.
@@ -250,10 +254,14 @@ recorded, the GitHub trail is the message.
   state change, or session activity. The tick comments once per stuck spell on
   the issue, saying what it is waiting for and for how long, and tells the
   coordinator. It doesn't re-dispatch by itself, since the cause is unknown.
-- **`slice_status`** (and `/autopilot status`) shows, per open slice: state,
-  PR and issue labels, the worker session id and whether it is alive, last
-  activity, rounds used, and what it is waiting for. It also shows when the
-  last tick ran, its result, and whether the project is paused.
+- **`/autopilot status`** (`slice_tick` with `action: "status"`) shows, per
+  slice: state, overlay labels, the PR, the worker session id and whether it
+  is alive, last progress, rounds used, what it waited for at the last tick,
+  pending follow-ups and the last monitor poll. It also shows when the last
+  tick ran, its result, and whether the project is paused. Use it to check the
+  scheduler is working. `slice_status` stays the per-slice list it was
+  (state, branch, session, PR, block reason) and says when there are no
+  active slices.
 
 ### Labels
 
@@ -290,7 +298,7 @@ No repo needs labels added by hand.
 | --- | --- | --- |
 | CI and thread reviewers | 2 min | in-session monitor (best effort) |
 | Tick: merge-watch, reconcile, dispatch, heartbeat | 10 min (`SLICE_TICK_MINUTES`) | `slice-scheduler` → RPC |
-| Merge-watch on a merge | at once | monitor merge event, when alive |
+| Merge-watch on a merge | coordinator told at once by the monitor, when alive; teardown at the next tick | monitor merge event, then the tick |
 
 A Claude review is picked up within 10 minutes. The Claude task already polls
 hourly, so this adds little.

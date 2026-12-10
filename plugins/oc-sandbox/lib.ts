@@ -405,12 +405,16 @@ async function reapByProjectLabel(
   // does not keep the worktree: an image holds no work, and a later reap or
   // `docker image prune` can still remove it.
   let images = ""
-  const listed = await runLocal(plan.listImages, cwd, timeoutMs)
-  const imageIds = listed.exitCode === 0 ? [...new Set(outputLines(listed.output))] : []
-  if (listed.exitCode !== 0) images = `, images not checked (${failureTail(listed.output, listed.exitCode)})`
-  else if (imageIds.length) {
-    const removed = await runLocal(plan.removeImages(imageIds), cwd, timeoutMs)
-    images = removed.exitCode === 0 ? `, ${imageIds.length} image(s)` : `, images NOT removed (${failureTail(removed.output, removed.exitCode)})`
+  try {
+    const listed = await runLocal(plan.listImages, cwd, timeoutMs)
+    const imageIds = listed.exitCode === 0 ? [...new Set(outputLines(listed.output))] : []
+    if (listed.exitCode !== 0) images = `, images not checked (${failureTail(listed.output, listed.exitCode)})`
+    else if (imageIds.length) {
+      const removed = await runLocal(plan.removeImages(imageIds), cwd, timeoutMs)
+      images = removed.exitCode === 0 ? `, ${imageIds.length} image(s)` : `, images NOT removed (${failureTail(removed.output, removed.exitCode)})`
+    }
+  } catch (error: any) {
+    images = `, images NOT removed (${String(error?.message ?? error).slice(0, 200)})`
   }
   return {
     ok: true,

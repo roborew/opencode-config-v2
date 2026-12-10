@@ -18,7 +18,7 @@ import {
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { isClaimed, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { feedbackKey } from "../oc-worktree/tick"
 import { readSlice, updateSlice } from "../shared/slice-store"
@@ -254,6 +254,13 @@ export default Plugin.define({
       else console.error(`[oc-pr-monitor] PR #${watch.pr}: could not ${on ? "add" : "remove"} ${CLAUDE_LABEL}; will retry`)
     }
 
+    /** Write this watch's Claude memory to the slice record the tick reads. */
+    const shareClaude = (watch: WatchRecord) =>
+      updateSlice<SliceRecord>(canonical, watch.slice, (current) =>
+        current
+          ? { ...current, claude: { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, note: watch.claudeNote, wokenFor: watch.claudeWokenFor } }
+          : current)
+
     const leaveClaudeWait = (watch: WatchRecord) => {
       watch.claudeSince = undefined
       setPRLabel(watch, false)
@@ -311,8 +318,8 @@ export default Plugin.define({
             comment: true,
             coordinator: remembered ? Boolean(watch.readyNotified) : true,
           })
-          watch.readyWorkerNotified = next.worker
-          watch.readyNotified = next.coordinator
+          watch.readyWorkerNotified = next.worker === true
+          watch.readyNotified = next.coordinator === true
           watch.readyCommentPosted = true
           watch.readyHead = head
         } else if (!known && (watch.readyHead === undefined || watch.readyHead === head)) {
@@ -337,12 +344,19 @@ export default Plugin.define({
     const claimReady = (watch: WatchRecord, entry: ReadyAnnouncement, channel: Channel): ReadyAnnouncement | undefined => {
       let claim: ReadyAnnouncement | undefined
       updateAnnounced(watch, (known) => {
-        if (!known || !sameEntry(known, entry) || known[channel]) return undefined
-        claim = { ...known, [channel]: true }
+        if (!known || !sameEntry(known, entry) || isClaimed(known[channel])) return undefined
+        // Pending until confirmed: a claim whose process died is claimable again later.
+        claim = { ...known, [channel]: Date.now() }
         return claim
       })
       return claim
     }
+
+    /** The send went through. */
+    const confirmReady = (watch: WatchRecord, claim: ReadyAnnouncement, channel: Channel) =>
+      updateAnnounced(watch, (known) =>
+        known && sameEntry(known, claim) ? { ...known, [channel]: true } : undefined,
+      )
 
     /** The send failed: let a later tick claim it again. */
     const releaseReady = (watch: WatchRecord, claim: ReadyAnnouncement, channel: Channel) =>
@@ -622,6 +636,14 @@ export default Plugin.define({
 
       let claude: ClaudeDecision | undefined
       if (baseReady && config.claude) {
+        // One Claude memory per slice, shared with the slice tick (ADR 0021):
+        // the record's wins, so a stage the tick closed stays closed here too.
+        const shared = fresh.claude ?? {}
+        watch.claudeSince = shared.since ?? watch.claudeSince
+        watch.claudePhase = shared.phase ?? watch.claudePhase
+        watch.claudeClosedAt = shared.closedAt ?? watch.claudeClosedAt
+        watch.claudeNote = shared.note ?? watch.claudeNote
+        watch.claudeWokenFor = shared.wokenFor ?? watch.claudeWokenFor
         claude = claudeGate({
           snapshot,
           reviewer: config.claude,
@@ -632,6 +654,7 @@ export default Plugin.define({
         })
         if (claude.reopened) {
           watch.claudeClosedAt = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
+          shareClaude(watch)
         }
       }
       watch.gateStatus = reviewers.waiting.length
@@ -653,6 +676,7 @@ export default Plugin.define({
         if (watch.claudeSince === undefined || watch.claudePhase !== claude.phase) {
           watch.claudeSince = now
           watch.claudePhase = claude.phase
+          shareClaude(watch)
         }
         setPRLabel(watch, true)
         resetReady(watch, observed)
@@ -685,6 +709,8 @@ export default Plugin.define({
         if (claude?.action === "ready") {
           watch.claudeClosedAt ??= now
           watch.claudeNote = claude.note
+          watch.claudeSince = undefined
+          shareClaude(watch)
         }
         leaveClaudeWait(watch)
         const notes = [...reviewers.notes, ...(claude?.action === "ready" && claude.note ? [claude.note] : [])]
@@ -717,6 +743,7 @@ export default Plugin.define({
               delivery: "queue",
             })
             watch.readyWorkerNotified = true
+            confirmReady(watch, workerClaim, "worker")
           } catch (e: any) {
             releaseReady(watch, workerClaim, "worker")
             console.error("[oc-pr-monitor] READY worker notify failed:", e?.message ?? e)
@@ -733,6 +760,7 @@ export default Plugin.define({
         if (commentClaim) {
           const comment = gh(`pr comment ${watch.pr} --body "${readyComment(notes, commentClaim)}"`, watch.repoDir)
           if (comment.code === 0) {
+            confirmReady(watch, commentClaim, "comment")
             watch.readyCommentPosted = true
             watch.readyHead = head
           } else {
@@ -746,6 +774,7 @@ export default Plugin.define({
             `Slice #${watch.slice} / PR #${watch.pr} is READY for user review and testing${watch.prURL ? `: ${watch.prURL}` : ""}. All review threads are resolved and ci-ok is green.${noted} If the user finds a problem, use slice_message to wake the existing worker; never merge.`,
           )
           if (delivery !== "delivered") releaseReady(watch, coordinatorClaim, "coordinator")
+          else confirmReady(watch, coordinatorClaim, "coordinator")
           if (!isCurrent(watch)) return
           const latest = readSlice<SliceRecord>(canonical, watch.slice)
           if (!latest || latest.state === "blocked") {
@@ -782,6 +811,14 @@ export default Plugin.define({
       }
 
       const key = feedbackKey(snapshot)
+      // The slice tick already delivered this exact feedback (the monitor was
+      // down then): don't prompt it again, just move past it.
+      if (key && (fresh.followUps ?? []).some((f) => f.key === key && f.sentAt)) {
+        watch.pendingWake = undefined
+        watch.lastSnapshot = seen
+        await save(watch)
+        return
+      }
       if (!retrying) {
         watch.round += 1
         // Rounds are counted in the slice record too, shared with the slice tick.

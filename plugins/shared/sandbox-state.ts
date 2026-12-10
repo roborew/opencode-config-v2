@@ -140,9 +140,13 @@ export function consumeSandboxTornDown(canonical: string, sliceKey: string, id: 
 const gatePath = (canonical: string, sliceKey: string) => join(storeDir(canonical), `${sliceKey}.gate`)
 
 export function markGatePassed(canonical: string, sliceKey: string, sha: string): void {
-  if (!/^[0-9a-f]{7,40}$/i.test(sha)) return
+  if (!/^[0-9a-f]{7,64}$/i.test(sha)) throw new Error(`not a commit id: ${JSON.stringify(sha.slice(0, 80))}`)
   mkdirSync(storeDir(canonical), { recursive: true })
-  writeFileSync(gatePath(canonical, sliceKey), sha)
+  // Write whole, then rename: a failed write leaves the previous marker intact.
+  const target = gatePath(canonical, sliceKey)
+  const temp = `${target}.${process.pid}.${Date.now()}.tmp`
+  writeFileSync(temp, sha)
+  renameSync(temp, target)
 }
 
 export function readGatePassed(canonical: string, sliceKey: string): string | undefined {

@@ -125,9 +125,18 @@ export type ReadyAnnouncement = {
   head: string
   /** counts the times an announced PR stopped being ready */
   episode: number
-  worker?: boolean
-  comment?: boolean
-  coordinator?: boolean
+  /** true: sent. A number: claimed at that time and not yet confirmed (see isClaimed). */
+  worker?: boolean | number
+  comment?: boolean | number
+  coordinator?: boolean | number
+}
+
+/** A claim not confirmed within this long is taken to have died with its process. */
+export const CLAIM_PENDING_MS = 10 * 60_000
+
+/** Whether a READY channel is sent, or claimed by a send that may still be running. */
+export function isClaimed(value: boolean | number | undefined, now = Date.now()): boolean {
+  return value === true || (typeof value === "number" && now - value < CLAIM_PENDING_MS)
 }
 
 export type SliceRecord = {
@@ -178,7 +187,13 @@ export type SliceRecord = {
   /** what the tick last saw, to tell a stuck slice from a moving one */
   progress?: { sig: string; at: number; stuckNoted?: string }
   /** merge-watch claims, so a re-run never repeats a notice */
-  terminal?: { kind: "merged" | "closed"; notified?: boolean; commented?: string }
+  terminal?: { kind: "merged" | "closed"; notified?: boolean; commented?: string; freed?: boolean }
+  /** what the slice waited for at the last slice tick, for /autopilot status */
+  waiting?: string
+  /** the open PR's head at the last slice tick, for the manual slot count */
+  prHead?: string
+  /** the PR head GitHub merged, so finish deletes the remote branch only at that tip */
+  mergedHead?: string
 }
 
 /** One dispatch of follow-up work to a slice's worker. */

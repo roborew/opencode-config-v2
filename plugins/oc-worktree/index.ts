@@ -305,14 +305,26 @@ export default Plugin.define({
       return results.join(", ")
     }
 
-    /** Delete the merged slice branch on origin when GitHub did not auto-delete it. */
-    const removeRemoteBranch = (branch: string): string => {
-      if (!/^slice\/\d+-/.test(branch)) return `remote branch ${branch} kept (not a slice branch)`
-      const remote = gitIn(canonical, `ls-remote --heads origin ${JSON.stringify(branch)}`)
-      if (remote.code !== 0) return `remote branch ${branch} not checked (${remote.out.trim().slice(0, 120)})`
-      if (!remote.out.trim()) return `remote branch ${branch} already deleted`
-      const del = gitIn(canonical, `push origin --delete ${JSON.stringify(branch)}`)
-      return del.code === 0 ? `remote branch ${branch} deleted` : `remote branch ${branch} could NOT be deleted (${del.out.trim().slice(0, 120)})`
+    /**
+     * Delete the merged slice branch on origin when GitHub did not auto-delete
+     * it, but only while it still points at the head that was merged: a push
+     * made after the merge is kept. The delete is conditional on that exact
+     * tip, so a push racing it is kept too. `retry` when origin could not be
+     * read or the delete failed.
+     */
+    const removeRemoteBranch = (branch: string, mergedHead: string | undefined): { note: string; retry: boolean } => {
+      if (!/^slice\/\d+-/.test(branch)) return { note: `remote branch ${branch} kept (not a slice branch)`, retry: false }
+      const remote = gitIn(canonical, `ls-remote --heads origin ${JSON.stringify(`refs/heads/${branch}`)}`)
+      if (remote.code !== 0) return { note: `remote branch ${branch} not checked (${remote.out.trim().slice(0, 120)}); retried`, retry: true }
+      const tip = remote.out.trim().split(/\s+/)[0]
+      if (!tip) return { note: `remote branch ${branch} already deleted`, retry: false }
+      if (!mergedHead || !/^[0-9a-f]{40,64}$/i.test(tip) || tip.toLowerCase() !== mergedHead.toLowerCase()) {
+        return { note: `remote branch ${branch} kept: its tip ${tip.slice(0, 8)} is not the merged head${mergedHead ? ` ${mergedHead.slice(0, 8)}` : ""} (pushed after the merge?)`, retry: false }
+      }
+      const del = gitIn(canonical, `push --force-with-lease=${JSON.stringify(`refs/heads/${branch}:${tip}`)} origin ${JSON.stringify(`:refs/heads/${branch}`)}`)
+      return del.code === 0
+        ? { note: `remote branch ${branch} deleted`, retry: false }
+        : { note: `remote branch ${branch} could NOT be deleted (${del.out.trim().slice(0, 120)}); retried`, retry: true }
     }
 
     const teardownSandbox = async (record: SliceRecord): Promise<{ skipped?: string }> => {
@@ -772,11 +784,17 @@ export default Plugin.define({
               return { content: `BLOCKED: issue #${input.issue} is blocked by #${blocker} (${b.state})` }
             }
           }
-          // The slice tick counts slots from the PR itself (ADR 0021) and calls
-          // in with fromTick. A direct call counts slices still being built:
-          // building, or in review before sandbox_gate passed.
-          const active = context?.fromTick ? [] : (await activeSlices()).filter((s) =>
-            s.state === "building" || ((s.state === "in-review" || s.state === "claude-review") && !readGatePassed(canonical, String(s.issue))))
+          // The slice tick counts slots from the PR itself (ADR 0021), counts
+          // again before each start, and calls in with fromTick. A direct call
+          // uses the same rule from the record: a slice holds its slot until
+          // sandbox_gate passed on the PR head the last tick saw.
+          const active = context?.fromTick ? [] : (await activeSlices()).filter((s) => {
+            if (s.state === "blocked" || s.terminal || s.cleanupComplete) return false
+            if (s.state === "building") return true
+            const passed = readGatePassed(canonical, String(s.issue))
+            if (!passed) return true
+            return s.prHead ? !gatePassedOn(s, passed, s.prHead) : false
+          })
           if (active.length >= maxParallel) {
             return {
               content: `BLOCKED: all ${maxParallel} parallel slots are taken (${active.map((s) => `#${s.issue}`).join(", ")}) — this slice waits for a slot`,
@@ -1252,21 +1270,27 @@ export default Plugin.define({
             } catch (error: any) {
               return { content: `refused: the worktree is removed but its sandbox could not be torn down — ${error?.message ?? error}; retry slice_finish (or sandbox_reap) so no containers are left behind` }
             }
-            const remoteNote = removeRemoteBranch(record.branch)
+            const remote = removeRemoteBranch(record.branch, record.mergedHead)
+            if (remote.retry) {
+              return { content: `slice #${input.issue} cleanup not finished: ${remote.note}; the slice record is kept so slice_finish (or the slice tick) retries` }
+            }
             const retired = await removeWorker(record, context.sessionID)
             try {
               removeSlice(canonical, input.issue)
-              return { content: `slice #${input.issue} record cleanup completed; ${remoteNote}; worktree was already removed, the sandbox is gone, ${retired}` }
+              return { content: `slice #${input.issue} record cleanup completed; ${remote.note}; worktree was already removed, the sandbox is gone, ${retired}` }
             } catch (error: any) {
               return { content: `refused: worktree is removed but the slice record could not be cleaned: ${error?.message ?? error}; retry slice_finish` }
             }
           }
 
-          const pr = gh(dir, `pr view ${JSON.stringify(record.branch)} --json state,url`)
+          const pr = gh(dir, `pr view ${JSON.stringify(record.branch)} --json state,url,headRefOid`)
           if (pr.code !== 0 || String(JSON.parse(pr.out || "{}").state).toUpperCase() !== "MERGED") {
             return { content: `refused: the PR for ${record.branch} is not merged yet — the user merges` }
           }
-          record.prURL = JSON.parse(pr.out).url
+          const merged = JSON.parse(pr.out)
+          record.prURL = merged.url
+          record.mergedHead = merged.headRefOid ? String(merged.headRefOid) : undefined
+          updateSlice<SliceRecord>(canonical, input.issue, (current) => (current ? { ...current, mergedHead: record.mergedHead } : current))
           ensureLabel(canonical, "status:cleanup-pending")
           if (gh(canonical, `issue edit ${input.issue} --add-label status:cleanup-pending`).code !== 0) {
             return { content: `refused: the merge is verified but status:cleanup-pending could not be set; slice record retained for retry` }
@@ -1311,11 +1335,16 @@ export default Plugin.define({
             return { content: `refused: worktree removal failed — ${error?.message ?? error} (${cls.hint})` }
           }
           gitIn(canonical, `branch -d ${JSON.stringify(record.branch)}`)
-          const remoteNote = removeRemoteBranch(record.branch)
+          // The local cleanup is done: record that first, so a retry resumes here.
           updateSlice<SliceRecord>(canonical, input.issue, (current) => {
             if (current) current.cleanupComplete = true
             return current
           })
+          const remote = removeRemoteBranch(record.branch, record.mergedHead)
+          if (remote.retry) {
+            return { content: `slice #${input.issue} cleanup not finished: ${sandboxNote}, worktree and local branch removed, ${remote.note}; the slice record is kept so slice_finish (or the slice tick) retries` }
+          }
+          const remoteNote = remote.note
           const retired = await removeWorker(readSlice<SliceRecord>(canonical, input.issue) ?? record, context.sessionID)
           try {
             removeSlice(canonical, input.issue)
@@ -1387,6 +1416,13 @@ export default Plugin.define({
       }
     }
 
+    /** sandbox_gate passed on `head`, or on a commit `head` contains. */
+    const gatePassedOn = (record: SliceRecord, passed: string, head: string): boolean => {
+      if (!/^[0-9a-f]{7,64}$/i.test(passed) || !/^[0-9a-f]{7,64}$/i.test(head)) return false
+      if (head.startsWith(passed) || passed.startsWith(head)) return true
+      return gitIn(existsSync(record.directory) ? record.directory : canonical, `merge-base --is-ancestor ${passed} ${head}`).code === 0
+    }
+
     const tickDeps = (slug: { owner: string; name: string }): TickDeps => ({
       now: () => Date.now(),
       options: tickOptions,
@@ -1408,11 +1444,18 @@ export default Plugin.define({
       reviewConfig: (record) => parseReviewConfig(readFrontMatter(existsSync(record.directory) ? record.directory : canonical), REVIEW_DEFAULTS),
       gatePassed: (record, head) => {
         const passed = readGatePassed(canonical, String(record.issue))
-        if (!passed) return false
-        if (head.startsWith(passed) || passed.startsWith(head)) return true
-        return gitIn(existsSync(record.directory) ? record.directory : canonical, `merge-base --is-ancestor ${passed} ${head}`).code === 0
+        return passed ? gatePassedOn(record, passed, head) : false
       },
       sessionAlive,
+      sessionUpdated: async (sessionID) => {
+        try {
+          const session: any = await ctx.session.get({ sessionID: sessionID as any })
+          const at = Number(session?.time?.updated ?? session?.data?.time?.updated)
+          return Number.isFinite(at) && at > 0 ? at : undefined
+        } catch {
+          return undefined
+        }
+      },
       prompt: async (sessionID, text) => {
         await ctx.session.prompt({ sessionID: sessionID as any, text, delivery: "queue" } as any)
       },
@@ -1420,8 +1463,14 @@ export default Plugin.define({
         const session: any = await ctx.session.create({ title: `#${record.issue} ${record.title} (follow-up)`, location: { directory: record.directory } } as any)
         const sessionID = session?.id ?? session?.sessionID
         if (!sessionID) throw new Error("session create returned no session ID")
-        if (!await denyWorkerQuestions(sessionID)) throw new Error(`the question deny could not be installed on ${sessionID}`)
-        await ctx.session.command({ sessionID, name: "build", text: seed } as any)
+        try {
+          if (!await denyWorkerQuestions(sessionID)) throw new Error(`the question deny could not be installed on ${sessionID}`)
+          await ctx.session.command({ sessionID, name: "build", text: seed } as any)
+        } catch (error) {
+          // Never leave a half-set-up worker behind: the next tick starts clean.
+          await ctx.session.remove({ sessionID: sessionID as any }).catch(() => undefined)
+          throw error
+        }
         return sessionID
       },
       worktreeExists: (record) => Boolean(record.directory) && existsSync(record.directory),
@@ -1474,22 +1523,38 @@ export default Plugin.define({
         }
       },
       prBranches: () => {
-        const res = gh(canonical, "pr list --state all --limit 500 --json headRefName")
+        // Open or merged: an issue whose slice PR was closed unmerged may start again.
+        const res = gh(canonical, "pr list --state all --limit 500 --json headRefName,state")
         if (res.code !== 0) return "error"
         try {
-          return (JSON.parse(res.out || "[]") as any[]).map((p) => String(p.headRefName ?? ""))
+          return (JSON.parse(res.out || "[]") as any[])
+            .filter((p) => String(p.state ?? "").toUpperCase() !== "CLOSED")
+            .map((p) => String(p.headRefName ?? ""))
         } catch {
           return "error"
         }
       },
       itemState: (number) => {
-        const res = gh(canonical, `api repos/${slug.owner}/${slug.name}/issues/${number} -q '[.state, (.pull_request.merged_at // "")] | @tsv'`)
+        const res = gh(canonical, `api repos/${slug.owner}/${slug.name}/issues/${number} -q '[.state, (if .pull_request then "pr" else "issue" end), (.pull_request.merged_at // "")] | @tsv'`)
         if (res.code !== 0) return undefined
-        const [state, mergedAt] = res.out.trim().split("\t")
+        const [state, kind, mergedAt] = res.out.trim().split("\t")
         if (mergedAt) return "MERGED"
+        // A PR closed without merging did not deliver what it blocked.
+        if (kind === "pr" && state?.toLowerCase() === "closed") return "UNMERGED"
         return state ? state.toUpperCase() : undefined
       },
       start: async (issue) => (await startSlice!({ issue }, { fromTick: true })).content,
+      owed: () => readAutopilot(canonical).owed ?? [],
+      setOwed: (list) => {
+        updateAutopilot(canonical, (state) => ({ ...state, owed: list.length ? list : undefined }))
+      },
+      paused: () => {
+        try {
+          return readAutopilot(canonical).paused === true
+        } catch {
+          return true // unreadable: stop rather than guess
+        }
+      },
       log: (message) => console.log(`[oc-worktree] tick: ${message}`),
     })
 
@@ -1501,18 +1566,32 @@ export default Plugin.define({
       if (action === "pause" || action === "resume") {
         updateAutopilot(canonical, (state) => ({ ...state, paused: action === "pause", pausedAt: action === "pause" ? Date.now() : undefined }))
         return action === "pause"
-          ? "autopilot PAUSED for this project: the slice tick only reports until /autopilot resume. The in-session monitors keep running."
+          ? "autopilot PAUSED for this project: no new tick starts until /autopilot resume, and a pass already running stops before its next slice or start (it finishes the one step it is on). The in-session monitors keep running."
           : "autopilot RESUMED for this project: the next tick reconciles, cleans up and dispatches again."
       }
       if (action === "status") return autopilotStatus()
-      const state = readAutopilot(canonical)
+      let state: ReturnType<typeof readAutopilot>
+      try {
+        state = readAutopilot(canonical)
+      } catch (error: any) {
+        // Never take an unreadable pause flag for "running".
+        return `failed: the autopilot state could not be read (${error?.message ?? error}); nothing done`
+      }
       if (state.paused) {
         updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: "paused" } }))
         return "paused: nothing done (run /autopilot resume to continue)"
       }
-      if (!listSlices<SliceRecord>(canonical).length && !gh(canonical, "issue list --state open --label status:ready --limit 1 --json number -q length").out.trim().match(/^[1-9]/)) {
-        updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: "idle: no slices and nothing ready" } }))
-        return "idle: no slices and nothing ready"
+      if (!listSlices<SliceRecord>(canonical).length && !(state.owed ?? []).length) {
+        const ready = gh(canonical, "issue list --state open --label status:ready --limit 1 --json number -q length")
+        if (ready.code !== 0) {
+          const outcome = `failed: could not list ready issues (${ready.out.trim().slice(0, 200)})`
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
+          return outcome
+        }
+        if (!/^[1-9]/.test(ready.out.trim())) {
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: "idle: no slices and nothing ready" } }))
+          return "idle: no slices and nothing ready"
+        }
       }
       const release = tryTickLock(canonical)
       if (!release) return "busy: another tick is running for this project"
@@ -1548,7 +1627,7 @@ export default Plugin.define({
         const pending = (record.followUps ?? []).filter((f) => !f.sentAt).map((f) => f.kind)
         lines.push(
           `  #${record.issue} ${record.state}${(record.overlays ?? []).length ? ` [${record.overlays!.join(", ")}]` : ""} — ${record.prURL ?? "no PR yet"} — session ${record.sessionID ?? "-"} (${record.sessionID ? (alive ? "alive" : "gone") : "none"}) — ${progress} — rounds ${record.rounds ?? 0}/${tickOptions.maxRounds}` +
-          `${pending.length ? ` — sending ${pending.join(", ")}` : ""}${record.monitorAt ? ` — monitor polled ${ago(record.monitorAt)}` : " — no monitor poll recorded"}${record.blockedReason ? ` — blocked: ${record.blockedReason}` : ""}`,
+          `${record.waiting ? ` — waiting for ${record.waiting}` : ""}${pending.length ? ` — sending ${pending.join(", ")}` : ""}${record.monitorAt ? ` — monitor polled ${ago(record.monitorAt)}` : " — no monitor poll recorded"}${record.blockedReason ? ` — blocked: ${record.blockedReason}` : ""}`,
         )
       }
       return lines.join("\n")

@@ -209,4 +209,6 @@ The slice tick owns the PR's stage label. Every 10 minutes, autopilot on or off,
 
 The ticker labels; it never decides. For a PR at `status:merge-gate`, the Claude merge gate is the only decider: it merges, or swaps `status:merge-gate` for `claude:needs-human` with its `<!-- claude-merge-gate v1 decision=human sha=<head> -->` comment. When the head moves past a hand-off, `claude:needs-human` comes off and the PR goes back to `status:claude-review`. A `claude:needs-human` with no hand-off on record is the owner's hold and is kept.
 
+`owner:approved` (added with the owner's sign-off comment) records that the owner answered what the PR was handed to him for. After rework, Claude verifies only the new commits, and the merge gate treats the signed-off items and sensitive areas as settled; anything new still goes to the owner (ADR 0023).
+
 The issues a PR with no slice record closes (closing keywords, or the `slice/<n>-` branch) that are slices still at `status:ready` or `status:in-progress` move to `status:in-review`.

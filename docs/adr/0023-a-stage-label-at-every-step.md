@@ -63,6 +63,29 @@ label pass and the merge gate each set some labels at some steps.
    autopilot is off. The in-session monitor still adds `status:claude-review`
    but no longer removes it: the tick swaps it for the next label.
 
+## Owner sign-off: `owner:approved`
+
+When the owner has answered what a PR was handed to him for (the `human`
+items, the merge gate's reasons) but the PR still needs work (Rekalled #211,
+10 Dec 2026: answered, then a conflict with main to fix), he, or whoever
+records his answers on the PR, adds `owner:approved` with a comment saying
+what he signed off. It means "these questions are settled", not "merge
+whatever comes next":
+
+- The rework moves the head, so the ticker takes off the old
+  `claude:needs-human` and the PR goes back to `status:claude-review`.
+- The Claude review task checks only the new commits (a head-drift
+  verification, no new full review), then the PR moves to
+  `status:merge-gate`.
+- The merge gate treats the items and sensitive areas the owner signed off as
+  settled. It merges when every other gate passes, and hands the PR back only
+  for something new: a failing check or thread, a low score, a new `human`
+  item, a regression, or new commits that touch a sensitive area the owner
+  did not see.
+
+The ticker and the merge gate only read `owner:approved`; only the owner's
+decision puts it on. `claude:rereview` still asks for a fresh full review.
+
 ## The Claude stage is optional
 
 The Claude review, its check of fixes and the merge gate are an optional

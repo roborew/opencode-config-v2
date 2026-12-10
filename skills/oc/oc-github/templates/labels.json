@@ -14,6 +14,7 @@
   "status:conflict": "Conflicts with main: main is being merged in.",
   "status:merge-gate": "Stage 4: Claude signed off this version; the merge gate (hourly at :34) merges it or hands it to the owner.",
   "claude:needs-human": "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage.",
+  "owner:approved": "Owner answered the items raised on this PR; the merge gate treats them as settled.",
   "claude:skip": "Bypass the Claude review on this PR (Dependabot, docs-only).",
   "claude:rereview": "The human asks for one more full Claude review.",
   "status:blocked": "Cannot proceed; see the issue body for the reason.",

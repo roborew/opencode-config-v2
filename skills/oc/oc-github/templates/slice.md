@@ -27,13 +27,17 @@
      front matter apps: keys; plus area:db / area:infra / area:docs /
      risk:security where they apply. These become the issue's labels. -->
 
-## Size
+## Files likely touched
 
-{{size}}
-<!-- Size: S · Production: ~N lines / M files · Tests: ~N lines · Generated: ~N lines
-     Conservative estimate from the code this slice will touch, regenerated
-     code included (oc-github "Slice size"). Every slice is an S: an M or L is
-     split before the breakdown is approved. -->
+{{files_likely_touched}}
+<!-- from planning-and-task-breakdown: one path per line, regenerated files
+     included -->
+
+## Estimated scope
+
+{{estimated_scope}}
+<!-- Small: 1-2 files | Medium: 3-5 files, per planning-and-task-breakdown's
+     Task Sizing Guidelines. A Large slice is broken down before approval. -->
 
 ## Lifecycle workflows
 

@@ -63,6 +63,30 @@ label pass and the merge gate each set some labels at some steps.
    autopilot is off. The in-session monitor still adds `status:claude-review`
    but no longer removes it: the tick swaps it for the next label.
 
+## The Claude stage is optional
+
+The Claude review, its check of fixes and the merge gate are an optional
+add-on to this config, not part of the base flow: a setup with basic models
+alone has no Claude stage and works the same way. Without it a PR goes
+`status:in-review` (or `status:conflict`) → `claude:needs-human`, and the
+owner reviews and merges, as the base flow always had it.
+
+The recommended, more robust setup adds two scheduled Claude tasks that act
+on these labels (the owner's own setup, 10 Dec 2026):
+
+- **Claude review** (hourly at :04): picks up PRs labelled
+  `status:claude-review`, posts one adversarial review per PR and one check
+  of opencode's fixes, in the format of `docs/plan/claude-review-contract.md`.
+  It changes no labels.
+- **Claude merge gate** (hourly at :34): for each PR Claude signed off at its
+  head (`status:merge-gate`), merges it when every hard gate passes, or posts
+  its `decision=human` comment and swaps `status:merge-gate` for
+  `claude:needs-human`.
+
+`claude:needs-human` keeps its name for compatibility with those tasks and
+the Live Board, but it means "waiting on the owner" whether or not a Claude
+stage is set up.
+
 ## Consequences
 
 - After Claude answers, `status:claude-review` can stay up to one tick (10

@@ -37,7 +37,7 @@ export type CheckSnapshot = {
   state: string // pass | fail | pending | skipping | cancelled | neutral
 }
 
-export type PRComment = { author: string; createdAt: string; body: string }
+export type PRComment = { author: string; createdAt: string; body: string; /** last edit (CodeRabbit edits its summary comment in place) */ updatedAt?: string }
 
 export type PRSnapshot = {
   threads: ThreadSnapshot[]
@@ -50,7 +50,7 @@ export type PRSnapshot = {
   head?: string
   viewer?: string
   createdAt?: string
-  reviews?: { author: string; state: string }[]
+  reviews?: { author: string; state: string; submittedAt?: string }[]
   comments?: PRComment[]
   labels?: string[]
   labelEvents?: { name: string; createdAt: string }[]
@@ -149,8 +149,8 @@ export function parsePRGraphql(json: any): PRSnapshot {
     viewer: json?.data?.viewer?.login ? String(json.data.viewer.login) : undefined,
     createdAt: pr?.createdAt ? String(pr.createdAt) : undefined,
     commentCursor: pr?.comments?.pageInfo?.hasPreviousPage ? String(pr.comments.pageInfo.startCursor ?? "") || undefined : undefined,
-    reviews: nodes(pr?.reviews).map((r) => ({ author: login(r.author), state: String(r.state ?? "") })),
-    comments: nodes(pr?.comments).map((c) => ({ author: login(c.author), createdAt: String(c.createdAt ?? ""), body: String(c.body ?? "") })),
+    reviews: nodes(pr?.reviews).map((r) => ({ author: login(r.author), state: String(r.state ?? ""), ...(r.submittedAt ? { submittedAt: String(r.submittedAt) } : {}) })),
+    comments: nodes(pr?.comments).map((c) => ({ author: login(c.author), createdAt: String(c.createdAt ?? ""), body: String(c.body ?? ""), ...(c.updatedAt ? { updatedAt: String(c.updatedAt) } : {}) })),
     labels: nodes(pr?.labels).map((l) => String(l.name)),
     labelEvents: nodes(pr?.labelEvents)
       .filter((e) => e.label?.name)
@@ -174,13 +174,55 @@ export type ThreadGate = {
   waiting: string[]
   /** reviewers that have submitted a PR review, now or earlier */
   reviewed: string[]
-  /** reviewers due their one request comment */
-  requests: ThreadsReviewer[]
+  /** reviewers due a request comment; `key` names the request (once per key) */
+  requests: (ThreadsReviewer & { key: string })[]
   /** reviewers given up on */
   notes: string[]
+  /** reviewers whose bot said it is rate-limited, and when it can review again */
+  limited: { name: string; until: number }[]
 }
 
-/** Reviewed means a submitted PR review by an allowed author, on any head. */
+const LIMIT_NOTICE = /review limit reached|rate limited by coderabbit|rate limit exceeded/i
+
+/** Minutes until the bot can review again, from its notice ("available in 1 hour and 20 minutes"). */
+export function limitMinutes(body: string): number | undefined {
+  const m = body.match(/available in\s+(?:(\d+)\s*hours?)?\s*(?:and\s*)?(?:(\d+)\s*minutes?)?/i)
+  if (!m || (m[1] === undefined && m[2] === undefined)) return undefined
+  return Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)
+}
+
+/**
+ * A reviewer's rate-limit notice that is newer than its last review: the
+ * review it owes is held back, not refused (ADR 0023). Its time is the
+ * notice's last edit, since CodeRabbit edits its summary comment in place.
+ */
+export function limitNotice(snapshot: PRSnapshot, reviewer: ThreadsReviewer): { at: number; until: number } | undefined {
+  const allowed = byAuthor(reviewer.authors)
+  const notice = (snapshot.comments ?? [])
+    .filter((c) => allowed(c.author) && LIMIT_NOTICE.test(c.body))
+    .map((c) => ({ at: time(c.updatedAt ?? c.createdAt), body: c.body }))
+    .sort((x, y) => x.at - y.at)
+    .at(-1)
+  if (!notice) return undefined
+  const lastReview = Math.max(0, ...(snapshot.reviews ?? []).filter((r) => allowed(r.author) && r.state.toUpperCase() !== "PENDING").map((r) => time(r.submittedAt)))
+  if (lastReview >= notice.at) return undefined
+  return { at: notice.at, until: notice.at + (limitMinutes(notice.body) ?? 60) * 60_000 }
+}
+
+/** Whether a request comment for this reviewer was posted after `since`. */
+function requestedSince(snapshot: PRSnapshot, reviewer: ThreadsReviewer, since: number): boolean {
+  const text = reviewer.request?.trim()
+  if (!text) return false
+  return (snapshot.comments ?? []).some((c) => c.body.trim().startsWith(text) && time(c.createdAt) > since)
+}
+
+/**
+ * Reviewed means a submitted PR review by an allowed author, on any head,
+ * unless the reviewer has since said it is rate-limited: then the review it
+ * owes is waited for. A rate-limited reviewer is asked again once the time it
+ * gave has passed (once per notice), and given up on `rateLimitMaxHours`
+ * after the PR opened or its last review.
+ */
 export function threadGate(
   snapshot: PRSnapshot,
   reviewers: ThreadsReviewer[],
@@ -188,17 +230,32 @@ export function threadGate(
   openedAt: number,
   alreadyReviewed: string[] = [],
 ): ThreadGate {
-  const gate: ThreadGate = { waiting: [], reviewed: [], requests: [], notes: [] }
+  const gate: ThreadGate = { waiting: [], reviewed: [], requests: [], notes: [], limited: [] }
   const submitted = (snapshot.reviews ?? []).filter((r) => r.state.toUpperCase() !== "PENDING")
   for (const reviewer of reviewers) {
     const allowed = byAuthor(reviewer.authors)
-    if (alreadyReviewed.includes(reviewer.name) || submitted.some((r) => allowed(r.author))) {
+    const limit = limitNotice(snapshot, reviewer)
+    if (limit) {
+      const lastReview = Math.max(openedAt, ...submitted.filter((r) => allowed(r.author)).map((r) => time(r.submittedAt)))
+      const asked = requestedSince(snapshot, reviewer, limit.at)
+      if (now - lastReview >= (reviewer.rateLimitMaxHours ?? 6) * HOUR) {
+        gate.notes.push(`${reviewer.name} stayed rate-limited for ${reviewer.rateLimitMaxHours ?? 6} h`)
+      } else if (now >= limit.until + reviewer.timeoutHours * HOUR) {
+        gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h of its rate limit lifting`)
+      } else {
+        gate.waiting.push(reviewer.name)
+        gate.limited.push({ name: reviewer.name, until: limit.until })
+        if (reviewer.request && now >= limit.until && !asked) gate.requests.push({ ...reviewer, key: `${reviewer.name}@${limit.at}` })
+      }
+    } else if (alreadyReviewed.includes(reviewer.name) || submitted.some((r) => allowed(r.author))) {
       gate.reviewed.push(reviewer.name)
     } else if (now - openedAt >= reviewer.timeoutHours * HOUR) {
       gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h`)
     } else {
       gate.waiting.push(reviewer.name)
-      if (reviewer.request && now - openedAt >= reviewer.requestAfterMinutes * 60_000) gate.requests.push(reviewer)
+      if (reviewer.request && now - openedAt >= reviewer.requestAfterMinutes * 60_000 && !requestedSince(snapshot, reviewer, openedAt - 1)) {
+        gate.requests.push({ ...reviewer, key: reviewer.name })
+      }
     }
   }
   return gate

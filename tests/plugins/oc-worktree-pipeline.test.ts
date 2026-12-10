@@ -355,3 +355,19 @@ describe("pipelinePass", () => {
     expect(calls).toEqual([])
   })
 })
+
+describe("a rate-limited CodeRabbit on a PR no record owns (ADR 0023)", () => {
+  const withRabbit = parseReviewConfig(
+    ["---", "review:", "  reviewers:", "    coderabbit:", "      kind: threads", '      authors: ["coderabbitai[bot]"]', '      request: "@coderabbitai review"', "    claude:", "      kind: claude-contract", "      authors: [roborew]", "---", ""].join("\n"),
+    REVIEW_DEFAULTS,
+  )
+  const notice: PRComment = { author: "coderabbitai[bot]", createdAt: at(0), updatedAt: at(0.5), body: "> ## Review limit reached\n> **Next included review available in 20 minutes.**" }
+  it("stays status:in-review with the time it can review again, then asks once", () => {
+    const pr = view(HEAD, [notice])
+    const waiting = planPipeline(pr, withRabbit, T0 + 0.6 * HOUR)
+    expect(waiting).toMatchObject({ stage: "ci", add: ["status:in-review"] })
+    expect(waiting.why).toContain("rate-limited until 17:50 UTC")
+    expect(waiting.requests).toBeUndefined()
+    expect(planPipeline(pr, withRabbit, T0 + 0.9 * HOUR).requests).toEqual([{ key: `coderabbit@${T0 + 0.5 * HOUR}`, body: "@coderabbitai review" }])
+  })
+})

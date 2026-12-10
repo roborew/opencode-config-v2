@@ -86,6 +86,32 @@ whatever comes next":
 The ticker and the merge gate only read `owner:approved`; only the owner's
 decision puts it on. `claude:rereview` still asks for a fresh full review.
 
+## A rate-limited CodeRabbit is waited for, then asked again
+
+On 10 Dec 2026 CodeRabbit's free tier ran out several times an evening. Its
+answer, "Review limit reached… next review available in N minutes", is an
+edit to its summary comment, not a review, so the monitor ignored it: it asked
+once, waited an hour from the PR opening, then carried on without CodeRabbit
+even when the limit lifted minutes later. Nothing ever asked again.
+
+Now a thread reviewer's rate-limit notice that is newer than its last review
+(`limitNotice` in `plugins/oc-pr-monitor/lib.ts`) means the review it owes is
+held back, not refused:
+
+- The PR stays `status:in-review`, and the tick's reason says
+  "CodeRabbit (rate-limited until HH:MM UTC)".
+- The usual timeout is replaced by the time the notice gives. Once it passes,
+  the reviewer is asked again (its `request` comment), once per notice: the
+  monitor asks for its slice, the tick asks when the monitor is down, and the
+  label pass asks for a PR no record owns. Whether it was asked is read back
+  from the comments, so no memory is needed. If the bot is still limited it
+  edits its notice again, and the next ask waits for that time.
+- A notice after an earlier review means the new commits wait for that
+  review too.
+- It is given up on an hour after the limit lifted with no review, or
+  `rate_limit_max_hours` (default 6) after the PR opened or its last review,
+  with a note on READY; Kilo and Claude still review.
+
 ## The Claude stage is optional
 
 The Claude review, its check of fixes and the merge gate are an optional

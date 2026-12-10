@@ -9,6 +9,7 @@ import {
   type ClaudeComment,
   type ClaudeDecision,
   type ClaudeMemory,
+  type ThreadGate,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import type { SliceRecord } from "./lib"
@@ -82,6 +83,8 @@ export interface PipelineDeps {
   projectReviewConfig(): ReviewConfig
   issue(number: number): IssueState | undefined
   label(target: "issue" | "pr", number: number, add: string[], remove: string[]): boolean
+  /** post a PR comment (a review request); absent: the pass asks no reviewer */
+  comment?(number: number, body: string): boolean
 }
 
 export type PipelineStage =
@@ -94,7 +97,25 @@ export type PipelineStage =
   | "merge-gate" // Claude's sign-off covers the head: the merge gate decides
   | "owner" // the owner acts: merge gate handed it over, items open, timeout, no Claude stage, or an owner hold
 
-export type PipelinePlan = { stage: PipelineStage; label?: string; add: string[]; remove: string[]; why: string }
+export type PipelinePlan = {
+  stage: PipelineStage
+  label?: string
+  add: string[]
+  remove: string[]
+  why: string
+  /** thread reviewers due a request (first ask, or their rate limit has lifted) */
+  requests?: { key: string; body: string }[]
+}
+
+/** "CodeRabbit (rate-limited until 23:09 UTC)" for the reviewers still awaited. */
+export function waitingText(gate: ThreadGate): string {
+  return gate.waiting
+    .map((name) => {
+      const limited = gate.limited.find((l) => l.name === name)
+      return limited ? `${name} (rate-limited until ${new Date(limited.until).toISOString().slice(11, 16)} UTC)` : name
+    })
+    .join(", ")
+}
 
 const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b/gi
 
@@ -122,7 +143,9 @@ export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memo
   if (pr.mergeable !== "MERGEABLE") return { stage: "unknown", add: [], remove: [], why: "GitHub is still computing mergeability" }
   const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || now)
   if (!isReady(pr) || reviewers.waiting.length) {
-    return target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${reviewers.waiting.join(", ")}` : "waiting for CI and review threads")
+    const plan = target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${waitingText(reviewers)}` : "waiting for CI and review threads")
+    const requests = reviewers.requests.filter((r) => r.request).map((r) => ({ key: r.key, body: r.request! }))
+    return requests.length ? { ...plan, requests } : plan
   }
   if (!config.claude) return target("owner", PIPELINE.needsHuman, "this repo has no Claude stage, so the owner merges")
   if (labels.has("claude:skip")) return target("owner", PIPELINE.needsHuman, "claude:skip: no Claude sign-off, so the owner merges")
@@ -239,6 +262,13 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
       continue
     }
     const plan = planPipeline(pr, config, now, record?.claude ?? {})
+    // Slice PRs are asked by their monitor or the tick; a PR no record owns
+    // is asked here, once per request (read back from its comments).
+    if (!record && deps.comment) {
+      for (const request of plan.requests ?? []) {
+        if (deps.comment(pr.number, request.body)) lines.push(`PR #${pr.number}: asked for a review (${request.key})`)
+      }
+    }
     if (!plan.add.length && !plan.remove.length) continue
     if (deps.label("pr", pr.number, plan.add, plan.remove)) {
       const change = [...plan.add.map((l) => `+${l}`), ...plan.remove.map((l) => `-${l}`)].join(" ")

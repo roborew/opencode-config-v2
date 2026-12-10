@@ -112,8 +112,8 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
       state
       headRefOid
       createdAt
-      reviews(last:100){nodes{state author{__typename login}}}
-      comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
+      reviews(last:100){nodes{state submittedAt author{__typename login}}}
+      comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{createdAt updatedAt body author{__typename login}}}
       labels(first:50){nodes{name}}
       labelEvents:timelineItems(itemTypes:[LABELED_EVENT],last:50){nodes{... on LabeledEvent{createdAt label{name}}}}
       reviewThreads(first:100){nodes{id isResolved comments(last:1){nodes{body}}}}
@@ -126,7 +126,7 @@ const COMMENTS_QUERY = `
 query($owner:String!,$name:String!,$number:Int!,$before:String!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      comments(last:100,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt body author{__typename login}}}
+      comments(last:100,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt updatedAt body author{__typename login}}}
     }
   }
 }`
@@ -278,10 +278,11 @@ export default Plugin.define({
     }
 
     /** Post a reviewer's request comment, once per PR. */
-    const postRequest = async (watch: WatchRecord, reviewer: ThreadsReviewer) => {
-      if (watch.requested?.includes(reviewer.name)) return
+    /** Once per key: the reviewer's name for the first ask, name@notice after a rate limit. */
+    const postRequest = async (watch: WatchRecord, reviewer: ThreadsReviewer & { key: string }) => {
+      if (watch.requested?.includes(reviewer.key)) return
       // Recorded first, so a restart mid-post cannot repeat it.
-      watch.requested = [...(watch.requested ?? []), reviewer.name]
+      watch.requested = [...(watch.requested ?? []), reviewer.key]
       await save(watch)
       try {
         // An argument vector: the text comes from the repo and must not reach a shell.
@@ -289,7 +290,7 @@ export default Plugin.define({
       } catch (e: any) {
         console.error(`[oc-pr-monitor] could not request a ${reviewer.name} review on PR #${watch.pr}: ${e?.message ?? e}`)
         // Retry only when gh itself reported failure; a timeout may have posted.
-        if (typeof e?.code === "number") watch.requested = watch.requested.filter((n) => n !== reviewer.name)
+        if (typeof e?.code === "number") watch.requested = watch.requested.filter((n) => n !== reviewer.key)
       }
     }
 

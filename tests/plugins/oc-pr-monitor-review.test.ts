@@ -8,6 +8,7 @@ import {
   parsePRGraphql,
   readyComment,
   threadGate,
+  limitMinutes,
   type ClaudeReview,
   type PRComment,
   type PRSnapshot,
@@ -119,7 +120,7 @@ describe("review config", () => {
     const config = parseReviewConfig(frontMatter(fullConfig))
     expect(config.errors).toEqual([])
     expect(config.threads).toEqual([
-      { name: "coderabbit", kind: "threads", authors: ["coderabbitai[bot]"], request: "@coderabbitai review", requestAfterMinutes: 15, timeoutHours: 1 },
+      { name: "coderabbit", kind: "threads", authors: ["coderabbitai[bot]"], request: "@coderabbitai review", requestAfterMinutes: 15, timeoutHours: 1, rateLimitMaxHours: 6 },
     ])
     expect(config.claude).toEqual({ name: "claude", kind: "claude-contract", authors: ["owner-login"], timeoutHours: 3 })
   })
@@ -239,6 +240,57 @@ describe("thread-reviewer gate", () => {
 
   it("remembers a review that has dropped out of the fetched window", () => {
     expect(run(snap(), 90, ["coderabbit"])).toMatchObject({ waiting: [], notes: [] })
+  })
+})
+
+describe("a rate-limited thread reviewer (ADR 0023)", () => {
+  const reviewers = parseReviewConfig(frontMatter(fullConfig)).threads
+  const run = (snapshot: PRSnapshot, minutes: number, reviewed: string[] = []) =>
+    threadGate(snapshot, reviewers, T0 + minutes * 60_000, T0, reviewed)
+  const min = (m: number) => new Date(T0 + m * 60_000).toISOString()
+  // opencode-config-v2 #31, 22:49: CodeRabbit edited its summary in place.
+  const limited = (editedAt: number, wait = "20 minutes") => ({
+    author: "coderabbitai[bot]",
+    createdAt: min(0),
+    updatedAt: min(editedAt),
+    body: `<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> ## Review limit reached\n> **Next included review available in ${wait}.**`,
+  })
+  const asked = (minute: number) => ({ author: "roborew", createdAt: min(minute), body: "@coderabbitai review" })
+
+  it("reads the wait from the notice", () => {
+    expect(limitMinutes("Next included review available in 20 minutes.")).toBe(20)
+    expect(limitMinutes("available in 1 hour and 5 minutes")).toBe(65)
+    expect(limitMinutes("available in 2 hours")).toBe(120)
+    expect(limitMinutes("no time given")).toBeUndefined()
+  })
+
+  it("waits for the limit to lift instead of giving up at the usual timeout", () => {
+    const gate = run(snap({ comments: [asked(15), limited(16, "90 minutes")] }), 70)
+    expect(gate).toMatchObject({ waiting: ["coderabbit"], requests: [], notes: [] })
+    expect(gate.limited).toEqual([{ name: "coderabbit", until: T0 + 106 * 60_000 }])
+  })
+
+  it("asks again once the limit has lifted, once per notice", () => {
+    expect(run(snap({ comments: [asked(15), limited(16)] }), 36).requests.map((r) => r.key)).toEqual([`coderabbit@${T0 + 16 * 60_000}`])
+    expect(run(snap({ comments: [asked(15), limited(16), asked(37)] }), 40).requests).toEqual([])
+    // Still limited: CodeRabbit edits the notice again, and the next ask is due when that lifts.
+    const again = run(snap({ comments: [asked(15), asked(37), limited(38)] }), 58)
+    expect(again.requests.map((r) => r.key)).toEqual([`coderabbit@${T0 + 38 * 60_000}`])
+  })
+
+  it("a review after the notice ends the wait", () => {
+    const reviews = [{ author: "coderabbitai[bot]", state: "COMMENTED", submittedAt: min(40) }]
+    expect(run(snap({ comments: [limited(16)], reviews }), 41)).toMatchObject({ waiting: [], reviewed: ["coderabbit"], limited: [] })
+  })
+
+  it("a notice after an earlier review means the new commits wait for CodeRabbit", () => {
+    const reviews = [{ author: "coderabbitai[bot]", state: "COMMENTED", submittedAt: min(10) }]
+    expect(run(snap({ comments: [limited(100)], reviews }), 105, ["coderabbit"])).toMatchObject({ waiting: ["coderabbit"], reviewed: [] })
+  })
+
+  it("gives up after rate_limit_max_hours, or an hour after the limit lifted with no review", () => {
+    expect(run(snap({ comments: [limited(300, "90 minutes")] }), 361).notes).toEqual(["coderabbit stayed rate-limited for 6 h"])
+    expect(run(snap({ comments: [limited(16)], }), 97).notes).toEqual(["coderabbit did not review within 1 h of its rate limit lifting"])
   })
 })
 

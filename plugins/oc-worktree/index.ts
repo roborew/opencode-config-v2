@@ -1790,6 +1790,7 @@ export default Plugin.define({
           return undefined
         }
       },
+      comment: (number, body) => gh(canonical, `pr comment ${number} --body ${shellQuote(body)}`).code === 0,
       label: (target, number, add, remove) => {
         for (const label of add) ensureNewLabel(label)
         const flags = [...add.map((l) => `--add-label ${shellQuote(l)}`), ...remove.map((l) => `--remove-label ${shellQuote(l)}`)].join(" ")

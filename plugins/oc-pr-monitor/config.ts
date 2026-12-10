@@ -14,6 +14,8 @@ export type ThreadsReviewer = {
   request?: string
   requestAfterMinutes: number
   timeoutHours: number
+  /** give up on a rate-limited reviewer this long after the PR opened or its last review */
+  rateLimitMaxHours?: number
 }
 
 export type ClaudeReviewer = {
@@ -226,6 +228,7 @@ export function parseReviewConfig(frontMatter: string, defaults: ReviewDefaults 
         request: typeof entry.request === "string" && entry.request ? entry.request : undefined,
         requestAfterMinutes: positive("request_after_minutes", defaults.requestAfterMinutes),
         timeoutHours: positive("timeout_hours", defaults.threadsTimeoutHours),
+        rateLimitMaxHours: positive("rate_limit_max_hours", 6),
       })
     } else if (entry.kind === "claude-contract") {
       claude.push({ name, kind: "claude-contract", authors, timeoutHours: positive("timeout_hours", defaults.claudeTimeoutHours) })

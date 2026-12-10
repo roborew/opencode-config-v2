@@ -11,7 +11,7 @@ import {
   type ClaudeReview,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
-import { STAGE_LABEL_SPECS, planPipeline, pipelinePass, type PipelineDeps } from "./pipeline"
+import { STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
 import { isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
@@ -216,6 +216,8 @@ export type Decision =
   | { kind: "ready"; notes: string[] }
   | { kind: "labels"; add: string[]; remove: string[]; state?: SliceRecord["state"]; /** the PR's stage label only: not mirrored on the issue */ prOnly?: boolean }
   | { kind: "wait"; why: string }
+  /** ask a thread reviewer for its review (the monitor is down, or its rate limit has lifted) */
+  | { kind: "request"; key: string; body: string }
 
 /**
  * What one open slice PR needs, from GitHub alone. The Claude stage uses the
@@ -278,8 +280,12 @@ export function decide(input: {
 
   // 3. The human hand-off: threads, ci-ok, thread reviewers, then Claude.
   const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || record.createdAt)
+  // A reviewer due a request (its rate limit has lifted) is asked here when no
+  // live monitor will ask; the request is read back from the comments, so it
+  // is posted once.
+  if (!input.monitorAlive) for (const r of reviewers.requests) if (r.request) decisions.push({ kind: "request", key: r.key, body: r.request })
   if (!isReady(pr) || reviewers.waiting.length) {
-    const why = reviewers.waiting.length ? `a review from ${reviewers.waiting.join(", ")}` : "CI and review threads"
+    const why = reviewers.waiting.length ? `a review from ${waitingText(reviewers)}` : "CI and review threads"
     decisions.push({ kind: "wait", why })
     return { decisions }
   }
@@ -458,6 +464,8 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
           await dispatch(deps, current, pr, decision, maxRounds, report)
         } else if (decision.kind === "ready") {
           await announceReady(deps, current, pr, decision.notes, report)
+        } else if (decision.kind === "request") {
+          if (deps.comment("pr", pr.number, decision.body)) report.lines.push(`#${current.issue}: asked for a review again (${decision.key})`)
         } else if (decision.kind === "wait") {
           why = decision.why
         }

@@ -653,16 +653,16 @@ export default Plugin.define({
         async (_input, context) => {
           const wt = await sessionDir(context.sessionID)
           const contract = parseTestContract(readFrontMatter(wt))
-          const log = gitIn(wt, 'log --no-merges --format="%H%x1f%s" main..HEAD')
+          const log = gitIn(wt, 'log --no-merges --format="%H%x1f%s%x1f%an" main..HEAD')
           if (!log) return { content: "no commits on this slice yet" }
           const commits: CommitInfo[] = log
             .split("\n")
             .filter(Boolean)
             .reverse()
             .map((line) => {
-              const [sha, subject] = line.split("\x1f")
+              const [sha, subject, author] = line.split("\x1f")
               const files = gitIn(wt, `diff-tree --no-commit-id --name-only -r ${sha}`).split("\n").filter(Boolean)
-              return { sha, subject, files }
+              return { sha, subject, files, author }
             })
           const result = redgreenCheck(commits, contract, await evidenceBySha())
           if (result.ok) return { content: `redgreen_check OK (${commits.length} commits checked)` }

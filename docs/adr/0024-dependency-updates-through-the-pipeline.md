@@ -17,8 +17,11 @@ opened it.
 ## Decision
 
 1. **A new PR is labelled at once.** `prmon_watch`, which `/ship` calls right
-   after `gh pr create`, adds `status:in-review` to a PR with no stage label.
-   The tick owns the label from then on (ADR 0023).
+   after `gh pr create`, adds `status:in-review` to a PR with no stage label,
+   under the tick's lock and after a fresh read of the labels (a running tick
+   labels it itself). When the monitor moves the PR to the Claude stage, it
+   swaps `status:in-review` for `status:claude-review` in one edit. The tick
+   owns the label from then on (ADR 0023).
 2. **Dependency-bot PRs are in the pipeline.** PRs by Dependabot or Renovate
    (`dependencyBot` in `plugins/oc-worktree/pipeline.ts`) get the stage label
    pass like any PR: `status:in-review` while CI and the bot reviews run, then
@@ -29,19 +32,27 @@ opened it.
    are done, or Claude asking for changes), the label pass opens one slice
    issue for it, labelled `slice`, `status:ready` and `dependencies`, with the
    marker `<!-- oc-adopt v1 pr=<n> -->`, and comments on the PR. The issue
-   tells the worker to merge the bot's branch into its own slice branch, fix
-   what broke, answer the review items, and open a slice PR that
-   `Supersedes #<n>`. From there it is an ordinary slice: the autopilot starts
-   it when a slot is free, and its PR goes through every gate.
+   tells the worker to cherry-pick the bot's commits into its own slice branch
+   (keeping their author), run `sandbox_test` before any fix, fix what broke,
+   answer the review items, and open a slice PR that `Supersedes #<n>`. From
+   there it is an ordinary slice: the autopilot starts it when a slot is free,
+   and its PR goes through every gate.
+   - **Red/green:** `redgreen_check` classes a commit authored by Dependabot or
+     Renovate as `dependency`. A failing `sandbox_test` on it is the slice's
+     RED, so the fix commit after it needs a passing run; a bump that broke
+     nothing needs no evidence. The same files committed by anyone else are an
+     ordinary code commit.
    - opencode never pushes to the bot's branch and never closes its PR: the
      bot closes it once main has the update.
    - The bot's PR shows `status:changes-requested` ("opencode is fixing this
      dependency update in #<issue>") until then.
-   - A PR is taken over once: the issue list (any state, label
-     `dependencies`) is the record. If it cannot be read, nothing is taken
-     over that tick.
+   - A PR is taken over once: the issues labelled `dependencies`, any state,
+     read across every page, are the record. If they cannot be read, nothing
+     is taken over that tick. A take-over comment that failed is posted on a
+     later tick.
    - A conflict is not taken over: the bot rebases its own branch.
-   - A PR the owner labels `claude:skip` goes to him, as before.
+   - A PR the owner labels `claude:skip` goes to him, as before, and is never
+     taken over.
 
 ## Consequences
 

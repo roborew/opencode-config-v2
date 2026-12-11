@@ -643,18 +643,24 @@ export function bootstrapEvidence(input: { sha: string; service: string; args: s
 
 // ---------------------------------------------------------------- red / green
 
-export type CommitClass = "test" | "generated" | "code" | "empty"
+export type CommitClass = "test" | "generated" | "code" | "empty" | "dependency"
 
 export interface CommitInfo {
   sha: string
   subject: string
   files: string[]
+  /** the commit's author name (git %an), when known */
+  author?: string
 }
+
+/** Commits a dependency bot authored, cherry-picked into a take-over slice (ADR 0024). */
+const DEPENDENCY_BOT_AUTHOR = /^(dependabot|renovate)(\[bot\])?$/i
 
 /** A commit is test-only when every file matches a test glob; generated when every file matches a generated glob. */
 export function classifyCommit(commit: CommitInfo, contract: TestContract): CommitClass {
   const files = commit.files
   if (files.length === 0) return "empty"
+  if (DEPENDENCY_BOT_AUTHOR.test((commit.author ?? "").trim())) return "dependency"
   if (files.every((f) => matchesAny(f, contract.testGlobs))) return "test"
   if (files.every((f) => matchesAny(f, contract.generatedGlobs))) return "generated"
   return "code"
@@ -707,6 +713,13 @@ export function redgreenCheck(
   for (const { commit, cls } of classes) {
     const evidence = evidenceBySha.get(commit.sha) ?? []
     if (cls === "empty" || cls === "generated") continue
+    if (cls === "dependency") {
+      // An imported dependency update (ADR 0024) is its own RED when it breaks
+      // the tests: a failing record on it means the next code commit needs a
+      // passing one. An update that broke nothing needs no evidence.
+      pendingRed = evidence.some((e) => !e.passed) ? { sha: commit.sha } : undefined
+      continue
+    }
     if (cls === "test") {
       const failed = evidence.some((e) => !e.passed)
       if (!failed) {

@@ -1797,11 +1797,13 @@ export default Plugin.define({
         // Every take-over issue, open or closed, so a PR is taken over once.
         // The label is made first, so a repo without it reads an empty list.
         ensureNewLabel(DEPENDENCY_LABEL)
-        const res = gh(canonical, `issue list --state all --label ${DEPENDENCY_LABEL} --limit 500 --json number,body`)
+        // Every page, so the record is complete however many there are.
+        const res = gh(canonical, `api --paginate ${shellQuote(`repos/${slug.owner}/${slug.name}/issues?state=all&labels=${DEPENDENCY_LABEL}&per_page=100`)} --jq ${shellQuote(".[] | {number, body}")}`)
         if (res.code !== 0) return "error"
         try {
           const found = new Map<number, number>()
-          for (const raw of JSON.parse(res.out || "[]") as any[]) {
+          for (const line of res.out.split("\n").filter((l) => l.trim())) {
+            const raw = JSON.parse(line)
             const pr = adoptedPR(String(raw.body ?? ""))
             if (pr && !found.has(pr)) found.set(pr, Number(raw.number))
           }

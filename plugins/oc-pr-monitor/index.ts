@@ -22,7 +22,7 @@ import { casClaudeMemory, isClaimed, issueStatus, statusRemovals, type ReadyAnno
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { feedbackKey } from "../oc-worktree/tick"
-import { readSlice, updateSlice } from "../shared/slice-store"
+import { readSlice, tryTickLock, updateSlice } from "../shared/slice-store"
 
 /**
  * oc-pr-monitor — namespace "prmon": prmon_watch, prmon_status.
@@ -258,10 +258,13 @@ export default Plugin.define({
       const has = watch.seenLabels ? watch.seenLabels.includes(CLAUDE_LABEL) : Boolean(watch.prLabelled)
       if (on === has) return
       if (on) ensureClaudeLabel(watch)
-      const update = gh(`pr edit ${watch.pr} --${on ? "add" : "remove"}-label ${CLAUDE_LABEL}`, watch.repoDir)
+      // Entering the Claude stage swaps out the first stage label in the same
+      // edit, so the PR never shows two stages.
+      const swap = on && watch.seenLabels?.includes(PIPELINE.inReview) ? ` --remove-label ${PIPELINE.inReview}` : ""
+      const update = gh(`pr edit ${watch.pr} --${on ? "add" : "remove"}-label ${CLAUDE_LABEL}${swap}`, watch.repoDir)
       if (update.code === 0) {
         watch.prLabelled = on
-        if (watch.seenLabels) watch.seenLabels = on ? [...watch.seenLabels, CLAUDE_LABEL] : watch.seenLabels.filter((l) => l !== CLAUDE_LABEL)
+        if (watch.seenLabels) watch.seenLabels = on ? [...watch.seenLabels.filter((l) => l !== PIPELINE.inReview), CLAUDE_LABEL] : watch.seenLabels.filter((l) => l !== CLAUDE_LABEL)
       }
       else console.error(`[oc-pr-monitor] PR #${watch.pr}: could not ${on ? "add" : "remove"} ${CLAUDE_LABEL}; will retry`)
     }
@@ -272,12 +275,28 @@ export default Plugin.define({
      * left alone (the tick moved it on). Returns a note for a failed edit.
      */
     const labelNewPR = (pr: number, labels: string[], repoDir: string): string => {
-      if (labels.some((l) => STAGE_LABELS.includes(l))) return ""
-      const spec = STAGE_LABEL_SPECS[PIPELINE.inReview]!
-      gh(`label create ${PIPELINE.inReview} --force --color ${spec.color} --description ${JSON.stringify(spec.description)}`, repoDir)
-      if (gh(`pr edit ${pr} --add-label ${PIPELINE.inReview}`, repoDir).code === 0) return ""
-      console.error(`[oc-pr-monitor] PR #${pr}: could not add ${PIPELINE.inReview}; the tick adds it`)
-      return `(could not label PR #${pr} ${PIPELINE.inReview}; the next tick does) `
+      const staged = (list: string[]) => list.some((l) => STAGE_LABELS.includes(l))
+      if (staged(labels)) return ""
+      // Under the tick's lock, so the tick never labels the PR at the same
+      // time; a running tick labels it itself.
+      const release = tryTickLock(canonical)
+      if (!release) return ""
+      try {
+        const fresh = gh(`pr view ${pr} --json labels`, repoDir)
+        if (fresh.code !== 0) return ""
+        try {
+          if (staged((JSON.parse(fresh.out).labels ?? []).map((l: any) => String(typeof l === "string" ? l : l?.name ?? "")))) return ""
+        } catch {
+          return ""
+        }
+        const spec = STAGE_LABEL_SPECS[PIPELINE.inReview]!
+        gh(`label create ${PIPELINE.inReview} --force --color ${spec.color} --description ${JSON.stringify(spec.description)}`, repoDir)
+        if (gh(`pr edit ${pr} --add-label ${PIPELINE.inReview}`, repoDir).code === 0) return ""
+        console.error(`[oc-pr-monitor] PR #${pr}: could not add ${PIPELINE.inReview}; the tick adds it`)
+        return `(could not label PR #${pr} ${PIPELINE.inReview}; the next tick does) `
+      } finally {
+        release()
+      }
     }
 
     /** Write this watch's Claude memory to the slice record the tick reads. */

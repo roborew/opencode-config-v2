@@ -218,6 +218,21 @@ describe("red/green classification and check", () => {
     expect(redgreenCheck(commits, contract, evidence).ok).toBe(true)
   })
 
+  it("a Dependabot commit that breaks the tests is the RED for the fix after it (ADR 0024)", () => {
+    const bump = { ...commit("dep1", "Bump vite from 7.1.1 to 7.1.2", ["package.json", "pnpm-lock.yaml"]), author: "dependabot[bot]" }
+    expect(classifyCommit(bump, contract)).toBe("dependency")
+    const fix = commit("fix1", "adapt to vite 7.1.2", ["apps/api/app/main.py"])
+    const red = { sha: "dep1", service: "api-test", args: [], passed: false, exitCode: 1, at: 1 }
+    const green = { sha: "fix1", service: "api-test", args: [], passed: true, exitCode: 0, at: 2 }
+    expect(redgreenCheck([bump, fix], contract, new Map([["dep1", [red]], ["fix1", [green]]])).ok).toBe(true)
+    // The fix still needs its passing run.
+    expect(redgreenCheck([bump, fix], contract, new Map([["dep1", [red]]])).violations[0]!.kind).toBe("missing-green")
+    // A bump that broke nothing needs no evidence on its own.
+    expect(redgreenCheck([bump], contract, new Map()).ok).toBe(true)
+    // The same files by anyone else are an ordinary code commit.
+    expect(classifyCommit({ ...bump, author: "roborew" }, contract)).toBe("code")
+  })
+
   it("flags a code commit with no preceding failing test-only commit", () => {
     const commits = [commit("c1", "code", ["apps/api/app/main.py"])]
     const evidence = new Map([["c1", [{ sha: "c1", service: "api-test", args: [], passed: true, exitCode: 0, at: 1 }]]])

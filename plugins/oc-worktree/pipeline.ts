@@ -302,10 +302,11 @@ export function adoptionIssue(pr: Pick<OpenPR, "number" | "headRefName" | "autho
       "",
       `Land the update in #${pr.number} (${what}) so it passes every gate.`,
       "",
-      `1. Bring the bot's change into this slice branch: \`git fetch origin ${pr.headRefName}\`, then \`git merge --no-edit FETCH_HEAD\`.`,
-      `2. Fix what the update breaks (${reason}): adapt the code and tests to the new version. Keep the version the bot chose; if that version cannot work, say so in the PR body and stop at BLOCKED.`,
-      `3. Fix or answer every open review thread and Claude item on #${pr.number}: they apply to this slice too.`,
-      `4. Open this slice's PR with \`Closes #<this issue>\` and \`Supersedes #${pr.number}\`. Never push to the bot's branch and never close #${pr.number}: the bot closes it once main has the update.`,
+      `1. Bring the bot's commits into this slice branch as they are, keeping their author: \`git fetch origin ${pr.headRefName}\`, then \`git cherry-pick $(git merge-base HEAD FETCH_HEAD)..FETCH_HEAD\`. Never merge the branch, and never edit or squash those commits.`,
+      "2. Run sandbox_test before any fix. A failing run is this slice's RED: redgreen_check treats a commit by Dependabot or Renovate as the failing step, so the fix commit after it needs a passing run (ADR 0024). An update that breaks nothing needs no RED.",
+      `3. Fix what the update breaks (${reason}): adapt the code and tests to the new version. Keep the version the bot chose; if that version cannot work, say so in the PR body and stop at BLOCKED.`,
+      `4. Fix or answer every open review thread and Claude item on #${pr.number}: they apply to this slice too.`,
+      `5. Open this slice's PR with \`Closes #<this issue>\` and \`Supersedes #${pr.number}\`. Never push to the bot's branch and never close #${pr.number}: the bot closes it once main has the update.`,
       "",
       "## Acceptance criteria",
       "",
@@ -370,7 +371,8 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
       continue
     }
     let plan = planPipeline(pr, config, now, record?.claude ?? {})
-    if (depBot && !record && deps.adoptions && plan.stage !== "unknown") {
+    // claude:skip keeps a dependency PR with the owner: it is never taken over.
+    if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {
       adoptions ??= deps.adoptions()
       if (adoptions === "error") {
         lines.push(`PR #${pr.number}: take-over issues could not be read; labelled as usual`)
@@ -383,12 +385,21 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
           if (issue) {
             adoptions.set(pr.number, issue)
             lines.push(`PR #${pr.number}: ${reason}; opencode takes it over in #${issue}`)
-            deps.comment?.(pr.number, `opencode is taking this update over in #${issue} (${reason}). The fix lands in that slice's PR, which supersedes this one; the bot closes this PR once main has the update.\n\n<!-- oc-adopt v1 issue=${issue} -->`)
           } else {
             lines.push(`PR #${pr.number}: ${reason}, but the take-over issue could not be opened; retried next tick`)
           }
         }
-        if (issue) plan = adoptedPlan(pr, issue)
+        if (issue) {
+          // The PR says where its fix is; a failed comment is posted next tick.
+          const marker = `<!-- oc-adopt v1 issue=${issue} -->`
+          if (deps.comment && !(pr.comments ?? []).some((c) => c.body.includes(marker))) {
+            const why = reason ? ` (${reason})` : ""
+            if (!deps.comment(pr.number, `opencode is taking this update over in #${issue}${why}. The fix lands in that slice's PR, which supersedes this one; the bot closes this PR once main has the update.\n\n${marker}`)) {
+              lines.push(`PR #${pr.number}: the take-over comment for #${issue} could not be posted; retried next tick`)
+            }
+          }
+          plan = adoptedPlan(pr, issue)
+        }
       }
     }
     // Slice PRs are asked by their monitor or the tick; a PR no record owns

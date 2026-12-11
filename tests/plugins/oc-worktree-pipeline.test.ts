@@ -478,10 +478,34 @@ describe("dependency-bot PRs go through the pipeline (ADR 0024)", () => {
   })
 
   it("a PR already taken over is never taken over twice, and keeps status:changes-requested", async () => {
-    const { labels, issues, comments } = await run([bot(42, { labels: ["status:changes-requested"] })], (n) => ({ ...failing(n), labels: ["status:changes-requested"] }), { adoptions: new Map([[42, 300]]) })
+    const posted = { author: "roborew", createdAt: at(1), body: "opencode is taking this update over in #300.\n\n<!-- oc-adopt v1 issue=300 -->" }
+    const { labels, issues, comments } = await run(
+      [bot(42, { labels: ["status:changes-requested"] })],
+      (n) => ({ ...failing(n), labels: ["status:changes-requested"], comments: [posted] }),
+      { adoptions: new Map([[42, 300]]) },
+    )
     expect(issues).toEqual([])
     expect(comments).toEqual([])
     expect(labels).toEqual([])
+  })
+
+  it("a take-over comment that failed is posted on a later tick, without a second issue (CodeRabbit, PR 33)", async () => {
+    const { issues, comments } = await run([bot(42, { labels: ["status:changes-requested"] })], (n) => ({ ...failing(n), labels: ["status:changes-requested"] }), { adoptions: new Map([[42, 300]]) })
+    expect(issues).toEqual([])
+    expect(comments).toEqual([{ number: 42, body: expect.stringContaining("<!-- oc-adopt v1 issue=300 -->") }])
+  })
+
+  it("a dependency PR the owner labelled claude:skip is never taken over (CodeRabbit, PR 33)", async () => {
+    const { issues, labels } = await run([bot(49, { labels: ["claude:skip"] })], (n) => ({ ...failing(n), labels: ["claude:skip"] }))
+    expect(issues).toEqual([])
+    expect(labels).toEqual([{ target: "pr", number: 49, add: ["status:in-review"], remove: [] }])
+  })
+
+  it("the take-over issue cherry-picks the bot's commits and records the RED first", async () => {
+    const { issues } = await run([bot(42)], failing)
+    expect(issues[0]!.body).toContain("git cherry-pick $(git merge-base HEAD FETCH_HEAD)..FETCH_HEAD")
+    expect(issues[0]!.body).toContain("Run sandbox_test before any fix")
+    expect(issues[0]!.body).not.toContain("git merge --no-edit")
   })
 
   it("a conflict, or a PR still waiting on CI or a reviewer, is not taken over: the bot rebases its own branch", async () => {

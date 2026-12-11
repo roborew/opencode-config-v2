@@ -608,12 +608,15 @@ async function dispatch(
   const known = (record.followUps ?? []).find((f) => f.key === key)
   if (known?.sentAt) return // sent once already
 
-  // Count the round once per key, across sessions and restarts.
+  // Count the round once per key, across sessions and restarts. A new Claude
+  // review (a first review, or the owner's claude:rereview) starts its own
+  // budget, and merging main to clear a conflict is not a review round.
   let rounds = record.rounds ?? 0
+  const newReview = kind === "claude" && !key.endsWith(" correction")
   deps.update(record.issue, (r) => {
     if (!r) return r
     if (!(r.roundKeys ?? []).includes(key)) {
-      r.rounds = (r.rounds ?? 0) + 1
+      r.rounds = newReview ? 1 : kind === "conflict" ? r.rounds ?? 0 : (r.rounds ?? 0) + 1
       r.roundKeys = keep(r.roundKeys, key)
     }
     rounds = r.rounds ?? 0
@@ -622,7 +625,7 @@ async function dispatch(
     return r
   })
   if (rounds > maxRounds) {
-    const reason = `the PR did not converge within ${maxRounds} review rounds (last: ${kind})`
+    const reason = `the PR did not converge within ${maxRounds} review rounds (last: ${kind}); if fixes for a Claude review are pushed but unanswered, post the contract response comment for it before going idle`
     report.lines.push(`#${record.issue}: BLOCKED, ${reason}`)
     await deps.block(record, reason)
     return

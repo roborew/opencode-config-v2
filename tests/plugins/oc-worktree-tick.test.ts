@@ -279,10 +279,28 @@ describe("reconciler: the Claude stage", () => {
 
   it("keeps the round cap across sessions and blocks past it", async () => {
     const h = harness({ records: [slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] })] })
-    h.world.prs.set(73, prView({ comments: [review(T0)] }))
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }, { name: "tests", state: "fail" }] }))
     await h.tick()
     expect(h.to("worker-73")).toEqual([])
     expect(h.world.blocked[0]!.reason).toContain("5 review rounds")
+    expect(h.world.blocked[0]!.reason).toContain("post the contract response comment")
+  })
+
+  it("a new Claude review gets its own round budget (Blocshed #78: claude:rereview after 5 rounds)", async () => {
+    const h = harness({ records: [slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] })] })
+    h.world.prs.set(73, prView({ comments: [review(T0)] }))
+    await h.tick()
+    expect(h.world.blocked).toEqual([])
+    expect(h.to("worker-73")).toHaveLength(1)
+    expect(h.record()!.rounds).toBe(1)
+  })
+
+  it("merging main to clear a conflict is not a review round", async () => {
+    const h = harness({ records: [slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] })] })
+    h.world.prs.set(73, prView({ mergeable: "CONFLICTING" }))
+    await h.tick()
+    expect(h.world.blocked).toEqual([])
+    expect(h.record()!.rounds).toBe(5)
   })
 })
 

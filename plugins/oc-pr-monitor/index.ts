@@ -71,6 +71,8 @@ type WatchRecord = {
   owner: string
   name: string
   round: number
+  /** the Claude review the round budget was last reset for (a new review gets its own budget) */
+  roundReview?: string
   lastSnapshot?: PRSnapshot
   pendingWake?: WakeSummary
   prURL?: string
@@ -537,7 +539,7 @@ export default Plugin.define({
       await ctx.session
         .prompt({
           sessionID: watch.sessionID,
-          text: `Slice #${watch.slice} is BLOCKED after ${maxRounds} review rounds. Post a short handover summary and go idle.`,
+          text: `Slice #${watch.slice} is BLOCKED after ${maxRounds} review rounds. If you pushed fixes for a Claude review you have not answered yet, post the contract response comment for it first (each item fixed with its commits, or declined with a reason). Then post a short handover summary and go idle.`,
           delivery: "queue",
         })
         .catch(() => { })
@@ -713,6 +715,13 @@ export default Plugin.define({
 
       if (claude?.action === "wake") {
         leaveClaudeWait(watch)
+        // A new Claude review (a first review, or the owner's claude:rereview)
+        // gets its own round budget: rounds spent before it are not held
+        // against the fixes it asks for.
+        if (!claude.key.endsWith(" correction") && watch.roundReview !== claude.review.key) {
+          watch.roundReview = claude.review.key
+          watch.round = 0
+        }
         if (fresh.state !== "in-review") {
           if (!await setSliceState(watch, "in-review") || !isCurrent(watch)) return
           if (wasReady) {

@@ -26,8 +26,10 @@ label pass and the merge gate each set some labels at some steps.
 ## Decision
 
 1. **The opencode ticker owns the stage label.** Every open non-draft PR
-   (bots excepted) carries exactly one of these, read off GitHub every tick
-   and swapped in one edit, so the PR is never without one:
+   (bots other than Dependabot and Renovate excepted, ADR 0024) carries exactly
+   one of these, read off GitHub every tick and swapped in one edit, so the PR
+   is never without one. `prmon_watch` adds `status:in-review` to a new PR as
+   soon as `/ship` opens it, so it is not blank until the next tick:
 
    | Stage | Label |
    |---|---|
@@ -146,5 +148,5 @@ stage is set up.
   `claude:needs-human` (a prompt change outside this repo).
 - A `claude:needs-human` the owner adds by hand is kept until he removes it, as long as no hand-off for an older version is on record (a merge gate `decision=human`, an open-items verification, or a Claude timeout): new commits clear that one. Use
   `claude:no-automerge` to stop the merge gate from merging.
-- Bot PRs (Dependabot) are still not labelled: labelling them
-  `status:claude-review` would start Claude reviews nobody asked for.
+- Bot PRs (Dependabot) were not labelled here. ADR 0024 brings Dependabot
+  and Renovate PRs into the pipeline, Claude review included.

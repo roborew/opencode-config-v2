@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
 import { claudeGate, parseClaudeComment, type PRComment, type PRSnapshot } from "../../plugins/oc-pr-monitor/lib"
 import { issueStatus, type SliceRecord } from "../../plugins/oc-worktree/lib"
-import { closedIssues, issueMoves, pipelinePass, planPipeline, STAGE_LABELS, type OpenPR, type PipelineDeps } from "../../plugins/oc-worktree/pipeline"
+import { adoptedPR, closedIssues, dependencyBot, issueMoves, needsWork, pipelinePass, planPipeline, STAGE_LABELS, type OpenPR, type PipelineDeps } from "../../plugins/oc-worktree/pipeline"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 
 const REVIEWED = "4bef202000000000000000000000000000000000"
@@ -388,5 +388,152 @@ describe("CodeRabbit review of PR 31: hand-offs and timeouts", () => {
     const memory = { closedAt: T0 + 4 * HOUR, closedHead: REVIEWED, note: "Claude review not received within 3 h" }
     const pr = view(HEAD, [], { labels: ["claude:needs-human"] })
     expect(planPipeline(pr, config, now, memory)).toMatchObject({ stage: "review", add: ["status:claude-review"], remove: ["claude:needs-human"] })
+  })
+})
+
+describe("dependency-bot PRs go through the pipeline (ADR 0024)", () => {
+  const bot = (number: number, extra: Partial<OpenPR> = {}): OpenPR => ({
+    number,
+    headRefName: `dependabot/npm_and_yarn/vite-7.1.2`,
+    isDraft: false,
+    labels: [],
+    author: "app/dependabot",
+    bot: true,
+    body: "Bumps vite from 7.1.1 to 7.1.2.",
+    title: "Bump vite from 7.1.1 to 7.1.2",
+    ...extra,
+  })
+  const run = async (
+    prs: OpenPR[],
+    prView: (n: number) => PRView,
+    opts: { adoptions?: Map<number, number> | "error"; created?: number | undefined } = {},
+  ) => {
+    const labels: { target: string; number: number; add: string[]; remove: string[] }[] = []
+    const issues: { title: string; body: string; labels: string[] }[] = []
+    const comments: { number: number; body: string }[] = []
+    const deps: PipelineDeps = {
+      now: () => T0 + 3 * HOUR,
+      records: () => [],
+      openPRs: () => prs,
+      prView: async (n) => prView(n),
+      projectReviewConfig: () => config,
+      issue: () => undefined,
+      label: (target, number, add, remove) => {
+        labels.push({ target, number, add, remove })
+        return true
+      },
+      comment: (number, body) => {
+        comments.push({ number, body })
+        return true
+      },
+      adoptions: () => opts.adoptions ?? new Map(),
+      createIssue: (title, body, l) => {
+        issues.push({ title, body, labels: l })
+        return "created" in opts ? opts.created : 300
+      },
+    }
+    const lines = await pipelinePass(deps)
+    return { labels, issues, comments, lines }
+  }
+  const green = (n: number) => view(HEAD, [], { number: n, headRefName: "dependabot/npm_and_yarn/vite-7.1.2" })
+  const failing = (n: number) => view(HEAD, [], { number: n, headRefName: "dependabot/npm_and_yarn/vite-7.1.2", checks: [{ name: "ci-ok", state: "fail" }, { name: "test", state: "fail" }] })
+
+  it("knows the dependency bots, and only those", () => {
+    for (const a of ["app/dependabot", "dependabot[bot]", "dependabot", "app/renovate", "renovate[bot]"]) expect(dependencyBot(a)).toBe(true)
+    for (const a of ["app/release-please", "github-actions[bot]", "roborew", "dependabot-fan"]) expect(dependencyBot(a)).toBe(false)
+  })
+
+  it("a passing Dependabot PR is labelled like any other and goes on to the Claude review; nothing is taken over", async () => {
+    const { labels, issues, comments } = await run([bot(40)], green)
+    expect(labels).toEqual([{ target: "pr", number: 40, add: ["status:claude-review"], remove: [] }])
+    expect(issues).toEqual([])
+    expect(comments).toEqual([])
+  })
+
+  it("other bots stay out of the pipeline", async () => {
+    const { labels } = await run([bot(41, { author: "app/release-please" })], green)
+    expect(labels).toEqual([])
+  })
+
+  it("failing checks: opencode takes it over in a slice issue, says so on the PR, and labels it status:changes-requested", async () => {
+    const { labels, issues, comments, lines } = await run([bot(42, { labels: ["status:in-review"] })], (n) => ({ ...failing(n), labels: ["status:in-review"] }))
+    expect(issues).toHaveLength(1)
+    expect(issues[0]!.labels).toEqual(["slice", "status:ready", "dependencies"])
+    expect(issues[0]!.title).toBe("Land dependency update #42: Bump vite from 7.1.1 to 7.1.2")
+    expect(issues[0]!.body).toContain("git fetch origin dependabot/npm_and_yarn/vite-7.1.2")
+    expect(issues[0]!.body).toContain("failing checks: ci-ok, test")
+    expect(adoptedPR(issues[0]!.body)).toBe(42)
+    expect(comments).toEqual([{ number: 42, body: expect.stringContaining("<!-- oc-adopt v1 issue=300 -->") }])
+    expect(labels).toEqual([{ target: "pr", number: 42, add: ["status:changes-requested"], remove: ["status:in-review"] }])
+    expect(lines.join("\n")).toContain("opencode takes it over in #300")
+  })
+
+  it("Claude asking for changes on a Dependabot PR is taken over too", async () => {
+    // The review fixture is for PR 171.
+    const changes = (n: number) => view(REVIEWED, [review(0.1)], { number: n, headRefName: "dependabot/x" })
+    expect(planPipeline(changes(171), config, T0 + 3 * HOUR)).toMatchObject({ stage: "changes" })
+    const { issues } = await run([bot(171, { headRefName: "dependabot/x" })], changes)
+    expect(issues).toHaveLength(1)
+    expect(issues[0]!.body).toContain("Claude asked for changes")
+  })
+
+  it("a PR already taken over is never taken over twice, and keeps status:changes-requested", async () => {
+    const posted = { author: "roborew", createdAt: at(1), body: "opencode is taking this update over in #300.\n\n<!-- oc-adopt v1 issue=300 -->" }
+    const { labels, issues, comments } = await run(
+      [bot(42, { labels: ["status:changes-requested"] })],
+      (n) => ({ ...failing(n), labels: ["status:changes-requested"], comments: [posted] }),
+      { adoptions: new Map([[42, 300]]) },
+    )
+    expect(issues).toEqual([])
+    expect(comments).toEqual([])
+    expect(labels).toEqual([])
+  })
+
+  it("a take-over comment that failed is posted on a later tick, without a second issue (CodeRabbit, PR 33)", async () => {
+    const { issues, comments } = await run([bot(42, { labels: ["status:changes-requested"] })], (n) => ({ ...failing(n), labels: ["status:changes-requested"] }), { adoptions: new Map([[42, 300]]) })
+    expect(issues).toEqual([])
+    expect(comments).toEqual([{ number: 42, body: expect.stringContaining("<!-- oc-adopt v1 issue=300 -->") }])
+  })
+
+  it("a dependency PR the owner labelled claude:skip is never taken over (CodeRabbit, PR 33)", async () => {
+    const { issues, labels } = await run([bot(49, { labels: ["claude:skip"] })], (n) => ({ ...failing(n), labels: ["claude:skip"] }))
+    expect(issues).toEqual([])
+    expect(labels).toEqual([{ target: "pr", number: 49, add: ["status:in-review"], remove: [] }])
+  })
+
+  it("the take-over issue cherry-picks the bot's commits and records the RED first", async () => {
+    const { issues } = await run([bot(42)], failing)
+    expect(issues[0]!.body).toContain("git cherry-pick $(git merge-base HEAD FETCH_HEAD)..FETCH_HEAD")
+    expect(issues[0]!.body).toContain("Run sandbox_test before any fix")
+    expect(issues[0]!.body).not.toContain("git merge --no-edit")
+  })
+
+  it("a conflict, or a PR still waiting on CI or a reviewer, is not taken over: the bot rebases its own branch", async () => {
+    const conflict = (n: number) => view(HEAD, [], { number: n, mergeable: "CONFLICTING" })
+    const pending = (n: number) => view(HEAD, [], { number: n, checks: [{ name: "ci-ok", state: "pending" }] })
+    for (const pr of [conflict, pending]) expect((await run([bot(44)], pr)).issues).toEqual([])
+  })
+
+  it("open review threads once the reviewers are done are taken over", async () => {
+    const threads = (n: number) => view(HEAD, [], { number: n, threads: [{ id: "t1", resolved: false, lastBody: "use the new API" }] })
+    const { issues } = await run([bot(45)], threads)
+    expect(issues[0]!.body).toContain("review threads are open")
+  })
+
+  it("a failed issue create posts nothing and is retried next tick; unreadable take-overs fall back to the usual label", async () => {
+    const failed = await run([bot(46)], failing, { created: undefined })
+    expect(failed.comments).toEqual([])
+    expect(failed.labels).toEqual([{ target: "pr", number: 46, add: ["status:in-review"], remove: [] }])
+    expect(failed.lines.join("\n")).toContain("retried next tick")
+    const unreadable = await run([bot(47)], failing, { adoptions: "error" })
+    expect(unreadable.issues).toEqual([])
+    expect(unreadable.labels).toEqual([{ target: "pr", number: 47, add: ["status:in-review"], remove: [] }])
+  })
+
+  it("needsWork reads the plan", () => {
+    const pr = failing(48)
+    expect(needsWork(pr, planPipeline(pr, config, T0 + 3 * HOUR))).toBe("failing checks: ci-ok, test")
+    const ok = green(48)
+    expect(needsWork(ok, planPipeline(ok, config, T0 + 3 * HOUR))).toBeUndefined()
   })
 })

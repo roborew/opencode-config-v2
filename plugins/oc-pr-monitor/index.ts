@@ -20,8 +20,9 @@ import {
 } from "./lib"
 import { casClaudeMemory, isClaimed, issueStatus, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
+import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { feedbackKey } from "../oc-worktree/tick"
-import { readSlice, updateSlice } from "../shared/slice-store"
+import { readSlice, tryTickLock, updateSlice } from "../shared/slice-store"
 
 /**
  * oc-pr-monitor — namespace "prmon": prmon_watch, prmon_status.
@@ -257,12 +258,45 @@ export default Plugin.define({
       const has = watch.seenLabels ? watch.seenLabels.includes(CLAUDE_LABEL) : Boolean(watch.prLabelled)
       if (on === has) return
       if (on) ensureClaudeLabel(watch)
-      const update = gh(`pr edit ${watch.pr} --${on ? "add" : "remove"}-label ${CLAUDE_LABEL}`, watch.repoDir)
+      // Entering the Claude stage swaps out the first stage label in the same
+      // edit, so the PR never shows two stages.
+      const swap = on && watch.seenLabels?.includes(PIPELINE.inReview) ? ` --remove-label ${PIPELINE.inReview}` : ""
+      const update = gh(`pr edit ${watch.pr} --${on ? "add" : "remove"}-label ${CLAUDE_LABEL}${swap}`, watch.repoDir)
       if (update.code === 0) {
         watch.prLabelled = on
-        if (watch.seenLabels) watch.seenLabels = on ? [...watch.seenLabels, CLAUDE_LABEL] : watch.seenLabels.filter((l) => l !== CLAUDE_LABEL)
+        if (watch.seenLabels) watch.seenLabels = on ? [...watch.seenLabels.filter((l) => l !== PIPELINE.inReview), CLAUDE_LABEL] : watch.seenLabels.filter((l) => l !== CLAUDE_LABEL)
       }
       else console.error(`[oc-pr-monitor] PR #${watch.pr}: could not ${on ? "add" : "remove"} ${CLAUDE_LABEL}; will retry`)
+    }
+
+    /**
+     * The first stage label on a PR that has none: status:in-review, with its
+     * plain-English description. A PR that already carries a stage label is
+     * left alone (the tick moved it on). Returns a note for a failed edit.
+     */
+    const labelNewPR = (pr: number, labels: string[], repoDir: string): string => {
+      const staged = (list: string[]) => list.some((l) => STAGE_LABELS.includes(l))
+      if (staged(labels)) return ""
+      // Under the tick's lock, so the tick never labels the PR at the same
+      // time; a running tick labels it itself.
+      const release = tryTickLock(canonical)
+      if (!release) return ""
+      try {
+        const fresh = gh(`pr view ${pr} --json labels`, repoDir)
+        if (fresh.code !== 0) return ""
+        try {
+          if (staged((JSON.parse(fresh.out).labels ?? []).map((l: any) => String(typeof l === "string" ? l : l?.name ?? "")))) return ""
+        } catch {
+          return ""
+        }
+        const spec = STAGE_LABEL_SPECS[PIPELINE.inReview]!
+        gh(`label create ${PIPELINE.inReview} --force --color ${spec.color} --description ${JSON.stringify(spec.description)}`, repoDir)
+        if (gh(`pr edit ${pr} --add-label ${PIPELINE.inReview}`, repoDir).code === 0) return ""
+        console.error(`[oc-pr-monitor] PR #${pr}: could not add ${PIPELINE.inReview}; the tick adds it`)
+        return `(could not label PR #${pr} ${PIPELINE.inReview}; the next tick does) `
+      } finally {
+        release()
+      }
     }
 
     /** Write this watch's Claude memory to the slice record the tick reads. */
@@ -956,16 +990,18 @@ export default Plugin.define({
               .then((s: any) => s?.location?.directory)
               .catch(() => ctx.location.directory)
             : ctx.location.directory
-          const view = gh(`pr view ${input.pr} --json url,headRefName,headRefOid`, repoDir)
+          const view = gh(`pr view ${input.pr} --json url,headRefName,headRefOid,labels`, repoDir)
           if (view.code !== 0) return { content: `BLOCKED: gh pr view ${input.pr} failed: ${view.out.trim().slice(0, 200)}` }
           let url: string
           let headRefName: string
           let headOid: string
+          let prLabels: string[]
           try {
             const detail = JSON.parse(view.out)
             url = String(detail.url ?? "")
             headRefName = String(detail.headRefName ?? "")
             headOid = String(detail.headRefOid ?? "")
+            prLabels = (detail.labels ?? []).map((l: any) => String(typeof l === "string" ? l : l?.name ?? ""))
           } catch {
             return { content: `BLOCKED: could not parse gh pr view ${input.pr}` }
           }
@@ -1028,7 +1064,10 @@ export default Plugin.define({
             return { content: `BLOCKED: could not register the replacement watch: ${e?.message ?? e}` }
           }
           await arm(watch)
-          return { content: `watching PR #${input.pr} (slice #${input.slice}): interval ${intervalMs}ms, round cap ${maxRounds}. Going idle — the monitor wakes this session only on change.` }
+          // A new PR is never unlabelled (ADR 0023): status:in-review from the
+          // moment it is watched; the tick owns the stage label from then on.
+          const labelled = labelNewPR(input.pr, prLabels, repoDir)
+          return { content: `${labelled}watching PR #${input.pr} (slice #${input.slice}): interval ${intervalMs}ms, round cap ${maxRounds}. Going idle — the monitor wakes this session only on change.` }
         }),
       } as any)
 

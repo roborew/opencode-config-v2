@@ -56,7 +56,7 @@ export const STAGE_LABEL_SPECS: Record<string, { color: string; description: str
   [PIPELINE.inReview]: { color: "c5def5", description: "Stage 1: CI, bot reviews and review threads are running or being fixed." },
   [PIPELINE.conflict]: { color: "b60205", description: "Conflicts with main: main is being merged in." },
   [PIPELINE.claudeReview]: { color: "5319e7", description: "Stage 2: waiting for the Claude review, or Claude's check of new commits." },
-  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review." },
+  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review, or fixing a dependency update in a slice." },
   [PIPELINE.mergeGate]: { color: "0e8a16", description: "Stage 4: Claude signed off this version; the merge gate (hourly at :34) merges it or hands it to the owner." },
   [PIPELINE.needsHuman]: { color: "fbca04", description: "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage." },
 }
@@ -71,6 +71,7 @@ export type OpenPR = {
   /** true when GitHub says the author is a bot (Dependabot, Renovate) */
   bot: boolean
   body: string
+  title?: string
 }
 
 export type IssueState = { number: number; state: string; labels: string[] }
@@ -86,6 +87,13 @@ export interface PipelineDeps {
   label(target: "issue" | "pr", number: number, add: string[], remove: string[]): boolean
   /** post a PR comment (a review request); absent: the pass asks no reviewer */
   comment?(number: number, body: string): boolean
+  /**
+   * The issues that took over a dependency-bot PR, keyed by the PR (their
+   * `oc-adopt` marker, ADR 0024), or "error". Absent: no take-overs.
+   */
+  adoptions?(): Map<number, number> | "error"
+  /** open an issue with these labels; its number, or undefined on failure */
+  createIssue?(title: string, body: string, labels: string[]): number | undefined
 }
 
 export type PipelineStage =
@@ -243,6 +251,94 @@ export function issueMoves(pr: Pick<OpenPR, "body" | "headRefName">, read: (n: n
   return moves
 }
 
+// ------------------------------------------------ dependency bots (ADR 0024) --
+
+/** Dependency bots whose PRs go through the pipeline like any other PR. */
+export function dependencyBot(author: string): boolean {
+  return /^(app\/)?(dependabot|renovate)(\[bot\])?$/i.test(author.trim())
+}
+
+/** The label a take-over slice issue carries (Dependabot's own label). */
+export const DEPENDENCY_LABEL = "dependencies"
+
+const ADOPT_MARKER = /<!-- oc-adopt v1 pr=(\d+) -->/
+
+/** The PR a take-over issue's body names, from its marker. */
+export function adoptedPR(body: string): number | undefined {
+  const m = (body ?? "").match(ADOPT_MARKER)
+  return m ? Number(m[1]) : undefined
+}
+
+/** Check states that need a fix, the same set the monitor wakes the worker on. */
+const FAILED_CHECK = ["fail", "error", "cancelled"]
+
+/**
+ * Why a dependency-bot PR needs opencode, or undefined while it does not:
+ * failing checks, review threads left open once the reviewers are done, or
+ * Claude asking for changes. A conflict is the bot's to fix (it rebases its
+ * own branch), and a PR still waiting on CI or reviewers just waits.
+ */
+export function needsWork(pr: PRView, plan: PipelinePlan): string | undefined {
+  if (plan.stage === "changes") return "Claude asked for changes"
+  if (plan.stage !== "ci") return undefined
+  const failed = pr.checks.filter((c) => FAILED_CHECK.includes(c.state.toLowerCase())).map((c) => c.name)
+  if (failed.length) return `failing checks: ${failed.join(", ")}`
+  if (pr.threads.some((t) => !t.resolved) && !plan.why.startsWith("waiting for a review")) return "review threads are open"
+  return undefined
+}
+
+/** The slice issue that takes a dependency-bot PR over (ADR 0024). */
+export function adoptionIssue(pr: Pick<OpenPR, "number" | "headRefName" | "author" | "title">, reason: string): { title: string; body: string; labels: string[] } {
+  const what = pr.title?.trim() || `the dependency update in #${pr.number}`
+  return {
+    title: `Land dependency update #${pr.number}: ${what}`.slice(0, 200),
+    labels: ["slice", "status:ready", DEPENDENCY_LABEL],
+    body: [
+      "## Parent PRD",
+      "",
+      `None: a dependency update opened by ${pr.author} in #${pr.number}, taken over by opencode because ${reason} (ADR 0024).`,
+      "",
+      "## What to build",
+      "",
+      `Land the update in #${pr.number} (${what}) so it passes every gate.`,
+      "",
+      `1. Bring the bot's commits into this slice branch as they are, keeping their author: \`git fetch origin ${pr.headRefName}\`, then \`git cherry-pick $(git merge-base HEAD FETCH_HEAD)..FETCH_HEAD\`. Never merge the branch, and never edit or squash those commits.`,
+      "2. Run sandbox_test before any fix. A failing run is this slice's RED: redgreen_check treats a commit by Dependabot or Renovate as the failing step, so the fix commit after it needs a passing run (ADR 0024). An update that breaks nothing needs no RED.",
+      `3. Fix what the update breaks (${reason}): adapt the code and tests to the new version. Keep the version the bot chose; if that version cannot work, say so in the PR body and stop at BLOCKED.`,
+      `4. Fix or answer every open review thread and Claude item on #${pr.number}: they apply to this slice too.`,
+      `5. Open this slice's PR with \`Closes #<this issue>\` and \`Supersedes #${pr.number}\`. Never push to the bot's branch and never close #${pr.number}: the bot closes it once main has the update.`,
+      "",
+      "## Acceptance criteria",
+      "",
+      `- The dependency is at the version #${pr.number} sets, and sandbox_gate passes.`,
+      `- Every failing check, review thread and Claude item on #${pr.number} is fixed or answered.`,
+      "",
+      "## Estimated scope",
+      "",
+      "The bot's manifest and lockfile changes plus the fixes; over 15 files is a signal to stop at BLOCKED and say why.",
+      "",
+      "## Lifecycle workflows",
+      "",
+      "None beyond core; declared judgment triggers reviewed as not applicable; final diff to recheck.",
+      "",
+      "## Contract change",
+      "",
+      "No, unless the update changes a generated contract: then regenerate it through generator_service.",
+      "",
+      `<!-- oc-adopt v1 pr=${pr.number} -->`,
+    ].join("\n"),
+  }
+}
+
+/** The stage label for a dependency-bot PR opencode took over: its fix is under way in a slice. */
+function adoptedPlan(pr: PRView, issue: number): PipelinePlan {
+  const labels = new Set(pr.labels ?? [])
+  const label = PIPELINE.changesRequested
+  // A claude:needs-human the owner put on stays beside it, as his hold.
+  const remove = STAGE_LABELS.filter((l) => l !== label && l !== PIPELINE.needsHuman && labels.has(l))
+  return { stage: "changes", label, add: labels.has(label) ? [] : [label], remove, why: `opencode is fixing this dependency update in #${issue}` }
+}
+
 /**
  * One pass over the open PRs. With `includeOwned` (the autopilot is off, so
  * `decide` does not run) slice PRs are labelled here too, from their slice's
@@ -255,8 +351,12 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
   const records = new Map(deps.records().map((r) => [r.branch, r]))
   const config = deps.projectReviewConfig()
   const now = deps.now()
+  let adoptions: Map<number, number> | "error" | undefined
   for (const listed of prs) {
-    if (listed.isDraft || listed.bot) continue
+    if (listed.isDraft) continue
+    const depBot = dependencyBot(listed.author)
+    // Other bots (release tooling and the like) stay out of the pipeline.
+    if (listed.bot && !depBot) continue
     const record = records.get(listed.headRefName)
     if (record && !options.includeOwned) continue
     if (!record && !listed.labels.includes("claude:skip")) {
@@ -270,7 +370,38 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
       if (!pr || !pr.complete) lines.push(`PR #${listed.number}: could not be read in full; labels left as they are`)
       continue
     }
-    const plan = planPipeline(pr, config, now, record?.claude ?? {})
+    let plan = planPipeline(pr, config, now, record?.claude ?? {})
+    // claude:skip keeps a dependency PR with the owner: it is never taken over.
+    if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {
+      adoptions ??= deps.adoptions()
+      if (adoptions === "error") {
+        lines.push(`PR #${pr.number}: take-over issues could not be read; labelled as usual`)
+      } else {
+        let issue = adoptions.get(pr.number)
+        const reason = issue ? undefined : needsWork(pr, plan)
+        if (reason && deps.createIssue) {
+          const draft = adoptionIssue(listed, reason)
+          issue = deps.createIssue(draft.title, draft.body, draft.labels)
+          if (issue) {
+            adoptions.set(pr.number, issue)
+            lines.push(`PR #${pr.number}: ${reason}; opencode takes it over in #${issue}`)
+          } else {
+            lines.push(`PR #${pr.number}: ${reason}, but the take-over issue could not be opened; retried next tick`)
+          }
+        }
+        if (issue) {
+          // The PR says where its fix is; a failed comment is posted next tick.
+          const marker = `<!-- oc-adopt v1 issue=${issue} -->`
+          if (deps.comment && !(pr.comments ?? []).some((c) => c.body.includes(marker))) {
+            const why = reason ? ` (${reason})` : ""
+            if (!deps.comment(pr.number, `opencode is taking this update over in #${issue}${why}. The fix lands in that slice's PR, which supersedes this one; the bot closes this PR once main has the update.\n\n${marker}`)) {
+              lines.push(`PR #${pr.number}: the take-over comment for #${issue} could not be posted; retried next tick`)
+            }
+          }
+          plan = adoptedPlan(pr, issue)
+        }
+      }
+    }
     // Slice PRs are asked by their monitor or the tick; a PR no record owns
     // is asked here, once per request (read back from its comments).
     if (!record && deps.comment) {

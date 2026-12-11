@@ -13,7 +13,7 @@ import monitorPlugin from "../../plugins/oc-pr-monitor/index"
 import { watchStorageKey } from "../../plugins/oc-pr-monitor/lib"
 import type { SliceRecord } from "../../plugins/oc-worktree/lib"
 import { feedbackKey } from "../../plugins/oc-worktree/tick"
-import { readSlice, removeSlice, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
+import { readSlice, removeSlice, tryTickLock, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
 
 const prURL = "https://github.com/example/app/pull/12"
 const tempDirs: string[] = []
@@ -122,6 +122,40 @@ describe("PR monitor coordinator lifecycle", () => {
   afterEach(() => {
     vi.useRealTimers()
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  it("labels a new PR status:in-review when the watch starts, and leaves a staged PR alone (ADR 0023)", async () => {
+    const { tools } = await setupMonitor(5, () => githubResponse())
+    let labels: { name: string }[] = []
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states", labels }))
+      return Buffer.from("")
+    })
+    const edits = () => mocks.execSync.mock.calls.map((c) => String(c[0])).filter((c) => c.includes("gh pr edit 12"))
+
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    expect(edits()).toEqual([expect.stringContaining("--add-label status:in-review")])
+    expect(mocks.execSync.mock.calls.some((c) => String(c[0]).includes("gh label create status:in-review --force"))).toBe(true)
+
+    mocks.execSync.mockClear()
+    labels = [{ name: "status:claude-review" }]
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    expect(edits()).toEqual([])
+  })
+
+  it("leaves the label to a tick that holds the lock (CodeRabbit, PR 33)", async () => {
+    const { tools, canonical } = await setupMonitor(5, () => githubResponse())
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states", labels: [] }))
+      return Buffer.from("")
+    })
+    const release = tryTickLock(canonical)!
+    try {
+      await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    } finally {
+      release()
+    }
+    expect(mocks.execSync.mock.calls.some((c) => String(c[0]).includes("gh pr edit 12 --add-label status:in-review"))).toBe(false)
   })
 
   it("keeps watching after READY, resumes for late feedback, and reports MERGED", async () => {
@@ -757,6 +791,8 @@ describe("PR monitor coordinator lifecycle", () => {
       expect(m.state()).toBe("claude-review")
       expect(m.commands).toContainEqual(expect.stringContaining("gh issue edit 7 --add-label status:claude-review"))
       expect(m.commands).toContainEqual(expect.stringContaining("gh pr edit 12 --add-label status:claude-review"))
+      // The first stage label watch added goes in the same edit (CodeRabbit, PR 33).
+      expect(m.commands).toContainEqual("gh pr edit 12 --add-label status:claude-review --remove-label status:in-review")
       expect(m.prompt).not.toHaveBeenCalled()
       expect(m.readyComments()).toEqual([])
 

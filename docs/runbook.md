@@ -87,7 +87,9 @@ Off by default. A repo opts in through `AGENTS.md` front matter (ask
 Create the labels once per repo: `status:claude-review`, `claude:skip`,
 `claude:rereview`.
 
-- **Skip Claude** on a PR: add `claude:skip` (Dependabot, docs-only).
+- **Skip Claude** on a PR: add `claude:skip` (docs-only). Dependabot and
+  Renovate PRs go through Claude; opencode takes a broken one over in a slice
+  (ADR 0024).
 - **Re-run Claude:** first remove `claude:skip` if the PR has it (skip wins),
   then add `claude:rereview`. If the PR already carries it, remove
   it and add it again; only the newest addition counts. Later commits never

@@ -25,7 +25,7 @@ opencode opens PR
 Rules:
 - Claude does one full review per PR. It never re-reviews because of new commits. The only way to get a second full review is the human adding the label `claude:rereview`.
 - **A sign-off covers one head.** Claude's sign-off is the newest verification of the newest review (its `sha=`), or a `clear` review (its `sha=`). When the PR head moves past that SHA, the monitor and the slice tick put `status:claude-review` back. Claude then posts another verification (same `review_sha`, `sha=` the new head) that checks only the commits since the last signed-off SHA: did they regress a verified item, or add something that would have been `required`? The merge gate only acts on a PR whose head is covered.
-- PRs labelled `claude:skip` (e.g. Dependabot, docs-only) go straight from CodeRabbit-READY to `status:ready`.
+- PRs labelled `claude:skip` (e.g. docs-only) go straight from CodeRabbit-READY to `status:ready`.
 - If no Claude review arrives within 3 hours of `status:claude-review` being set, the monitor goes to `status:ready` anyway and says so in its READY comment, so a missed or failed Claude run never blocks the human.
 - Items with severity `human` are never acted on by opencode; they are for the owner (merge order, spec contradictions, product decisions).
 
@@ -196,7 +196,7 @@ Whatever the result, the PR goes to the human next. Verification never starts an
 
 ## A stage label at every step (ADR 0023)
 
-The slice tick owns the PR's stage label. Every 10 minutes, autopilot on or off, every open non-draft PR (bots excepted) gets exactly one, read off GitHub and swapped in one edit:
+The slice tick owns the PR's stage label. Every 10 minutes, autopilot on or off, every open non-draft PR (bots other than Dependabot and Renovate excepted, ADR 0024) gets exactly one, read off GitHub and swapped in one edit:
 
 | Where the PR is | Label |
 |---|---|

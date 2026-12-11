@@ -124,6 +124,25 @@ describe("PR monitor coordinator lifecycle", () => {
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
   })
 
+  it("labels a new PR status:in-review when the watch starts, and leaves a staged PR alone (ADR 0023)", async () => {
+    const { tools } = await setupMonitor(5, () => githubResponse())
+    let labels: { name: string }[] = []
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states", labels }))
+      return Buffer.from("")
+    })
+    const edits = () => mocks.execSync.mock.calls.map((c) => String(c[0])).filter((c) => c.includes("gh pr edit 12"))
+
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    expect(edits()).toEqual([expect.stringContaining("--add-label status:in-review")])
+    expect(mocks.execSync.mock.calls.some((c) => String(c[0]).includes("gh label create status:in-review --force"))).toBe(true)
+
+    mocks.execSync.mockClear()
+    labels = [{ name: "status:claude-review" }]
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    expect(edits()).toEqual([])
+  })
+
   it("keeps watching after READY, resumes for late feedback, and reports MERGED", async () => {
     let response = githubResponse()
     const { tools, storage, prompt, canonical } = await setupMonitor(5, () => response)

@@ -1,7 +1,8 @@
 import { Plugin } from "@opencode/plugin"
 import { execSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   type IssueInfo,
@@ -39,7 +40,7 @@ import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionP
 import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { fetchPRView } from "../shared/pr-fetch"
-import { pipelinePass, type PipelineDeps } from "./pipeline"
+import { DEPENDENCY_LABEL, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
 import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
 
@@ -1762,7 +1763,7 @@ export default Plugin.define({
       now: () => Date.now(),
       records: () => listSlices<SliceRecord>(canonical),
       openPRs: () => {
-        const res = gh(canonical, "pr list --state open --limit 200 --json number,headRefName,isDraft,labels,author,body")
+        const res = gh(canonical, "pr list --state open --limit 200 --json number,headRefName,isDraft,labels,author,body,title")
         if (res.code !== 0) return "error"
         try {
           return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
@@ -1773,6 +1774,7 @@ export default Plugin.define({
             author: String(raw.author?.login ?? ""),
             bot: raw.author?.is_bot === true || /\[bot\]$|^app\//.test(String(raw.author?.login ?? "")),
             body: String(raw.body ?? ""),
+            title: String(raw.title ?? ""),
           }))
         } catch {
           return "error"
@@ -1791,6 +1793,35 @@ export default Plugin.define({
         }
       },
       comment: (number, body) => gh(canonical, `pr comment ${number} --body ${shellQuote(body)}`).code === 0,
+      adoptions: () => {
+        // Every take-over issue, open or closed, so a PR is taken over once.
+        // The label is made first, so a repo without it reads an empty list.
+        ensureNewLabel(DEPENDENCY_LABEL)
+        const res = gh(canonical, `issue list --state all --label ${DEPENDENCY_LABEL} --limit 500 --json number,body`)
+        if (res.code !== 0) return "error"
+        try {
+          const found = new Map<number, number>()
+          for (const raw of JSON.parse(res.out || "[]") as any[]) {
+            const pr = adoptedPR(String(raw.body ?? ""))
+            if (pr && !found.has(pr)) found.set(pr, Number(raw.number))
+          }
+          return found
+        } catch {
+          return "error"
+        }
+      },
+      createIssue: (title, body, labels) => {
+        for (const label of labels) ensureNewLabel(label)
+        const file = join(tmpdir(), `oc-adopt-${randomUUID()}.md`)
+        try {
+          writeFileSync(file, body)
+          const res = gh(canonical, `issue create --title ${shellQuote(title)} --body-file ${shellQuote(file)} ${labels.map((l) => `--label ${shellQuote(l)}`).join(" ")}`)
+          const number = Number(res.out.trim().match(/\/issues\/(\d+)\s*$/)?.[1] ?? 0)
+          return res.code === 0 && number > 0 ? number : undefined
+        } finally {
+          rmSync(file, { force: true })
+        }
+      },
       label: (target, number, add, remove) => {
         for (const label of add) ensureNewLabel(label)
         const flags = [...add.map((l) => `--add-label ${shellQuote(l)}`), ...remove.map((l) => `--remove-label ${shellQuote(l)}`)].join(" ")

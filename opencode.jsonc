@@ -221,7 +221,7 @@
         },
         {
           "action": "skill",
-          "resource": "oc-structure-audit",
+          "resource": "oc-doc-audit",
           "effect": "allow"
         },
         {

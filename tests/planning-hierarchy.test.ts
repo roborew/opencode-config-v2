@@ -33,10 +33,10 @@ describe("planning hierarchy (ADR 0026)", () => {
     expect(JSON.parse(read("skills/oc/oc-github/templates/labels.json"))).toHaveProperty("epic")
   })
 
-  it("keeps the structure audit read-only until the spec approval", () => {
-    const audit = read("skills/oc/oc-structure-audit/SKILL.md")
+  it("keeps the doc audit read-only until the spec approval", () => {
+    const audit = read("skills/oc/oc-doc-audit/SKILL.md")
     expect(audit).toContain("Read-only until the `SPEC-APPROVED` read-back")
-    expect(planRules).toContainEqual({ action: "skill", resource: "oc-structure-audit", effect: "allow" })
-    expect(read("commands/audit-structure.md")).toContain("agent: plan")
+    expect(planRules).toContainEqual({ action: "skill", resource: "oc-doc-audit", effect: "allow" })
+    expect(read("commands/doc-audit.md")).toContain("agent: plan")
   })
 })

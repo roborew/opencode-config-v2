@@ -76,7 +76,7 @@ one epic issue with its slices.
 - **Plan the next stage:** `/plan roadmap` (or `/plan <item-id>`) in Plan. It
   shows the item → PRD → spec → ADR → epic trail it found, stops and names any
   missing link, and otherwise continues at the first unfinished step.
-- **Align an existing repo:** `/audit-structure` in Plan. It inventories the
+- **Align an existing repo:** `/doc-audit` in Plan. It inventories the
   repo read-only and opens a doc PR with a migration spec: which specs to split
   into PRD and spec, the roadmap move, the `prd` → `epic` label rename and
   issue retitles. Nothing changes until you approve it; then Plan applies the

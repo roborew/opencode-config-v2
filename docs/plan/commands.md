@@ -93,17 +93,17 @@ agent: build
 Push `slice/<N>-<slug>`. Check for an existing OPEN PR on the branch first; if present, push the fix and call prmon_watch instead of creating another PR. Otherwise open a PR to main with `gh pr create --body-file`, using oc-github's `pr.md` template (from the config, not the repo): Closes #N, Part of #<epic>, what changed, contract change and any regenerated artifacts, the redgreen_check and sandbox_gate output, the review summary, the flag state. Call prmon_watch, then go idle. When the monitor wakes you: fix each listed item (commit, push) or reply "Won't fix, because…" and resolve it. Never merge. The user merges.
 ```
 
-## commands/audit-structure.md
+## commands/doc-audit.md
 
 ```markdown
 ---
-description: Audit — read-only check of this repo's roadmap, PRDs, specs, ADRs and epic issues against ADR 0026, then a migration spec to approve
+description: Doc audit — read-only check of this repo's roadmap, PRDs, specs, ADRs and epic issues against ADR 0026, then a migration spec to approve
 agent: plan
 ---
 
-@using-agent-skills @oc-plan-gateway @oc-structure-audit @oc-github
+@using-agent-skills @oc-plan-gateway @oc-doc-audit @oc-github
 
 Scope: $ARGUMENTS (optional: a docs path or "issues only")
 
-Follow `oc-structure-audit`. Inventory the repo read-only, then write `docs/spec/planning-hierarchy-migration.md` and open its doc PR for approval through the gateway's spec gate. Change no file, label or issue before the `SPEC-APPROVED` read-back. If the repo already matches ADR 0026, report that and stop.
+Follow `oc-doc-audit`. Inventory the repo read-only, then write `docs/spec/planning-hierarchy-migration.md` and open its doc PR for approval through the gateway's spec gate. Change no file, label or issue before the `SPEC-APPROVED` read-back. If the repo already matches ADR 0026, report that and stop.
 ```

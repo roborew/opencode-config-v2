@@ -1,9 +1,9 @@
 ---
-name: oc-structure-audit
-description: Read-only audit of an app repo's planning documents and issues against ADR 0026 (roadmap, PRD, spec, ADR, epic, slice). Produces a migration spec on a doc PR for the user to approve; the approved spec then flows through the normal epic, slice and Build steps. Use when the user runs /audit-structure or asks to align a repo with the planning hierarchy.
+name: oc-doc-audit
+description: Read-only audit of an app repo's planning documents and issues against ADR 0026 (roadmap, PRD, spec, ADR, epic, slice). Produces a migration spec on a doc PR for the user to approve; the approved spec then flows through the normal epic, slice and Build steps. Use when the user runs /doc-audit or asks to align a repo with the planning hierarchy.
 ---
 
-# Structure audit — align a repo with ADR 0026
+# Doc audit — align a repo with ADR 0026
 
 Plan runs this. It changes nothing in the repo or on GitHub until the user
 approves the migration spec it writes. Use read-only `explore`/`general`

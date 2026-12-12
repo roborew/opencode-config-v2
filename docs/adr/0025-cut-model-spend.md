@@ -32,12 +32,15 @@ and starts cold each time.
 ## Decision
 
 1. `security-auditor` runs when the slice has `risk:security`, or the diff
-   touches auth, secrets, migrations or infra, or **adds a new dependency**.
-   A version bump of an existing dependency (manifest and lockfile only) no
-   longer triggers it on its own.
-2. `security-auditor` runs **once per slice**, before the first push. In PR
-   fix rounds it runs again only if a fix itself touches auth, secrets,
-   migrations or infra.
+   touches auth, secrets, migrations or infra, **adds a new dependency**, or
+   **changes an existing dependency's source** (for example, from a registry
+   version to a Git URL, tarball or file path). A version-only bump of an
+   existing dependency (manifest and lockfile only) no longer triggers it on
+   its own.
+2. `security-auditor` runs **once per slice**, before the first push. It runs
+   again only after a fix that touches auth, secrets, migrations, infra or a
+   dependency's source, whether the fix is made before the first push (for
+   example, answering a code-reviewer finding) or in a PR fix round.
 3. `skill-admin` moves from `opencode-go/kimi-k3.1-pro` to
    `opencode-go/glm-5.3-flash`. Its work is mechanical and approval-gated.
 4. Unchanged on purpose: `plan` and `matt` (Kimi K3.1 Pro), `build`
@@ -56,5 +59,14 @@ and starts cold each time.
   an estimate; re-check the console's per-model costs after a week.
 - `build` on Zen uses a 60%-off DeepSeek promo (ADR 0019). When it ends,
   build cost rises about 2.5x; revisit then.
-- The `claude-haiku-5-5` usage does not come from this config. Find its
-  source (another client or an old config) separately.
+- The `claude-haiku-5-5` usage does not come from this config: one CLI
+  session on the server key ran on Haiku from 8 Dec 15:50 to 9 Dec 14:23,
+  with no failed requests before the switch, while DeepSeek on Go was
+  stalling. Haiku and every other Go model this config does not use are now
+  switched off in the Go settings (13 of 37 on: the roster, GLM-5.3 for Zed,
+  and the decision and embedding models). Newly added Go models arrive
+  switched on, so check that list from time to time.
+- No automatic model fallback is added (D7 and ADR 0019 stand). Stalls fail
+  fast through `chunkTimeout`, a slice that won't converge calls
+  `slice_block`, and moving `build` to the other DeepSeek host is a one-line
+  change.

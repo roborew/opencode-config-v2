@@ -15,7 +15,7 @@ import { PLAN_APPROVAL_RULES } from "../shared/lifecycle-policy"
  *
  * Plan posts SPEC-APPROVAL-REQUEST / BREAKDOWN-APPROVAL-REQUEST comments. When
  * the user then types a short, unhedged "approve" (optionally "approve spec",
- * "approve PRD", "approve #12") in a primary Plan session, this hook — plugin
+ * "approve epic", "approve #12") in a primary Plan session, this hook — plugin
  * code, not the model — finds the one pending request, checks it is still
  * current, and posts the SPEC-APPROVED / BREAKDOWN-APPROVED record with the
  * user's gh login. A note is appended to the prompt so the agent knows what

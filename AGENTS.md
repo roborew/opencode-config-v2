@@ -140,7 +140,7 @@ agent working here, read this half first and follow it.
 - LF line endings everywhere (`.gitattributes` and `.editorconfig`, enforced
   in CI).
 - GitHub Actions are pinned to commit SHAs.
-- The glossary is `docs/CONTEXT.md`: terms like _slice_, _PRD_ and _sandbox_
+- The glossary is `docs/CONTEXT.md`: terms like _slice_, _epic_, _PRD_ and _sandbox_
   mean exactly what it says there.
 
 ## Status

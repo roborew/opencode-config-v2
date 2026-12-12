@@ -54,6 +54,8 @@ describe("parseChatApproval", () => {
     ["approve", { gate: null, number: null }],
     ["Approved.", { gate: null, number: null }],
     ["approve PRD", { gate: "breakdown", number: null }],
+    ["approve epic", { gate: "breakdown", number: null }],
+    ["approve doc", { gate: "spec", number: null }],
     ["approve the PR", { gate: "spec", number: null }],
     ["approve spec", { gate: "spec", number: null }],
     ["yes, approve the breakdown!", { gate: "breakdown", number: null }],

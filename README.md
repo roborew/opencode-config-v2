@@ -100,7 +100,7 @@ flowchart TD
 4. **You review and test.** For a problem, tell central build; it wakes the same
    worker and PR. Otherwise merge in GitHub and tell build which slice merged.
 5. **Build reconciles** — removes merged worktrees, confirms issue closure,
-   syncs active slices from `main`, closes a completed PRD, and starts the next
+   syncs active slices from `main`, closes a completed epic, and starts the next
    unblocked slices.
 
 The detailed daily loop and BLOCKED handling are in

@@ -1,6 +1,6 @@
 ---
 name: oc-github
-description: GitHub integration for the delivery flow — PRD and slice issues with full bodies from this config's templates, labels created on demand, and PRs opened with gh pr create --body-file. Use whenever work needs an issue, a label, or a PR.
+description: GitHub integration for the delivery flow — epic and slice issues with full bodies from this config's templates, labels created on demand, and PRs opened with gh pr create --body-file. Use whenever work needs an issue, a label, or a PR.
 ---
 
 # oc-github — GitHub for the flow
@@ -16,14 +16,14 @@ approval. Epics are not a gate: create them immediately after the single
 `SPEC-APPROVED` comment on the doc PR has been read back (ADR 0026).
 
 1. Create **one epic per row** of the approved spec's **Modules** table (one
-   epic for a single-capability spec). Fill `templates/prd.md` per epic
+   epic for a single-capability spec). Fill `templates/epic.md` per epic
    (Problem, Solution, User stories, Links, Slices — left as "auto-filled"
    for now, Out of scope) from the PRD doc and that module of the spec.
    Links names the PRD doc, the spec and module id, the ADRs and the roadmap
    item, as relative paths in the app repo.
 2. Create it with `gh issue create --body-file <filled.md> --title "<epic title>"`,
-   then apply the `prd` label (`gh issue edit <n> --add-label prd`; it becomes
-   `epic` with #38). Create any missing label first with
+   then apply the `epic` label (`gh issue edit <n> --add-label epic`). Create
+   any missing label first with
    `gh label create <name> --force` — idempotent.
 3. Create epics in the module table's dependency order, and record a
    dependency between epics as a GitHub blocking relationship.
@@ -31,7 +31,7 @@ approval. Epics are not a gate: create them immediately after the single
 ## Creating slice issues (after breakdown approval)
 
 Approval evidence is read-only to agents. Before creating anything, verify the
-PRD contains the user's current
+epic contains the user's current
 `BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>` comment with the
 correct digest and spec revision. GitHub's `created_at` on that comment is the
 authoritative timestamp; the record carries no typed timestamp. Accept any
@@ -40,30 +40,30 @@ one `oc-plan-approval` posted when the user replied "approve" in chat. Agents ma
 post the labelled `BREAKDOWN-APPROVAL-REQUEST` record, but it is never approval
 evidence: never post or edit the approval record, and reject a missing, stale,
 superseded or bot-authored one. Standalone maintenance slices are exempt from
-PRD approval but still need their complete issue.
+breakdown approval but still need their complete issue.
 
-1. Fill `templates/slice.md` per slice: Parent PRD, What to build, Acceptance
+1. Fill `templates/slice.md` per slice: Parent epic, What to build, Acceptance
    criteria, Files likely touched, Estimated scope, Apps touched, Lifecycle
    workflows, Contract change, Flag plan, Blocked by, Deferred requirements. The lifecycle section lists only
    additional contextual workflows/reasons and explicitly considers declared
    judgment triggers. Every deferral names its target issue and target
    acceptance criterion.
-2. Create issues in dependency order as sub-issues of the PRD
+2. Create issues in dependency order as sub-issues of the epic
    (the `slice_create` tool, which decides the status label from the body's "Blocked by" section and refuses a body without one; never freehand `gh issue create` for a slice; then the GitHub sub-issue API via `gh api`), label each
    `slice` plus one `area:<app>` per app it touches — the app names come from
    the repo's `AGENTS.md` `apps:` keys — plus `area:db` / `area:infra` /
    `risk:security` / `flag-removal` where they apply, and exactly one status label: `status:ready`, or `status:blocked` when the slice has an open blocker (never leave a slice without one).
 3. Record dependencies as GitHub blocking relationships where available;
    otherwise as the "Blocked by" section of the body.
-4. Append `- #<n> — <title>` to the PRD issue's Slices section (`gh issue edit
-   <prd> --body-file`) as each slice is created. Before closing a source slice,
+4. Append `- #<n> — <title>` to the epic issue's Slices section (`gh issue edit
+   <epic> --body-file`) as each slice is created. Before closing a source slice,
    verify every deferred requirement now exists in its named target's
    acceptance criteria.
 
 ## Opening the PR
 
 Push the slice branch, then `gh pr create --body-file <filled pr.md>` with the
-branch's changes: `Closes #N`, `Part of #PRD`, the size line, what changed, contract change and
+branch's changes: `Closes #N`, `Part of #<epic>`, the size line, what changed, contract change and
 any regenerated artifacts, red/green evidence, `sandbox_gate` result, review summary,
 flag state, and Deploy notes.
 
@@ -86,7 +86,7 @@ sum ':(glob)<each generated glob>'  # generated, only when the repo has some
 
 ## Labels
 
-The full set lives in `templates/labels.json` (config only): `prd`, `slice`,
+The full set lives in `templates/labels.json` (config only): `epic`, `slice`,
 `area:<app>`, `area:db`, `area:infra`, `area:docs`, `risk:security`,
 `status:ready|in-progress|in-review|claude-review|blocked|cleanup-pending`,
 `claude:skip`, `claude:rereview` (Claude stage only), `flag-removal`. Missing labels are
@@ -95,4 +95,4 @@ created on first use; `area:<app>` names always come from the target repo's
 on-demand `area:<app>` labels, not a label — skip every key starting with `_`
 when creating labels.
 
-When a PRD's last slice merges, close the PRD issue (`gh issue close <prd>`).
+When an epic's last slice merges, close the epic issue (`gh issue close <epic>`).

@@ -838,13 +838,13 @@ export default Plugin.define({
           const slug = slugify(info.title)
           const branch = `slice/${input.issue}-${slug}`
           const name = `slice-${input.issue}-${slug}`
-          const prd = Number(info.body.match(/part of[^#\n]*#(\d+)/i)?.[1] ?? 0) || undefined
+          const epic = Number(info.body.match(/part of[^#\n]*#(\d+)/i)?.[1] ?? 0) || undefined
           const startupToken = randomUUID()
           const startupRecord: SliceRecord = {
             issue: input.issue,
             title: info.title,
             labels: info.labels,
-            prd,
+            epic,
             branch,
             directory: "",
             coordinatorSessionID: context?.sessionID ?? readAutopilot(canonical).coordinatorSessionID ?? undefined,
@@ -1444,11 +1444,11 @@ export default Plugin.define({
           try {
             removeSlice(canonical, input.issue)
           } catch (error: any) {
-            return { content: `slice #${input.issue} cleanup completed but the slice record could not be removed: ${error?.message ?? error}. Retry slice_finish; status:cleanup-pending lets central build retry issue and PRD closure.` }
+            return { content: `slice #${input.issue} cleanup completed but the slice record could not be removed: ${error?.message ?? error}. Retry slice_finish; status:cleanup-pending lets central build retry issue and epic closure.` }
           }
 
           return {
-            content: `slice #${input.issue} finished${deliveredNote ? ` (${deliveredNote})` : ""}: ${sandboxNote}, worktree and local branch removed, ${remoteNote}, ${retired}; issue and PRD closure recorded by status:cleanup-pending`,
+            content: `slice #${input.issue} finished${deliveredNote ? ` (${deliveredNote})` : ""}: ${sandboxNote}, worktree and local branch removed, ${remoteNote}, ${retired}; issue and epic closure recorded by status:cleanup-pending`,
           }
         },
       )
@@ -1471,7 +1471,7 @@ export default Plugin.define({
           const out: string[] = [input.confirm ? "slice_abandon APPLY" : "slice_abandon REPORT (nothing changed yet)"]
           for (const n of unknown) out.push(`#${n}: no active slice record, skipped`)
 
-          // Labels the slice flow puts on an issue. Planning labels (slice, prd,
+          // Labels the slice flow puts on an issue. Planning labels (slice, epic, prd,
           // priority:*, area:*, risk:*) and the human's claude:skip /
           // claude:no-automerge choices stay: the issue goes back to the backlog,
           // which is an open slice with no status label.

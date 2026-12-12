@@ -62,7 +62,7 @@ export type PrimaryOwner = "plan" | "build" | "shared"
 export interface PlanApprovalGate {
   readonly id: "spec" | "breakdown"
   readonly keyword: string
-  readonly artifact: "spec PR" | "PRD"
+  readonly artifact: "doc PR" | "epic"
   readonly format: string
   readonly requestLabel: string
   /** first line of the agent-posted request comment */
@@ -74,7 +74,7 @@ export const PLAN_APPROVAL_GATES: readonly PlanApprovalGate[] = [
   {
     id: "spec",
     keyword: "SPEC-APPROVED",
-    artifact: "spec PR",
+    artifact: "doc PR",
     format: "SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>",
     requestLabel: "SPEC-APPROVAL-REQUEST",
     requestFormat: "SPEC-APPROVAL-REQUEST: <spec path> @ <full commit SHA>",
@@ -83,7 +83,7 @@ export const PLAN_APPROVAL_GATES: readonly PlanApprovalGate[] = [
   {
     id: "breakdown",
     keyword: "BREAKDOWN-APPROVED",
-    artifact: "PRD",
+    artifact: "epic",
     format: "BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>",
     requestLabel: "BREAKDOWN-APPROVAL-REQUEST",
     requestFormat: "BREAKDOWN-APPROVAL-REQUEST: <sha256> @ <full spec commit SHA>",

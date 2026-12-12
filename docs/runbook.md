@@ -24,13 +24,13 @@ between worktrees.
    `oc-plan-approval` plugin posts the single
    `SPEC-APPROVED: <spec path> @ <full commit SHA> — <user>` comment on the PR for
    you (you can still type it on GitHub yourself); GitHub's `created_at` is the
-   timestamp. Plan reads it back, creates the PRD immediately
-   (the PRD is not a gate), then proposes vertical slices through every applicable
+   timestamp. Plan reads it back, creates the epics immediately
+   (epics are not a gate), then proposes vertical slices through every applicable
    layer, skipping layers the repo does not have. It posts the canonical breakdown
-   lines and digest on the PRD; reply **approve** (or "approve PRD") in chat and the
+   lines and digest on the epic; reply **approve** (or "approve epic") in chat and the
    plugin posts the `BREAKDOWN-APPROVED` comment. On that approval it creates sub-issues with `area:*` labels, blockers
-   and `status:ready`. A PRD with verified linked-spec approval can also be passed
-   as `/plan <PRD>` to resume here. Plan owns these outputs; switching to Build is
+   and `status:ready`. An epic with verified linked-spec approval can also be passed
+   as `/plan <epic>` to resume here. Plan owns these outputs; switching to Build is
    not needed for file writes or GitHub issue creation. Hedged or conditional
    replies ("approve but…", "approve?") are not approval; if two requests are
    open, say which one ("approve #12").
@@ -61,7 +61,7 @@ between worktrees.
    torn down, worktree and branch removed, worker session deleted (the issue and PR keep the history). Then tell
    central build "I merged #N" (or run `/build` again) for the rest: it
    verifies the merge, confirms the `Closes #N` issue is closed,
-   retries any pending `slice_sync`, closes every affected PRD whose last slice
+   retries any pending `slice_sync`, closes every affected epic whose last slice
    has merged, then starts newly unblocked slices and reports `slice_status`. If
    cleanup is refused, the dirty worktree and edits are retained and reported.
 
@@ -192,7 +192,7 @@ PR, it swaps the label for `status:ready`, comments "Unblocked: …" once, and
 the same pass can start it. Free-text gates ("External: …", a date), unknown
 states, PRs closed unmerged, and issues with no recorded blocker stay blocked;
 the tick report lists them as "still blocked". So a planned chain runs to the
-end unattended; replanning the next PRD stays with you in Plan.
+end unattended; replanning the next epic stays with you in Plan.
 
 **Delivered elsewhere:** a slice whose issue is closed and whose branch has
 no commits that are not on main (another PR delivered it) is torn down like a

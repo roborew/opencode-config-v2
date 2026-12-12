@@ -1,8 +1,8 @@
 <!-- oc-github template — config only (D33), never copied into an app repo.
      Fill every {{...}} placeholder from the approved PRD doc and spec module, delete this comment,
      then create the issue:
-     gh issue create --body-file <filled.md> --title "<PRD title>"
-     and apply the `prd` label. -->
+     gh issue create --body-file <filled.md> --title "[Epic] <title>"
+     and apply the `epic` label. -->
 
 ## Problem
 
@@ -32,7 +32,7 @@
 
 {{slices}}
 <!-- auto-filled: "None yet." at creation; oc-github appends "- #N — <title>"
-     and re-edits the PRD body as each slice issue is created -->
+     and re-edits the epic body as each slice issue is created -->
 
 ## Out of scope
 

@@ -294,7 +294,7 @@ export function adoptionIssue(pr: Pick<OpenPR, "number" | "headRefName" | "autho
     title: `Land dependency update #${pr.number}: ${what}`.slice(0, 200),
     labels: ["slice", "status:ready", DEPENDENCY_LABEL],
     body: [
-      "## Parent PRD",
+      "## Parent epic",
       "",
       `None: a dependency update opened by ${pr.author} in #${pr.number}, taken over by opencode because ${reason} (ADR 0024).`,
       "",

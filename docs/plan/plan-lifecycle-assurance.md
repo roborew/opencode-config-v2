@@ -119,7 +119,7 @@ Task list target: this document's ordered local checklist under D10. Do not crea
   - **Estimated scope:** M (5 files).
 
 - [ ] **Task 10: Enforce documentation, deferral and terminal handoff decisions**
-  - **Description:** Reconcile spec/ADR/generated contracts or explicit no-change rationale, invoke documentation skill only when triggered, and make one owner validate deferral targets/terminal state without automatic merge/PRD product decisions.
+  - **Description:** Reconcile spec/ADR/generated contracts or explicit no-change rationale, invoke documentation skill only when triggered, and make one owner validate deferral targets/terminal state without automatic merge/epic product decisions.
   - **Acceptance:** Settled spec/generated declarations cannot remain silently stale; targetless deferrals block source closure; merged slices have one terminal status; dirty/unmerged work and diagnostics are preserved.
   - **Verification:** Documentation/deferral/status/cleanup fixtures; existing worktree refusal regressions; focused tests and typecheck.
   - **Dependencies:** Task 9.

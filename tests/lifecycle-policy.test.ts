@@ -157,12 +157,12 @@ describe("Plan approval gate evidence", () => {
     }
   })
 
-  it("keeps the spec SHA gate and the PRD digest gate distinct", () => {
+  it("keeps the spec SHA gate and the epic digest gate distinct", () => {
     const spec = PLAN_APPROVAL_GATES.find((gate) => gate.id === "spec")
     const breakdown = PLAN_APPROVAL_GATES.find((gate) => gate.id === "breakdown")
 
-    expect(spec).toMatchObject({ artifact: "spec PR", digest: null })
-    expect(breakdown).toMatchObject({ artifact: "PRD", digest: "sha256" })
+    expect(spec).toMatchObject({ artifact: "doc PR", digest: null })
+    expect(breakdown).toMatchObject({ artifact: "epic", digest: "sha256" })
     expect(breakdown?.format).toContain("<sha256>")
   })
 

@@ -27,9 +27,9 @@ When the user names a roadmap item (`/plan 2.3`), asks for the next one (`/plan 
 1. Read `docs/roadmap/README.md`. If it is missing, say so; offer to write one from this skill's `templates/roadmap.md` (on a doc PR, approved like a spec) or to continue from a named PRD. Never invent the order.
 2. Pick the item: the one named, or the first `planned` or `in-progress` item whose **Depends on** items are all `shipped`. Say which item and why.
 3. Resolve its trail and show it before acting: item → each PRD in `docs/prd/` → each spec the PRD lists → the ADRs each spec names → existing epics for each module. A pre-ADR-0026 combined spec counts as PRD and spec.
-4. **Stop on a gap, and name it.** A link that points nowhere, a PRD that lists no spec, or a spec with no Modules table is reported with the file and the missing link; never search `docs/` and guess. Offer the step that closes the gap.
+4. **Stop on a gap, and name it.** A link that points to a file or issue that does not exist, an approved spec with no Modules table, or an epic that names no spec is reported with the file and the missing link; never search `docs/` and guess. Offer the step that closes the gap. Work that simply hasn't been written yet (an item with no PRD, a PRD whose specs are still to come) is not a gap: it is the next step below.
 5. Continue at the first unfinished step: no PRD → Define the PRD; PRD without spec → Define the spec; approved spec without epics → create the epics; epics without an approved breakdown → **Plan slices**, one epic at a time.
-6. Update the item's **Status** (and its PRD links) on the doc PR that Define opens, never on `main` directly. Plan may edit `docs/roadmap/**` only on those branches.
+6. Update the item's **Status** (and its PRD links) on the doc PR that Define opens, never on `main` directly. When no doc PR is open for the item (for example marking it `shipped` after Build reports its last epic closed), open a small roadmap-only doc PR on `spec/roadmap-<item-id>`; it needs no approval gate, and the user merges it. Plan may edit `docs/roadmap/**` only on these branches.
 
 ## 1. Define when no approved spec exists
 

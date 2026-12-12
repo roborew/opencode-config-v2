@@ -42,7 +42,7 @@ Record what exists, with paths and issue numbers:
 
 ## 2. Write the migration spec
 
-Write `docs/spec/doc-audit-<YYYY-MM-DD>.md` with the `spec-links.md`
+Write `docs/spec/doc-audit-<YYYY-MM-DD>[-n].md` with the `spec-links.md`
 header (PRD: `none — maintenance under ADR 0026`) and these sections:
 
 1. **Findings:** the inventory, as tables.
@@ -65,7 +65,7 @@ header (PRD: `none — maintenance under ADR 0026`) and these sections:
 6. **Modules** table: one row per group of document changes. These become
    the epics and slices of the migration.
 
-Commit it on `spec/doc-audit-<YYYY-MM-DD>`, open the doc PR, and request
+Add `-2`, `-3` to the date when a spec from the same day exists. Commit it on `spec/doc-audit-<YYYY-MM-DD>[-n]`, open the doc PR, and request
 the spec approval exactly as `oc-plan-gateway` describes. Never apply a
 change before the read-back.
 

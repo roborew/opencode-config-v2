@@ -65,6 +65,23 @@ between worktrees.
    has merged, then starts newly unblocked slices and reports `slice_status`. If
    cleanup is refused, the dirty worktree and edits are retained and reported.
 
+## Planning documents and the roadmap
+
+Each app repo keeps its planning documents in one shape (ADR 0026):
+`docs/roadmap/README.md` orders the work, each item links its PRDs in
+`docs/prd/` (what and why), each PRD lists its specs in `docs/spec/` (how, with
+a Modules table), specs cite ADRs in `docs/decisions/`, and each module becomes
+one epic issue with its slices.
+
+- **Plan the next stage:** `/plan roadmap` (or `/plan <item-id>`) in Plan. It
+  shows the item → PRD → spec → ADR → epic trail it found, stops and names any
+  missing link, and otherwise continues at the first unfinished step.
+- **Align or re-check a repo:** `/doc-audit` in Plan, any time the docs may have drifted. It inventories the
+  repo read-only and opens a doc PR with a migration spec: which specs to split
+  into PRD and spec, the roadmap move, the `prd` → `epic` label rename and
+  issue retitles. Nothing changes until you approve it; then Plan applies the
+  GitHub changes and the document changes run as normal slices.
+
 ## Optional PR reviewer gates
 
 Off by default. A repo opts in through `AGENTS.md` front matter (ask

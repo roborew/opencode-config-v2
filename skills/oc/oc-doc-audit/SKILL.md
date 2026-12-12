@@ -1,9 +1,14 @@
 ---
 name: oc-doc-audit
-description: Read-only audit of an app repo's planning documents and issues against ADR 0026 (roadmap, PRD, spec, ADR, epic, slice). Produces a migration spec on a doc PR for the user to approve; the approved spec then flows through the normal epic, slice and Build steps. Use when the user runs /doc-audit or asks to align a repo with the planning hierarchy.
+description: Read-only audit of an app repo's planning documents and issues against ADR 0026 (roadmap, PRD, spec, ADR, epic, slice). Produces a migration spec on a doc PR for the user to approve; the approved spec then flows through the normal epic, slice and Build steps. Use when the user runs /doc-audit, asks to align a repo with the planning hierarchy, or wants a routine check that the docs and folders still match it.
 ---
 
 # Doc audit — align a repo with ADR 0026
+
+A standing check, not a one-off: run it to migrate an older repo, and again
+whenever the planning documents may have drifted (after a big planning round,
+before a release, or when a new spec feels hard to place). Each run writes a
+new dated spec; a clean run writes nothing.
 
 Plan runs this. It changes nothing in the repo or on GitHub until the user
 approves the migration spec it writes. Use read-only `explore`/`general`
@@ -37,7 +42,7 @@ Record what exists, with paths and issue numbers:
 
 ## 2. Write the migration spec
 
-Write `docs/spec/planning-hierarchy-migration.md` with the `spec-links.md`
+Write `docs/spec/doc-audit-<YYYY-MM-DD>.md` with the `spec-links.md`
 header (PRD: `none — maintenance under ADR 0026`) and these sections:
 
 1. **Findings:** the inventory, as tables.
@@ -60,7 +65,7 @@ header (PRD: `none — maintenance under ADR 0026`) and these sections:
 6. **Modules** table: one row per group of document changes. These become
    the epics and slices of the migration.
 
-Commit it on `spec/planning-hierarchy-migration`, open the doc PR, and request
+Commit it on `spec/doc-audit-<YYYY-MM-DD>`, open the doc PR, and request
 the spec approval exactly as `oc-plan-gateway` describes. Never apply a
 change before the read-back.
 
@@ -77,4 +82,6 @@ change before the read-back.
   changes before it.
 - Never rewrite closed issues, merged PRs or shipped ADRs; link to them.
 - A pre-ADR-0026 combined spec stays valid input while the migration runs.
-- If the repo already matches ADR 0026, say so and write no spec.
+- If the repo already matches ADR 0026, say so and write no spec. Small drift
+  (one missing link, one misplaced file) may go into a single maintenance
+  slice instead of a full spec, if the user prefers.

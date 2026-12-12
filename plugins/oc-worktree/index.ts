@@ -988,11 +988,20 @@ export default Plugin.define({
           const plan = planSliceCreate({ body: input.body, labels: input.labels, itemState: (n) => deps.itemState(n) })
           if (!plan.ok) return { content: `BLOCKED: ${plan.error}` }
           for (const label of plan.labels) ensureNewLabel(label)
+          // ADR 0027: a slice carries its epic's milestone (the roadmap item).
+          let milestone = ""
+          let milestoneNote = ""
+          if (plan.epic) {
+            const m = gh(canonical, `issue view ${plan.epic} --json milestone -q '.milestone.title // ""'`)
+            milestone = m.code === 0 ? m.out.trim() : ""
+            if (m.code !== 0) milestoneNote = ` Could not read epic #${plan.epic}'s milestone; set the slice's milestone to match it.`
+            else if (!milestone) milestoneNote = ` Epic #${plan.epic} has no milestone, so neither has this slice; give the epic its roadmap item's milestone (or the maintenance label) and set the slice to match.`
+          }
           const file = join(tmpdir(), `oc-slice-${randomUUID()}.md`)
           let number = 0
           try {
             writeFileSync(file, input.body)
-            const res = gh(canonical, `issue create --title ${shellQuote(input.title)} --body-file ${shellQuote(file)} ${plan.labels.map((l) => `--label ${shellQuote(l)}`).join(" ")}`)
+            const res = gh(canonical, `issue create --title ${shellQuote(input.title)} --body-file ${shellQuote(file)} ${plan.labels.map((l) => `--label ${shellQuote(l)}`).join(" ")}${milestone ? ` --milestone ${shellQuote(milestone)}` : ""}`)
             number = res.code === 0 ? Number(res.out.trim().match(/\/issues\/(\d+)\s*$/)?.[1] ?? 0) : 0
           } finally {
             rmSync(file, { force: true })
@@ -1004,7 +1013,7 @@ export default Plugin.define({
             const flags = missing.map((l) => `--add-label ${shellQuote(l)}`).join(" ")
             if (gh(canonical, `issue edit ${number} ${flags}`).code !== 0) return { content: `created #${number} but could not apply ${missing.join(", ")}; add them before moving on` }
           }
-          return { content: `created #${number} with ${plan.labels.join(", ")} (${plan.why}). ${plan.status === "status:blocked" ? "The slice tick will flip it to status:ready when every blocker is closed or merged." : "The slice tick will start it."}` }
+          return { content: `created #${number} with ${plan.labels.join(", ")}${milestone ? ` in milestone ${milestone}` : ""} (${plan.why}). ${plan.status === "status:blocked" ? "The slice tick will flip it to status:ready when every blocker is closed or merged." : "The slice tick will start it."}${milestoneNote}` }
         },
       )
 

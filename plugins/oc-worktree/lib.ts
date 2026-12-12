@@ -350,6 +350,20 @@ function parseBlockedByEntry(text: string): { numbers: number[]; gate: boolean }
  * holds every entry the tick cannot check; `found` is false when the body has
  * no such section at all.
  */
+/**
+ * The parent epic a slice body names (ADR 0027): the first #N under its
+ * "Parent epic" heading, else a "Part of #N" line. Undefined when neither is
+ * present, e.g. a standalone maintenance slice.
+ */
+export function parseParentEpic(body: string): number | undefined {
+  const text = body ?? ""
+  const heading = text.match(/^#{1,6}\s*parent epic\s*$([\s\S]*?)(?=^#{1,6}\s|(?![\s\S]))/im)
+  const fromHeading = heading?.[1].match(/#(\d+)/)?.[1]
+  const fromPartOf = text.match(/part of[^#\n]*#(\d+)/i)?.[1]
+  const n = Number(fromHeading ?? fromPartOf ?? 0)
+  return n > 0 ? n : undefined
+}
+
 export function parseBlockedBySection(body: string): { found: boolean; numbers: number[]; gates: string[] } {
   const numbers: number[] = []
   const gates: string[] = []
@@ -513,7 +527,7 @@ export function planSliceCreate(input: {
   body: string
   labels?: string[]
   itemState: (n: number) => string | undefined
-}): { ok: true; status: "status:ready" | "status:blocked"; labels: string[]; why: string } | { ok: false; error: string } {
+}): { ok: true; status: "status:ready" | "status:blocked"; labels: string[]; why: string; epic?: number } | { ok: false; error: string } {
   const section = parseBlockedBySection(input.body ?? "")
   if (!section.found) {
     return { ok: false, error: 'the body has no "Blocked by" section; add one (write `none` when nothing blocks the slice) so the status label can be decided' }
@@ -526,6 +540,7 @@ export function planSliceCreate(input: {
     else if (state === "UNMERGED") waiting.push(`#${n} (PR closed unmerged)`)
     else if (state !== "CLOSED" && state !== "MERGED") waiting.push(`#${n}`)
   }
-  if (waiting.length) return { ok: true, status: "status:blocked", labels: [...labels, "status:blocked"], why: `waiting on ${waiting.join(", ")}` }
-  return { ok: true, status: "status:ready", labels: [...labels, "status:ready"], why: "no open blocker" }
+  const epic = parseParentEpic(input.body ?? "")
+  if (waiting.length) return { ok: true, status: "status:blocked", labels: [...labels, "status:blocked"], why: `waiting on ${waiting.join(", ")}`, epic }
+  return { ok: true, status: "status:ready", labels: [...labels, "status:ready"], why: "no open blocker", epic }
 }

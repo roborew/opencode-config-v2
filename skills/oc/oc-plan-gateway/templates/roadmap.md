@@ -26,8 +26,12 @@
   <!-- docs/prd/<slug>.md, one per line; "none yet" until Define writes it -->
 - **Depends on:** {{depends_on}}
   <!-- other item ids, or "none" -->
+- **Target:** {{target_date}}
+  <!-- YYYY-MM-DD, or "none yet". Becomes the item's GitHub milestone due
+       date (ADR 0027). Only a date the owner has given; never invent one. -->
 - **Why now:** {{why_now}}
 
-<!-- Item ids are short and stable (for example 2.3 or brain-globe) and are
-     never reused. Link to an item as docs/roadmap/README.md#<item-id>.
+<!-- Item ids are short, stable kebab-case (for example brain-globe or
+     v3-launch) and are never reused or renamed: each id is also the title of
+     the item's GitHub milestone (ADR 0027). Link to an item as docs/roadmap/README.md#<item-id>.
      Repeat the item block per item, and the phase block per phase. -->

@@ -35,6 +35,12 @@ Record what exists, with paths and issue numbers:
 - **Issues:** open and closed issues labelled `prd` or `epic` (title, state,
   spec link, sub-issues). Note several issues fed by one spec, and slices whose
   `Part of #N` or sub-issue parent is missing.
+- **Milestones (ADR 0027):** every milestone (`gh api "repos/{owner}/{repo}/milestones?state=all" --paginate`).
+  Report a roadmap item with no milestone, a milestone that matches no item
+  id, a due date that differs from the item's **Target**, an open epic with
+  no milestone that is not labelled `maintenance`, an epic whose milestone
+  differs from its roadmap Links line, and a slice whose milestone differs
+  from its epic's.
 - **GitHub Projects:** any board view, field or automation that filters on
   the `prd` label (`gh project list`, then the project's fields and views).
 - **Flow files in the repo:** `AGENTS.md` docs section, and any leftover
@@ -59,6 +65,9 @@ header (PRD: `none — maintenance under ADR 0026`) and these sections:
    - add a Links section to each open epic naming its PRD, spec, module and
      ADRs;
    - repair any missing slice parent link;
+   - create missing milestones from the roadmap, set each open epic's and
+     slice's milestone, and label maintenance epics `maintenance`
+     (ADR 0027);
    - the Projects changes found in step 1, as instructions for the user.
 5. **Risks:** anything that could orphan an open slice or break a running
    pipeline step, and how the order of changes avoids it.

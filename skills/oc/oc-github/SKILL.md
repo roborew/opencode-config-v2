@@ -21,11 +21,23 @@ approval. Epics are not a gate: create them immediately after the single
    for now, Out of scope) from the PRD doc and that module of the spec.
    Links names the PRD doc, the spec and module id, the ADRs and the roadmap
    item, as relative paths in the app repo.
-2. Create it with `gh issue create --body-file <filled.md> --title "<epic title>"`,
-   then apply the `epic` label (`gh issue edit <n> --add-label epic`). Create
-   any missing label first with
+   The roadmap line is always `docs/roadmap/README.md#<item-id>`, never
+   prose.
+2. Make sure the roadmap item's milestone exists (ADR 0027): its title is the
+   item id exactly. Look it up with
+   `gh api "repos/{owner}/{repo}/milestones?state=all" --paginate -q '.[] | select(.title=="<item-id>") | "\(.number) \(.state)"'`
+   and, when none exists, create it with
+   `gh api repos/{owner}/{repo}/milestones -f title=<item-id> -f description="docs/roadmap/README.md#<item-id>"`,
+   adding `-f due_on=<YYYY-MM-DD>T00:00:00Z` when the item has a **Target**
+   date. A closed milestone means the item is shipped or dropped: stop and
+   report it rather than reopening it.
+3. Create the epic with `gh issue create --body-file <filled.md> --title "<epic title>" --milestone <item-id>`,
+   then apply the `epic` label (`gh issue edit <n> --add-label epic`). A
+   maintenance epic with no roadmap item (doc audit, standalone migration)
+   gets `--label maintenance` instead of a milestone and writes `none` on its
+   roadmap line. Create any missing label first with
    `gh label create <name> --force` — idempotent.
-3. Create epics in the module table's dependency order, and record a
+4. Create epics in the module table's dependency order, and record a
    dependency between epics as a GitHub blocking relationship.
 
 ## Creating slice issues (after breakdown approval)
@@ -49,7 +61,7 @@ breakdown approval but still need their complete issue.
    judgment triggers. Every deferral names its target issue and target
    acceptance criterion.
 2. Create issues in dependency order as sub-issues of the epic
-   (the `slice_create` tool, which decides the status label from the body's "Blocked by" section and refuses a body without one; never freehand `gh issue create` for a slice; then the GitHub sub-issue API via `gh api`), label each
+   (the `slice_create` tool, which decides the status label from the body's "Blocked by" section and refuses a body without one, and copies the parent epic's milestone onto the slice (ADR 0027); never freehand `gh issue create` for a slice; then the GitHub sub-issue API via `gh api`), label each
    `slice` plus one `area:<app>` per app it touches — the app names come from
    the repo's `AGENTS.md` `apps:` keys — plus `area:db` / `area:infra` /
    `risk:security` / `flag-removal` where they apply, and exactly one status label: `status:ready`, or `status:blocked` when the slice has an open blocker (never leave a slice without one).
@@ -87,7 +99,7 @@ sum ':(glob)<each generated glob>'  # generated, only when the repo has some
 ## Labels
 
 The full set lives in `templates/labels.json` (config only): `epic`, `slice`,
-`area:<app>`, `area:db`, `area:infra`, `area:docs`, `risk:security`,
+`maintenance`, `area:<app>`, `area:db`, `area:infra`, `area:docs`, `risk:security`,
 `status:ready|in-progress|in-review|claude-review|blocked|cleanup-pending`,
 `claude:skip`, `claude:rereview` (Claude stage only), `flag-removal`. Missing labels are
 created on first use; `area:<app>` names always come from the target repo's

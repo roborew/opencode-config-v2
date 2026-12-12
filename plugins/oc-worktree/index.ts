@@ -18,6 +18,7 @@ import {
   issueStatus,
   holdsSlotFromRecord,
   readNativeBlockers,
+  planSliceCreate,
   NATIVE_PAGE_SIZE,
 } from "./lib"
 import {
@@ -968,6 +969,42 @@ export default Plugin.define({
               `slice #${input.issue} started: branch ${branch}, worktree ${directory}, session ${sessionID}` +
               (copied.length ? ` (copied: ${copied.join(", ")})` : ""),
           }
+        },
+      )
+
+      tool(
+        "create",
+        "Create a slice issue with the correct labels, decided in code. Reads the body's Blocked by section, checks each blocker, and applies `slice`, your other labels, and exactly one of status:blocked (any open blocker or gate) or status:ready. Any status label you pass is ignored; a body without a Blocked by section is refused. Always use this instead of gh issue create for slices.",
+        {
+          title: { type: "string", description: "the slice issue title" },
+          body: { type: "string", description: "the filled slice template, including its Blocked by section" },
+          labels: { type: "array", items: { type: "string" }, description: "other labels, e.g. area:api, risk:security, priority:high (not status:*)" },
+        },
+        async (input: { title: string; body: string; labels?: string[] }) => {
+          if (!input.title?.trim()) return { content: "BLOCKED: a slice needs a title" }
+          const slug = repoSlug()
+          if (!slug) return { content: "BLOCKED: could not read this checkout's GitHub repository" }
+          const deps = tickDeps(slug)
+          const plan = planSliceCreate({ body: input.body, labels: input.labels, itemState: (n) => deps.itemState(n) })
+          if (!plan.ok) return { content: `BLOCKED: ${plan.error}` }
+          for (const label of plan.labels) ensureNewLabel(label)
+          const file = join(tmpdir(), `oc-slice-${randomUUID()}.md`)
+          let number = 0
+          try {
+            writeFileSync(file, input.body)
+            const res = gh(canonical, `issue create --title ${shellQuote(input.title)} --body-file ${shellQuote(file)} ${plan.labels.map((l) => `--label ${shellQuote(l)}`).join(" ")}`)
+            number = res.code === 0 ? Number(res.out.trim().match(/\/issues\/(\d+)\s*$/)?.[1] ?? 0) : 0
+          } finally {
+            rmSync(file, { force: true })
+          }
+          if (!number) return { content: "BLOCKED: gh issue create failed; nothing was created. Retry slice_create." }
+          const have = gh(canonical, `issue view ${number} --json labels -q '[.labels[].name] | join(",")'`).out.trim().split(",")
+          const missing = plan.labels.filter((l) => !have.includes(l))
+          if (missing.length) {
+            const flags = missing.map((l) => `--add-label ${shellQuote(l)}`).join(" ")
+            if (gh(canonical, `issue edit ${number} ${flags}`).code !== 0) return { content: `created #${number} but could not apply ${missing.join(", ")}; add them before moving on` }
+          }
+          return { content: `created #${number} with ${plan.labels.join(", ")} (${plan.why}). ${plan.status === "status:blocked" ? "The slice tick will flip it to status:ready when every blocker is closed or merged." : "The slice tick will start it."}` }
         },
       )
 

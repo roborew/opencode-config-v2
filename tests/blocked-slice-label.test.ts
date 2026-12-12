@@ -26,3 +26,34 @@ describe("slices with open blockers carry status:blocked", () => {
     expect(slice).toContain("A slice with any open blocker is labelled status:blocked")
   })
 })
+
+import { planSliceCreate } from "../plugins/oc-worktree/lib"
+
+describe("planSliceCreate", () => {
+  const body = (...lines: string[]) => `## What to build\n\nx\n\n## Blocked by\n\n${lines.join("\n")}\n`
+  const states: Record<number, string> = { 1: "CLOSED", 2: "MERGED", 3: "OPEN", 4: "UNMERGED" }
+  const plan = (b: string, labels: string[] = []) => planSliceCreate({ body: b, labels, itemState: (n) => states[n] })
+
+  it("ready when none or all blockers are done", () => {
+    expect(plan(body("none"), ["area:api"])).toMatchObject({ ok: true, status: "status:ready", labels: ["slice", "area:api", "status:ready"] })
+    expect(plan(body("- #1", "- #2"))).toMatchObject({ ok: true, status: "status:ready" })
+  })
+  it("blocked for open, unmerged, unknown blockers and gates", () => {
+    for (const b of [body("- #3"), body("- #4"), body("- #99"), body("- External: sign-off")]) {
+      expect(plan(b)).toMatchObject({ ok: true, status: "status:blocked" })
+    }
+  })
+  it("ignores caller status labels and always adds slice", () => {
+    const r = plan(body("- #3"), ["status:ready", "slice"])
+    expect(r).toMatchObject({ ok: true, labels: ["slice", "status:blocked"] })
+  })
+  it("refuses a body with no Blocked by section", () => {
+    expect(plan("## What\n\nx\n")).toMatchObject({ ok: false })
+  })
+  it("is registered as a slice tool and referenced by the planner", async () => {
+    const { readFileSync } = await import("node:fs")
+    expect(readFileSync("plugins/oc-worktree/index.ts", "utf8")).toContain('"create"')
+    expect(readFileSync("skills/oc/oc-plan-gateway/SKILL.md", "utf8")).toContain("slice_create")
+    expect(readFileSync("skills/oc/oc-github/SKILL.md", "utf8")).toContain("slice_create")
+  })
+})

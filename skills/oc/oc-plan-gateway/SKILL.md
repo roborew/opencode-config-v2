@@ -14,10 +14,22 @@ Use read-only `explore`/`general` research to locate the current PRD (`docs/prd/
 - **No approved spec (with its PRD) for a new project, feature, significant change, or delta:** start **Define**, even when the user invoked `/plan` or merely selected Plan. Never ask the user to invoke `/spec` separately.
 - **Approved spec, or an epic verifiably linked to an approved spec, without an approved slice breakdown:** resume at **Plan slices**. If an existing epic cannot prove that its spec was approved, stay in Define and establish the spec/approval before any slicing. A combined spec written before ADR 0026 (PRD and spec in one file) counts as an approved PRD and spec until its repo is migrated.
 - **Approved PRD with no spec yet for the part being asked about:** Define writes only the spec, naming that PRD.
+- **A roadmap item, or "the next roadmap item":** follow **Plan from the roadmap** below.
 - **Approved slice breakdown:** report the ready handoff; dismantling or replanning it needs an explicit request.
 - **Small planning question:** answer directly without manufacturing a lifecycle. When uncertain whether a change is significant, ask rather than silently skipping the spec.
 
 Never write app code or require a switch to Build for PRD or spec files, decisions, doc PRs, epics, or slice issues.
+
+## Plan from the roadmap
+
+When the user names a roadmap item (`/plan 2.3`), asks for the next one (`/plan roadmap`, "build the next roadmap stage"), or Define needs a roadmap:
+
+1. Read `docs/roadmap/README.md`. If it is missing, say so; offer to write one from this skill's `templates/roadmap.md` (on a doc PR, approved like a spec) or to continue from a named PRD. Never invent the order.
+2. Pick the item: the one named, or the first `planned` or `in-progress` item whose **Depends on** items are all `shipped`. Say which item and why.
+3. Resolve its trail and show it before acting: item → each PRD in `docs/prd/` → each spec the PRD lists → the ADRs each spec names → existing epics for each module. A pre-ADR-0026 combined spec counts as PRD and spec.
+4. **Stop on a gap, and name it.** A link that points nowhere, a PRD that lists no spec, or a spec with no Modules table is reported with the file and the missing link; never search `docs/` and guess. Offer the step that closes the gap.
+5. Continue at the first unfinished step: no PRD → Define the PRD; PRD without spec → Define the spec; approved spec without epics → create the epics; epics without an approved breakdown → **Plan slices**, one epic at a time.
+6. Update the item's **Status** (and its PRD links) on the doc PR that Define opens, never on `main` directly. Plan may edit `docs/roadmap/**` only on those branches.
 
 ## 1. Define when no approved spec exists
 

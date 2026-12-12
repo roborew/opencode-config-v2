@@ -42,18 +42,17 @@ group or count epics by roadmap item:
 6. **Closing follows the README.** When an item is marked `shipped` or
    `dropped` on its roadmap doc PR, Plan closes the milestone after that PR
    merges. A milestone is never closed while it has open epics.
-7. **The doc audit checks the link.** It reports an epic with no milestone
-   (unless it is `maintenance`), a milestone that matches no README item, a
-   slice whose milestone differs from its epic's, and a milestone whose title
-   or due date has drifted from the README.
+7. **Forward only.** The config applies this to new planning. Issues
+   created before this ADR are brought into line once, by hand, outside the
+   config; the doc audit only reports an open epic that lacks its milestone.
 
 ## Consequences
 
 - Boards can group epics by roadmap item, show progress per item, and put
   milestone due dates on a timeline view.
-- Each app repo needs a one-off backfill: create the milestones from its
-  README and set them on its open epics and slices. Closed issues stay as
-  they are.
+- Existing app repos get a one-off backfill done outside the config (create
+  the milestones from the README, set them on open epics and slices, label
+  maintenance epics). The config carries no backfill logic.
 - Roadmap item ids must be stable, because renaming one now means renaming a
   milestone. Item ids were already meant to be stable and never reused
   (`templates/roadmap.md`).

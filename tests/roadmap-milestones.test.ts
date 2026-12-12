@@ -35,10 +35,10 @@ describe("roadmap items are milestones (ADR 0027)", () => {
     expect(labels.maintenance.length).toBeLessThanOrEqual(100) // GitHub's label description limit
   })
 
-  it("the doc audit reports missing and drifted milestones", () => {
+  it("the doc audit only reports missing milestones; no backfill logic", () => {
     const audit = read("skills/oc/oc-doc-audit/SKILL.md")
     expect(audit).toContain("**Milestones (ADR 0027):**")
-    expect(audit).toContain("a slice whose milestone differs\n  from its epic's")
+    expect(audit).not.toContain("set each open epic's")
   })
 
   it("slice_create copies the parent epic's milestone", () => {

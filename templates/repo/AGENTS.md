@@ -97,8 +97,11 @@ on their own branches. The rules:
 
 ## Docs
 
-- Product specs live in `docs/spec/` — the source of truth for what is being
-  built.
+- The roadmap lives in `docs/roadmap/README.md` — the build order; each item
+  names its PRD(s).
+- PRDs live in `docs/prd/` — what is being built and why.
+- Specs live in `docs/spec/` — how it is built; each names its PRD and ADRs
+  and ends with the Modules table that becomes epic issues.
 - Decisions live in `docs/decisions/` — record every non-trivial decision as an
   ADR.
 - Deployment docs live in `docs/deployment/`.

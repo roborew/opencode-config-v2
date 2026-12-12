@@ -16,7 +16,7 @@ monorepo, `apps/`, `packages/`, or an API client (D28, D29).
 - The single-app and multi-app architecture guidance in
   `templates/project/TEMPLATE.md`: framework-native source layout, explicit
   component deployment boundaries, shared or generated packages only when
-  needed, `docs/spec|decisions|deployment`, and `.github/`.
+  needed, `docs/roadmap|prd|spec|decisions|deployment`, and `.github/`.
 - The actual repo's manifests, framework entry points, existing tests and
   `AGENTS.md`. Identify whether it is a full-stack app, a single-tier project,
   or multiple deployables before proposing directories or stack-specific files.

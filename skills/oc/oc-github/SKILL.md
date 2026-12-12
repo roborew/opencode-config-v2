@@ -9,17 +9,24 @@ All issue and PR bodies come from this config's templates in
 `skills/oc/oc-github/templates/` (D33) — never from the app repo. App repos hold
 no flow reference material.
 
-## Creating the PRD issue (after spec approval)
+## Creating epic issues (after spec approval)
 
-The spec PR is the review surface and may be opened before approval. The PRD is
-not a gate: create it immediately after the single `SPEC-APPROVED` comment on the
-spec PR has been read back.
+The doc PR (PRD and spec) is the review surface and may be opened before
+approval. Epics are not a gate: create them immediately after the single
+`SPEC-APPROVED` comment on the doc PR has been read back (ADR 0026).
 
-1. Fill `templates/prd.md` (Problem, Solution, User stories, Spec link, Slices
-   — left as "auto-filled" for now, Out of scope) from the approved spec.
-2. Create it with `gh issue create --body-file <filled.md> --title "<PRD title>"`,
-   then apply the `prd` label (`gh issue edit <n> --add-label prd`). Create any
-   missing label first with `gh label create <name> --force` — idempotent.
+1. Create **one epic per row** of the approved spec's **Modules** table (one
+   epic for a single-capability spec). Fill `templates/prd.md` per epic
+   (Problem, Solution, User stories, Links, Slices — left as "auto-filled"
+   for now, Out of scope) from the PRD doc and that module of the spec.
+   Links names the PRD doc, the spec and module id, the ADRs and the roadmap
+   item, as relative paths in the app repo.
+2. Create it with `gh issue create --body-file <filled.md> --title "<epic title>"`,
+   then apply the `prd` label (`gh issue edit <n> --add-label prd`; it becomes
+   `epic` with #38). Create any missing label first with
+   `gh label create <name> --force` — idempotent.
+3. Create epics in the module table's dependency order, and record a
+   dependency between epics as a GitHub blocking relationship.
 
 ## Creating slice issues (after breakdown approval)
 

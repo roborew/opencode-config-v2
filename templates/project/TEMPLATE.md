@@ -35,7 +35,7 @@ Use the framework's normal conventions rather than copying these names exactly:
 ├── src/                     # Routes, features, components, and server code
 ├── tests/                   # Unit/integration tests, if not colocated
 ├── e2e/                     # Browser tests, when the product has a browser UI
-├── docs/                    # spec/, decisions/, deployment/
+├── docs/                    # roadmap/, prd/, spec/, decisions/, deployment/
 ├── .agents/skills/          # Repo-wide agent context, when needed
 ├── .github/                 # This project's workflows and GitHub config
 ├── Dockerfile               # Runtime and test targets for this application
@@ -69,7 +69,7 @@ solves a real integration or sharing problem.
 │   └── api-client/          # Example: generated from the API's schema
 ├── infra/                   # Environment bootstrap and cloud config, if needed
 ├── scripts/                 # Cross-component orchestration, if needed
-├── docs/                    # spec/, decisions/, deployment/
+├── docs/                    # roadmap/, prd/, spec/, decisions/, deployment/
 ├── .github/
 ├── compose.yml
 └── CONTRIBUTING.md, README.md
@@ -106,9 +106,10 @@ specific to the project.
    normally live at the root. Do not split a lockfile or Dockerfile merely to
    imitate a multi-app layout.
 
-5. **Keep docs next to the code.** Product specs live in `docs/spec/`, significant
+5. **Keep docs next to the code.** The roadmap lives in `docs/roadmap/`, PRDs
+   (what and why) in `docs/prd/`, specs (how) in `docs/spec/`, significant
    decisions in `docs/decisions/`, and deployment/rollback guidance in
-   `docs/deployment/`.
+   `docs/deployment/` (ADR 0026).
 
 6. **Wire security in early.** Ignore real secrets, provide safe example env
    files, scan for leaked credentials and workflow issues, pin GitHub Actions to
@@ -181,5 +182,5 @@ imaginary services.
 - [ ] Safe env examples and secrets handling; no committed credentials
 - [ ] Unit/integration tests plus only the applicable static-analysis, contract, E2E, and smoke tiers
 - [ ] CI and deployment jobs match the real components; `ci-ok` aggregates them
-- [ ] `docs/spec/`, `docs/decisions/`, and `docs/deployment/` established as needed
+- [ ] `docs/roadmap/`, `docs/prd/`, `docs/spec/`, `docs/decisions/`, and `docs/deployment/` established as needed
 - [ ] Repo-wide or component-scoped `.agents/skills/` placed where they apply

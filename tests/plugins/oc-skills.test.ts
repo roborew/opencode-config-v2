@@ -136,7 +136,7 @@ apps:
   })
 
   it("ignores labels that are not areas", () => {
-    expect(skillsForSlice({ issue: 7, labels: ["prd", "status:ready"] }, FRONT_MATTER, "/tmp")).toEqual([...BASE_SKILLS])
+    expect(skillsForSlice({ issue: 7, labels: ["epic", "status:ready"] }, FRONT_MATTER, "/tmp")).toEqual([...BASE_SKILLS])
   })
 })
 

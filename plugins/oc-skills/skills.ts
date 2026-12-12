@@ -53,7 +53,7 @@ export interface SliceRecord {
   issue: number
   title?: string
   labels?: string[]
-  prd?: number
+  epic?: number
   branch?: string
   directory?: string
 }

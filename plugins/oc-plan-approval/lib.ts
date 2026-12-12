@@ -18,8 +18,9 @@ export interface ChatApproval {
 
 const LEAD = /^(?:(?:yes|yep|ok|okay|great|looks good|lgtm)[,\s]+)?(?:i\s+)?approved?\b/i
 const FILLER = new Set(["the", "this", "that", "it", "on", "for", "please", "now", "go", "ahead"])
-const SPEC_WORDS = new Set(["spec", "pr"])
-const BREAKDOWN_WORDS = new Set(["breakdown", "prd", "slices", "slice"])
+const SPEC_WORDS = new Set(["spec", "doc", "pr"])
+// "prd" stays as the pre-ADR-0026 name for the epic
+const BREAKDOWN_WORDS = new Set(["breakdown", "epic", "prd", "slices", "slice"])
 
 /**
  * Recognises a short, unhedged approval typed by the user. Anything with a

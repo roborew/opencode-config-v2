@@ -31,12 +31,12 @@ The app contract also declares intended PR reviewers and their check identities 
 The Plan gateway uses durable records for existing human gates:
 
 1. A dated spec-PR approval identifying the exact spec SHA.
-2. A separate PRD approval identifying the exact numbered-breakdown revision/digest and spec SHA before slice issues are created.
+2. A separate breakdown approval on the epic identifying the exact numbered-breakdown revision/digest and spec SHA before slice issues are created.
 3. Every requirement deferred for later activation/deployment copied into a named target issue's acceptance criteria before source-slice closure.
 
 Approval timestamps must precede issue creation, stale/superseded approvals are invalid, and bot identities are rejected. Agents retrieve approval evidence read-only and may not create/edit approval records through agent tools; the user records approvals outside those tools. A shared GitHub account name alone is not cryptographic proof of human authorship, so the flow must not claim more provenance than it can establish.
 
-Standalone maintenance slices remain lightweight and do not acquire a manufactured product spec or PRD.
+Standalone maintenance slices remain lightweight and do not acquire a manufactured PRD, spec or epic.
 
 ## Tech Stack
 

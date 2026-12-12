@@ -4,7 +4,7 @@
      gh pr create --body-file <filled.md> --title "<slice title>" -->
 
 Closes #{{slice_issue}}
-Part of #{{prd_issue}}
+Part of #{{epic_issue}}
 
 {{size_line}}
 <!-- measured against main as oc-github "Opening the PR" describes:

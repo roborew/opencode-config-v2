@@ -1,7 +1,7 @@
 {
   "_generated": "Hint, not a label: area:<app> labels are not enumerated here. oc-github creates them on demand from the target repo's AGENTS.md front matter apps: keys. Skip every key starting with '_' when creating labels.",
-  "prd": "PRD umbrella issue for one feature: problem, solution, user stories, spec link, slices, out of scope. Closes when its last slice merges.",
-  "slice": "One vertical slice of a PRD — every layer it needs in one PR, mergeable to main on its own.",
+  "epic": "Epic issue for one module of a spec: problem, solution, user stories, links to its PRD doc, spec and ADRs, slices, out of scope. Closes when its last slice merges.",
+  "slice": "One vertical slice of an epic — every layer it needs in one PR, mergeable to main on its own.",
   "area:db": "Touches migrations or the database schema; changes follow expand/contract.",
   "area:infra": "Touches infra, CI workflows or deployment wiring.",
   "area:docs": "Documentation-only change.",
@@ -18,6 +18,6 @@
   "claude:skip": "Bypass the Claude review on this PR (Dependabot, docs-only).",
   "claude:rereview": "The human asks for one more full Claude review.",
   "status:blocked": "Cannot proceed; see the issue body for the reason.",
-  "status:cleanup-pending": "Merged slice; central build still owes issue closure, parent PRD check and label cleanup.",
+  "status:cleanup-pending": "Merged slice; central build still owes issue closure, parent epic check and label cleanup.",
   "flag-removal": "Removes a feature flag introduced by an earlier slice."
 }

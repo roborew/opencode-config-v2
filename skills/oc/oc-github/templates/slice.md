@@ -1,11 +1,11 @@
 <!-- oc-github template — config only (D33), never copied into an app repo.
      Fill every {{...}} placeholder per slice, delete this comment, then create
-     the issue as a sub-issue of the PRD:
+     the issue as a sub-issue of the epic:
      gh issue create --body-file <filled.md> --title "<slice title>" -->
 
-## Parent PRD
+## Parent epic
 
-#{{prd_issue}}
+#{{epic_issue}}
 
 ## What to build
 

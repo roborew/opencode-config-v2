@@ -175,7 +175,8 @@ export type SliceRecord = {
   issue: number
   title: string
   labels: string[]
-  prd?: number
+  /** parent epic issue (ADR 0026) */
+  epic?: number
   branch: string
   directory: string
   sessionID?: string

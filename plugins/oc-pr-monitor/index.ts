@@ -610,7 +610,7 @@ export default Plugin.define({
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
         const delivery = await notifyCoordinator(
           watch,
-          `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and deletes the worker session, and refuses to remove dirty or unpushed work. Report the result and close the PRD if complete. The slice tick (ADR 0021) also tears merged slices down and starts newly unblocked slices into the free slot.`,
+          `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and deletes the worker session, and refuses to remove dirty or unpushed work. Report the result and close the epic if complete. The slice tick (ADR 0021) also tears merged slices down and starts newly unblocked slices into the free slot.`,
         )
         if (!isCurrent(watch)) return
         if (delivery === "delivered") await stop(watch)

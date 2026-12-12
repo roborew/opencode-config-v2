@@ -52,7 +52,7 @@ opencode-config-v2/
 │       ├── oc-github/
 │       │   ├── SKILL.md
 │       │   └── templates/         # issue/PR bodies + labels, held only here (D33)
-│       │       ├── prd.md  slice.md  pr.md
+│       │       ├── epic.md  slice.md  pr.md
 │       │       └── labels.json
 │       ├── oc-worktree/SKILL.md
 │       ├── oc-sandbox/SKILL.md
@@ -195,7 +195,7 @@ build spend no longer draws on the Go Plus allowance. Zen prices from the
 - **System prompt outline:**
   1. You are the Plan gateway into the two-mode flow. Follow the attached `using-agent-skills` and `oc-plan-gateway`; no separately invoked `/spec` or `/plan` is required. New work with no approved spec starts Define; an approved spec/PRD resumes slicing.
   2. Always follow the loaded skill's process. Don't skip its interview, contextual Addy workflows or approval steps. At the start of Define, run the quick read-only project health check on the app repo's `AGENTS.md`, test contract, and `test.checks` declarations; report gaps as explicit remediation items and never edit the app repo directly from Plan.
-  3. Output contract: the spec goes to `docs/spec/<slug>.md` before spec approval, decisions go to `docs/decisions/`, and Plan owns the spec branch/PR plus PRD through `oc-github`. Never hand these operations to Build or claim Plan is unconditionally read-only.
+  3. Output contract: the spec goes to `docs/spec/<slug>.md` before spec approval, decisions go to `docs/decisions/`, and Plan owns the doc branch/PR (PRD and spec) plus epics through `oc-github`. Never hand these operations to Build or claim Plan is unconditionally read-only.
   4. Slices are vertical, each mergeable to `main` on its own, ≤ 1 fresh context of work, and each has `area:*` labels, a blocker list, a flag plan and acceptance criteria. A user-facing change is **one slice through every applicable layer** (for example migration → API → generated client → web → E2E), never split into tier-only PRs. Skip absent layers and generated artifacts; a self-contained full-stack app needs no imaginary backend or API client. Read the repo's `AGENTS.md` front matter for its logical components and stacks.
   5. Two approval checkpoints: after the spec, and before any slice issue is created. Treat hedged answers as not approved.
   6. Delegate read-only repo research to `explore`/`general`.
@@ -275,7 +275,7 @@ Three loading mechanisms complement one another:
    is now a full Plan gateway: with no approved spec it starts Define; with an
    approved spec it resumes vertical slicing. `/spec`, `/build #N`, `/review`
    and `/ship` are explicit/recovery forms, not private skill names the user must
-   remember. Plan alone owns spec files, spec PRs, PRDs and slice issues.
+   remember. Plan alone owns PRD and spec files, doc PRs, epics and slice issues.
 3. **Slice overlays.** In a slice worktree (`oc-slice.json`, written by
    `oc-worktree`), the same prompt hook composes the Build gateway + base skills
    - labels/front-matter/area skills. Base includes incremental implementation,
@@ -365,7 +365,7 @@ Defined in §6. It has no tools, only the prompt hook.
 
 Each is a short `SKILL.md` with `name` and `description` frontmatter. It describes when to use the plugin's tools and what to do with their results, and doesn't re-explain addy's process.
 
-- **oc-github:** PRD and slice issue creation, using its own templates (`skills/oc/oc-github/templates/`, §9.3; never repo templates). It creates missing labels on demand. Sets labels and dependencies, using the GitHub sub-issue and "blocked by" relationships (falling back to a "Blocked by" section). Opens the PR with the template and links `Closes #N` and `Part of #PRD`. Closes the PRD when its last slice merges.
+- **oc-github:** epic and slice issue creation, using its own templates (`skills/oc/oc-github/templates/`, §9.3; never repo templates). It creates missing labels on demand. Sets labels and dependencies, using the GitHub sub-issue and "blocked by" relationships (falling back to a "Blocked by" section). Opens the PR with the template and links `Closes #N` and `Part of #<epic>`. Closes the PRD when its last slice merges.
 - **oc-worktree:** when and how to call `slice_*`, and what each state means.
 - **oc-sandbox:** the red/green loop through `sandbox_test`, the static-check loop through `sandbox_check`, focused runs vs full runs, and reading `redgreen_check`.
 - **oc-pr-monitor:** handling a wake-up, the fix/reply rules and the round cap.
@@ -440,11 +440,11 @@ test_globs: ["tests/**", "e2e/**", "src/**/*.test.*"]
 
 **Vertical slice order inside one PR:** every applicable layer — for example migration (expand) → API test RED → API GREEN → regenerate any declared client (through the generator service; commit it) → web test RED → web GREEN → E2E for the user flow → `sandbox_gate`. While writing or changing code, run the relevant `sandbox_check` services (`lint`, `typecheck`) and fix failures before moving on; `sandbox_gate` then runs every declared static check before the dynamic steps. Skip absent layers and steps the slice doesn't need; a full-stack app with no separate API contract has no API/client phase.
 
-**Issue and PR bodies (config only, `skills/oc/oc-github/templates/`).** `oc-github` fills them in and creates issues and PRs with `gh … --body-file`, so GitHub never needs a repo template. `prd.md` has: Problem, Solution, User stories, Spec link (`docs/spec/…`), Slices (auto-filled), Out of scope. `slice.md` has: Parent PRD, What to build, Acceptance criteria, Apps touched (`area:<app>`), Contract change (yes/no), Flag plan, Blocked by.
+**Issue and PR bodies (config only, `skills/oc/oc-github/templates/`).** `oc-github` fills them in and creates issues and PRs with `gh … --body-file`, so GitHub never needs a repo template. `epic.md` has: Problem, Solution, User stories, Spec link (`docs/spec/…`), Slices (auto-filled), Out of scope. `slice.md` has: Parent PRD, What to build, Acceptance criteria, Apps touched (`area:<app>`), Contract change (yes/no), Flag plan, Blocked by.
 
-`pr.md` has: `Closes #N`, `Part of #PRD`, What changed, Contract change and any regenerated artifacts, Red/green evidence, `sandbox_gate` result, Review summary, Flag state, and Deploy notes (any migration is expand/contract safe; any new env value has been added to the secrets manager for staging **and** production; docs are updated).
+`pr.md` has: `Closes #N`, `Part of #<epic>`, What changed, Contract change and any regenerated artifacts, Red/green evidence, `sandbox_gate` result, Review summary, Flag state, and Deploy notes (any migration is expand/contract safe; any new env value has been added to the secrets manager for staging **and** production; docs are updated).
 
-**`labels.json` (config only):** `oc-github` creates any missing label the first time it needs it (`gh label create --force`, idempotent). `area:<app>` labels come from the `apps:` keys in `AGENTS.md`. This set replaces the older `state:*`, `category:*` and `mode:*` labels and their `labels.yml`. Labels: `prd`, `slice`, `area:<app>` for each logical component, `area:db`, `area:infra`, `area:docs`, `risk:security`, `status:ready`, `status:in-progress`, `status:in-review`, `status:blocked`, `status:cleanup-pending`, `flag-removal`.
+**`labels.json` (config only):** `oc-github` creates any missing label the first time it needs it (`gh label create --force`, idempotent). `area:<app>` labels come from the `apps:` keys in `AGENTS.md`. This set replaces the older `state:*`, `category:*` and `mode:*` labels and their `labels.yml`. Labels: `epic`, `slice`, `area:<app>` for each logical component, `area:db`, `area:infra`, `area:docs`, `risk:security`, `status:ready`, `status:in-progress`, `status:in-review`, `status:blocked`, `status:cleanup-pending`, `flag-removal`.
 
 **CI:** the PR gate runs the same isolated Compose test run. A final aggregate job (`ci-ok`) is the single required check. Image build and deploy workflows are separate and outside this flow.
 

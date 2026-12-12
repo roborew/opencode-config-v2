@@ -5,7 +5,7 @@
 - **PRD:** a product requirements document, `docs/prd/<slug>.md`: what and why (problem, users, goals, success measures, user stories, scope and non-goals). It names its roadmap item and lists its specs. A PRD is a document, never an issue.
 - **Spec:** `docs/spec/<slug>.md`: how one PRD (or part of it) is built: behaviour, data, contracts, testing, rollout, and the module table that becomes epics. It names its PRD and the ADRs it relies on. Approved with its PRD on one doc PR (`SPEC-APPROVED`). A combined spec written before ADR 0026 counts as PRD and spec in one until its repo is migrated.
 - **ADR:** one decision with its options and consequences, `docs/decisions/` in app repos (`docs/adr/` in this config).
-- **Epic:** a GitHub issue for one deliverable module of a spec, the parent of its slices. It links its PRD, spec and ADRs, is never merged as one unit, and closes when its last slice merges. Labelled `prd` until the rename to `epic` lands (#38); the slice breakdown is approved on it.
+- **Epic:** a GitHub issue for one deliverable module of a spec, the parent of its slices. It links its PRD, spec and ADRs, is never merged as one unit, and closes when its last slice merges. Labelled `epic`; the slice breakdown is approved on it.
 - **Slice:** a thin vertical change, independently reviewable and mergeable to `main`. It's a sub-issue of an epic (label `slice`) or stands alone for a targeted change. Don't call it a ticket, stage, task or sub-PR.
 - **Slice worktree:** a git worktree off `origin/main` for exactly one slice, on branch `slice/<N>-<slug>`, with its own OpenCode session.
 - **Slice record:** what `oc-worktree` stores at `slice_start`: issue, labels, epic, branch, directory, session.

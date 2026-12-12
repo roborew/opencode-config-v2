@@ -48,7 +48,7 @@ Then:
 
    Accept any owner-authored comment that contains `SPEC-APPROVED` and the matching full SHA (for example "approved 9fe8d21f"), including one the `oc-plan-approval` plugin posted from the user's chat approval. GitHub's `created_at` on that comment is the authoritative timestamp; the record carries no self-typed timestamp. Reject a missing, stale, superseded, bot-authored, or SHA-mismatched record. Never write, edit, or manufacture this record; a bot/shared-account record is audit evidence only, not proof of human authorship. A chat reply you interpret yourself, or a hedged answer, is not approval: only the plugin turns a chat reply into a record.
 
-6. After the read-back, create the **epics** through `oc-github` immediately: one epic issue per row of the spec's **Modules** table (one for a single-capability spec), each linking its PRD, spec, module id and ADRs. Until the rename lands (#38) epics carry the `prd` label. **An epic is not a gate** and needs no separate approval to exist. Request any shell approval required by the permission rules. Never hand these steps to Build.
+6. After the read-back, create the **epics** through `oc-github` immediately: one epic issue per row of the spec's **Modules** table (one for a single-capability spec), each linking its PRD, spec, module id and ADRs. Epics carry the `epic` label. **An epic is not a gate** and needs no separate approval to exist. Request any shell approval required by the permission rules. Never hand these steps to Build.
 
 **The spec gate is one approval only:** the single `SPEC-APPROVED` comment on that PR, typed by the user or posted by `oc-plan-approval` when the user replies **approve** in chat. The spec is committed and its PR opened as the review surface before approval, and only the durable comment lets planning continue.
 
@@ -113,7 +113,7 @@ Rules:
 
 ## Chat approval
 
-The user does not have to visit GitHub. When a request is pending and the user replies with a short, unhedged **approve** in this Plan session (optionally naming the gate or number: "approve spec", "approve the PR", "approve PRD", "approve #12"), the `oc-plan-approval` plugin — plugin code acting on the user's own message, not the model — checks the request is current (spec PR head or breakdown digest), posts the canonical record with the user's GitHub login, and appends a `[oc-plan-approval]` note to the message.
+The user does not have to visit GitHub. When a request is pending and the user replies with a short, unhedged **approve** in this Plan session (optionally naming the gate or number: "approve spec", "approve doc", "approve the PR", "approve epic" (or the older "approve PRD"), "approve #12"), the `oc-plan-approval` plugin — plugin code acting on the user's own message, not the model — checks the request is current (spec PR head or breakdown digest), posts the canonical record with the user's GitHub login, and appends a `[oc-plan-approval]` note to the message.
 
 - **Posted:** do the mandatory read-back and continue at once; no watcher wait is needed.
 - **NOT recorded:** the note says why (stale request, digest mismatch, several open requests). Tell the user, fix or refresh the request, and ask again. Never treat that reply as approval.

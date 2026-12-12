@@ -45,7 +45,7 @@ PRD approval but still need their complete issue.
    (`gh issue create` then the GitHub sub-issue API via `gh api`), label each
    `slice` plus one `area:<app>` per app it touches — the app names come from
    the repo's `AGENTS.md` `apps:` keys — plus `area:db` / `area:infra` /
-   `risk:security` / `flag-removal` where they apply, and `status:ready`.
+   `risk:security` / `flag-removal` where they apply, and exactly one status label: `status:ready`, or `status:blocked` when the slice has an open blocker (never leave a slice without one).
 3. Record dependencies as GitHub blocking relationships where available;
    otherwise as the "Blocked by" section of the body.
 4. Append `- #<n> — <title>` to the PRD issue's Slices section (`gh issue edit

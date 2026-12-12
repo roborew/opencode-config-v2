@@ -28,6 +28,8 @@ Rules:
 - PRs labelled `claude:skip` (e.g. docs-only) go straight from CodeRabbit-READY to `status:ready`.
 - If no Claude review arrives within 3 hours of `status:claude-review` being set, the monitor goes to `status:ready` anyway and says so in its READY comment, so a missed or failed Claude run never blocks the human.
 - Items with severity `human` are never acted on by opencode; they are for the owner (merge order, spec contradictions, product decisions).
+- **Scope check (ADR 0025).** Findings whose fix would be a major change rather than a fix (new behaviour the issue doesn't ask for, a reworked design, data model or contract, roughly five or more files the PR doesn't touch, or a spec or plan that turns out wrong) are never `required` or `recommended`. Claude raises one `human` item (category `spec`) recommending a follow-up issue or a return to planning, and says so on the owner line starting "Scope:". Fix commits or later commits that grow that much are an open item starting "Scope:" in the verification or check of new commits.
+- **Bot findings the bot didn't accept (ADR 0025).** For each CodeRabbit or Kilo thread whose bot's newest reply says the finding is still not addressed, Claude gives one verdict in a `#### Bot findings judged` section of its review, verification or check of new commits: `required C<n>` (opencode fixes it), `follow-up #<n>` (Claude opens the issue, labelled `enhancement`, no `status:*` label), `accepted` (one-line reason) or `human C<n>`. The merge gate treats `accepted` and `follow-up #<n>` as settling that thread.
 
 ## Markers
 
@@ -193,6 +195,17 @@ One comment after the worker has handled every `required` and `recommended` item
 - A head-drift verification after a `clear` review uses that review's SHA as `review_sha` and lists no items unless the new commits need one.
 
 Whatever the result, the PR goes to the human next. Verification never starts another fix loop on its own.
+
+### Bot findings judged (Claude)
+
+In a review, verification or check of new commits, after the Risk section (or the table) and before `#### QA needed`, one line per bot thread the bot didn't accept:
+
+```markdown
+#### Bot findings judged
+- [thread](https://github.com/RoborewDev/rekalled/pull/214#discussion_r4880548945) · follow-up #218 · trial-specific recovery wording is new copy beyond #200's acceptance criteria
+```
+
+The verdict is exactly one of `required C<n>`, `follow-up #<n>`, `accepted` or `human C<n>`. The newest comment for the head repeats the verdicts that still stand. The section is left out when there are none.
 
 ## A stage label at every step (ADR 0023)
 

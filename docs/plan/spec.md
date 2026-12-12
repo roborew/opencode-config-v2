@@ -64,7 +64,7 @@ Skills are loaded deterministically. Commands and kickoff prompts name them with
 ### Review
 
 29. As a developer, I want an addy `code-reviewer` subagent, on a different model family from the builder (MiniMax M3.1 Flash), to review every slice before the PR, so that obvious problems are caught locally.
-30. As a developer, I want `security-auditor` (Qwen3.8 Max) to run only when risky paths change (auth, secrets, migrations, dependency manifests, infra), so that security review is paid for only when it matters.
+30. As a developer, I want `security-auditor` (Qwen3.8 Max) to run once per slice, before the first push, only when risky paths change (auth, secrets, migrations, infra, a new dependency, or a change to a dependency's source; a version-only bump does not count), and again only after a fix, before the first push or in a PR fix round, that touches auth, secrets, migrations, infra or a dependency's source, so that security review is paid for only when it matters. (Narrowed 2026-12-12, ADR 0025.)
 31. As a developer, I want the reviewer to check that tests weren't weakened to pass, so that green means correct.
 
 ### Ship

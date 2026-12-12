@@ -1,7 +1,7 @@
 ---
 description: Approval-gated maintenance subagent for synchronizing vendored Addy and Matt skills from stable releases.
 mode: subagent
-model: opencode-go/kimi-k3.1-pro
+model: opencode-go/glm-5.3-flash
 permissions:
   - action: edit
     resource: "*"

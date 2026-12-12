@@ -155,7 +155,8 @@ Markdown agents in `agents/` accept the same fields as `agents` entries (confirm
 | Agent                     | Model ID                                                            | Price per 1M (in/out)                                                             |
 | ------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | plan                      | `opencode-go/kimi-k3.1-pro`                                         | $2 / $10 ($0.20 cached read, $2 cached write)                                     |
-| matt, skill-admin         | `opencode-go/kimi-k3.1-pro`                                         | $2 / $10 ($0.20 cached read, $2 cached write)                                     |
+| matt                      | `opencode-go/kimi-k3.1-pro`                                         | $2 / $10 ($0.20 cached read, $2 cached write)                                     |
+| skill-admin               | `opencode-go/glm-5.3-flash`                                         | $0.15 / $0.50 ($0.03 cached read)                                                 |
 | explore, general          | `opencode-go/glm-5.3-flash`                                         | $0.15 / $0.50 ($0.03 cached read)                                                 |
 | build                     | `opencode/deepseek-v4.1-flash` (Zen)                                | $0.12/$0.48 ($0.0024 cached read; promo 60% off $0.30/$1.20)                      |
 | code-reviewer             | `opencode-go/minimax-m3.1-flash` (alt `opencode-go/kimi-k2.7-code`) | $0.15/$0.60 (alt $0.95/$4)                                                        |

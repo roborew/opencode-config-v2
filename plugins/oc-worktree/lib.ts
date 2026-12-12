@@ -352,14 +352,15 @@ function parseBlockedByEntry(text: string): { numbers: number[]; gate: boolean }
  */
 /**
  * The parent epic a slice body names (ADR 0027): the first #N under its
- * "Parent epic" heading, else a "Part of #N" line. Undefined when neither is
+ * "Parent epic" heading, else a line that starts "Part of #N". Undefined when neither is
  * present, e.g. a standalone maintenance slice.
  */
 export function parseParentEpic(body: string): number | undefined {
   const text = body ?? ""
   const heading = text.match(/^#{1,6}\s*parent epic\s*$([\s\S]*?)(?=^#{1,6}\s|(?![\s\S]))/im)
   const fromHeading = heading?.[1].match(/#(\d+)/)?.[1]
-  const fromPartOf = text.match(/part of[^#\n]*#(\d+)/i)?.[1]
+  // Only an explicit "Part of #N" line, never prose that mentions an issue.
+  const fromPartOf = text.match(/^[\s>*_-]*part of #(\d+)\b/im)?.[1]
   const n = Number(fromHeading ?? fromPartOf ?? 0)
   return n > 0 ? n : undefined
 }

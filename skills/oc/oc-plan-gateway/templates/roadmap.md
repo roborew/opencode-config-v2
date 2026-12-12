@@ -19,7 +19,11 @@
 **Exit criteria:** {{exit_criteria}}
 <!-- what has to be true before the next phase starts -->
 
-### {{item_id}}: {{item_title}}
+### {{item_id}}
+
+{{item_title}}
+<!-- The heading is the bare id so its anchor is exactly #<item-id>; a title
+     in the heading would change the anchor. -->
 
 - **Status:** planned | in-progress | shipped | dropped
 - **PRD:** {{prd_links}}

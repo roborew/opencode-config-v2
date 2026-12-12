@@ -61,7 +61,7 @@ breakdown approval but still need their complete issue.
    judgment triggers. Every deferral names its target issue and target
    acceptance criterion.
 2. Create issues in dependency order as sub-issues of the epic
-   (the `slice_create` tool, which decides the status label from the body's "Blocked by" section and refuses a body without one, and copies the parent epic's milestone onto the slice (ADR 0027); never freehand `gh issue create` for a slice; then the GitHub sub-issue API via `gh api`), label each
+   (the `slice_create` tool, which decides the status label from the body's "Blocked by" section and refuses a body without one, and copies the parent epic's milestone, or its `maintenance` label, onto the slice (ADR 0027); pass `maintenance` yourself for a standalone maintenance slice; never freehand `gh issue create` for a slice; then the GitHub sub-issue API via `gh api`), label each
    `slice` plus one `area:<app>` per app it touches — the app names come from
    the repo's `AGENTS.md` `apps:` keys — plus `area:db` / `area:infra` /
    `risk:security` / `flag-removal` where they apply, and exactly one status label: `status:ready`, or `status:blocked` when the slice has an open blocker (never leave a slice without one).

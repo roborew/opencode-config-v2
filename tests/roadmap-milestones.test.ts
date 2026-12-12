@@ -15,6 +15,7 @@ describe("roadmap items are milestones (ADR 0027)", () => {
   it("gives roadmap items a Target date that feeds the milestone", () => {
     const roadmap = read("skills/oc/oc-plan-gateway/templates/roadmap.md")
     expect(roadmap).toContain("- **Target:** {{target_date}}")
+    expect(roadmap).toContain("### {{item_id}}\n")
     expect(roadmap).toContain("title of\n     the item's GitHub milestone")
   })
 
@@ -23,6 +24,7 @@ describe("roadmap items are milestones (ADR 0027)", () => {
     expect(plan).toContain("Keep the item's GitHub **milestone** in step (ADR 0027)")
     expect(plan).toContain("Epics carry the `epic` label and the milestone of the roadmap item")
     expect(plan).toContain("carry `maintenance` and no milestone")
+    expect(plan).toContain("Whenever an epic closes, check its milestone again")
   })
 
   it("oc-github creates epics with --milestone and maintenance epics without one", () => {
@@ -45,6 +47,7 @@ describe("roadmap items are milestones (ADR 0027)", () => {
     const index = read("plugins/oc-worktree/index.ts")
     expect(index).toContain("--json milestone")
     expect(index).toContain("--milestone ${shellQuote(milestone)}")
+    expect(index).toContain('includes("maintenance")')
   })
 })
 
@@ -54,6 +57,9 @@ describe("parseParentEpic", () => {
   })
   it("falls back to a Part of line", () => {
     expect(parseParentEpic("Part of #219\n\n## Blocked by\n\n- #200\n")).toBe(219)
+  })
+  it("ignores prose that mentions part of an issue", () => {
+    expect(parseParentEpic("## Parent epic\n\nNone\n\n## What to build\n\nThis is part of the migration described in #12.\n")).toBeUndefined()
   })
   it("ignores numbers outside the parent section", () => {
     expect(parseParentEpic("## What to build\n\nfixes #12\n\n## Blocked by\n\n- #13\n")).toBeUndefined()

@@ -2,6 +2,7 @@
   "_generated": "Hint, not a label: area:<app> labels are not enumerated here. oc-github creates them on demand from the target repo's AGENTS.md front matter apps: keys. Skip every key starting with '_' when creating labels.",
   "epic": "Epic issue for one module of a spec: problem, solution, user stories, links to its PRD doc, spec and ADRs, slices, out of scope. Closes when its last slice merges.",
   "slice": "One vertical slice of an epic — every layer it needs in one PR, mergeable to main on its own.",
+  "maintenance": "Epic or slice with no roadmap item (audit, migration, repo health); no milestone (ADR 0027).",
   "area:db": "Touches migrations or the database schema; changes follow expand/contract.",
   "area:infra": "Touches infra, CI workflows or deployment wiring.",
   "area:docs": "Documentation-only change.",

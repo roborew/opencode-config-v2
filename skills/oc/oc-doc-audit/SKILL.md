@@ -35,6 +35,8 @@ Record what exists, with paths and issue numbers:
 - **Issues:** open and closed issues labelled `prd` or `epic` (title, state,
   spec link, sub-issues). Note several issues fed by one spec, and slices whose
   `Part of #N` or sub-issue parent is missing.
+- **Milestones (ADR 0027):** open epics without their roadmap item's
+  milestone (unless labelled `maintenance`).
 - **GitHub Projects:** any board view, field or automation that filters on
   the `prd` label (`gh project list`, then the project's fields and views).
 - **Flow files in the repo:** `AGENTS.md` docs section, and any leftover

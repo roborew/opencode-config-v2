@@ -2,6 +2,8 @@
 
 - **Mode:** one of the two delivery-lifecycle primary agents. **plan** handles Define + Plan; **build** handles Build → Verify → Review → Ship. The **matt** and **skill-admin** utility agents are manual-only subagents (`mode: subagent`), not lifecycle modes, gateways or selectable primary agents; `/matts-skills` and `/sync-skills` reach them in the current session.
 - **Roadmap:** the app repo's `docs/roadmap/README.md`: phases and items in build order. Each item names its PRD(s), what it depends on and what has to be true before moving on (ADR 0026).
+- **Milestone:** the GitHub handle for one roadmap item in an app repo. Its title is the item id, its due date is the item's Target date, and every epic and slice serving the item carries it. The roadmap README stays the source of truth (ADR 0027).
+- **Maintenance:** the label for an epic or slice that serves no roadmap item, such as a doc audit or migration. It carries no milestone.
 - **PRD:** a product requirements document, `docs/prd/<slug>.md`: what and why (problem, users, goals, success measures, user stories, scope and non-goals). It names its roadmap item and lists its specs. A PRD is a document, never an issue.
 - **Spec:** `docs/spec/<slug>.md`: how one PRD (or part of it) is built: behaviour, data, contracts, testing, rollout, and the module table that becomes epics. It names its PRD and the ADRs it relies on. Approved with its PRD on one doc PR (`SPEC-APPROVED`). A combined spec written before ADR 0026 counts as PRD and spec in one until its repo is migrated.
 - **ADR:** one decision with its options and consequences, `docs/decisions/` in app repos (`docs/adr/` in this config).

@@ -498,3 +498,33 @@ export function planUnblocks(input: {
   }
   return { flip, keep }
 }
+
+/**
+ * Plan the labels for a new slice issue. The status label is decided here, in
+ * code, from the body's "Blocked by" section, so a slice can never leave
+ * planning with no status (the slice tick only sees `slice` + `status:blocked`
+ * to unblock and `status:ready` to start). Any status label the caller passes
+ * is ignored. Conservative: a free-text gate, an unknown blocker, a PR closed
+ * unmerged or a self reference keeps the slice blocked. A body with no
+ * "Blocked by" section is refused: say `none` explicitly.
+ */
+export function planSliceCreate(input: {
+  body: string
+  labels?: string[]
+  itemState: (n: number) => string | undefined
+}): { ok: true; status: "status:ready" | "status:blocked"; labels: string[]; why: string } | { ok: false; error: string } {
+  const section = parseBlockedBySection(input.body ?? "")
+  if (!section.found) {
+    return { ok: false, error: 'the body has no "Blocked by" section; add one (write `none` when nothing blocks the slice) so the status label can be decided' }
+  }
+  const labels = [...new Set(["slice", ...(input.labels ?? []).map((l) => l.trim()).filter((l) => l && !l.startsWith("status:"))])]
+  const waiting: string[] = section.gates.map((g) => `gate: ${g.slice(0, 80)}`)
+  for (const n of section.numbers) {
+    const state = input.itemState(n)
+    if (state === undefined) waiting.push(`#${n} (unknown)`)
+    else if (state === "UNMERGED") waiting.push(`#${n} (PR closed unmerged)`)
+    else if (state !== "CLOSED" && state !== "MERGED") waiting.push(`#${n}`)
+  }
+  if (waiting.length) return { ok: true, status: "status:blocked", labels: [...labels, "status:blocked"], why: `waiting on ${waiting.join(", ")}` }
+  return { ok: true, status: "status:ready", labels: [...labels, "status:ready"], why: "no open blocker" }
+}

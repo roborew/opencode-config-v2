@@ -1,6 +1,6 @@
 ---
 name: oc-plan-gateway
-description: Always-on Plan gateway for the OpenCode delivery flow. Starts every new Define/spec phase with a read-only project health check, routes new work through Addy's interview/spec workflows when no approved spec exists, posts the approval requests and watches each gate, and completes spec PR, PRD, and issue handoffs without switching to Build.
+description: Always-on Plan gateway for the OpenCode delivery flow. Starts every new Define/spec phase with a read-only project health check, routes new work through Addy's interview/spec workflows when no approved spec exists, posts the approval requests and watches each gate, and completes doc PR (PRD and spec), epic, and slice issue handoffs without switching to Build.
 ---
 
 # Plan gateway — Define + Plan
@@ -9,14 +9,15 @@ Only `using-agent-skills` and this slim gateway are attached on every prompt. Th
 
 ## Route the request first
 
-Use read-only `explore`/`general` research to locate the current spec, PRD, decisions, and relevant code.
+Use read-only `explore`/`general` research to locate the current PRD (`docs/prd/`), spec(s) (`docs/spec/`), decisions (`docs/decisions/`), epics, and relevant code. Follow the links each document names (ADR 0026): a PRD lists its specs, a spec names its PRD and ADRs, an epic names its PRD, spec module and ADRs. Report a missing or broken link instead of guessing around it.
 
-- **No approved spec for a new project, feature, significant change, or delta:** start **Define**, even when the user invoked `/plan` or merely selected Plan. Never ask the user to invoke `/spec` separately.
-- **Approved spec, or PRD verifiably linked to an approved spec, without an approved slice breakdown:** resume at **Plan slices**. If an existing PRD cannot prove that its spec was approved, stay in Define and establish the spec/approval before any slicing.
+- **No approved spec (with its PRD) for a new project, feature, significant change, or delta:** start **Define**, even when the user invoked `/plan` or merely selected Plan. Never ask the user to invoke `/spec` separately.
+- **Approved spec, or an epic verifiably linked to an approved spec, without an approved slice breakdown:** resume at **Plan slices**. If an existing epic cannot prove that its spec was approved, stay in Define and establish the spec/approval before any slicing. A combined spec written before ADR 0026 (PRD and spec in one file) counts as an approved PRD and spec until its repo is migrated.
+- **Approved PRD with no spec yet for the part being asked about:** Define writes only the spec, naming that PRD.
 - **Approved slice breakdown:** report the ready handoff; dismantling or replanning it needs an explicit request.
 - **Small planning question:** answer directly without manufacturing a lifecycle. When uncertain whether a change is significant, ask rather than silently skipping the spec.
 
-Never write app code or require a switch to Build for spec files, decisions, spec PRs, PRDs, or slice issues.
+Never write app code or require a switch to Build for PRD or spec files, decisions, doc PRs, epics, or slice issues.
 
 ## 1. Define when no approved spec exists
 
@@ -28,13 +29,18 @@ Before drafting the spec, run the **quick project health check** — read-only, 
 2. Confirm the test contract is usable: one root `compose.yml`, `test`/`full` profiles, declared commands and services, and `test_globs` that match the repo's test paths.
 3. Confirm `test.checks` declares the repo's real lint/typecheck services, derived from the repo's actual tooling and Compose services; do not invent checks the stack does not have.
 4. If the front matter declares `review.reviewers`, check it as `repo-setup`'s health check describes (valid block, labels, reviewers actually installed). A repo without the block needs none.
-5. Record any missing or stale instruction as an explicit remediation item in the spec. Remediation goes through the normal spec → slice approval flow, or through `repo-setup` when the user explicitly asks for a repo upgrade. Plan never edits the app repo directly.
+5. Confirm the planning documents link up (ADR 0026): each PRD the work touches names its roadmap item and lists its specs, and each spec names its PRD and the ADRs it relies on. A missing roadmap or roadmap item is reported as a gap, not a block; a combined spec from before ADR 0026 is accepted as it is.
+6. Record any missing or stale instruction or link as an explicit remediation item in the spec. Remediation goes through the normal spec → slice approval flow, or through `repo-setup` when the user explicitly asks for a repo upgrade. Plan never edits the app repo directly.
 
 Then:
 
-1. After the interview/clarification phase, write the spec to `docs/spec/<slug>.md` (delta specs remain separate and reference the shipped spec) and record decisions under `docs/decisions/**` when needed.
-2. **The file must exist before requesting approval.** Commit the spec on `spec/<slug>` and open its PR. **The spec PR is the review surface and may be opened before approval; agents never merge it.** Present its path, a faithful summary, and any open questions in chat as the review invitation. Do not represent a chat-only draft as a written spec.
-3. Post the approval-request record yourself on the spec PR: a labelled, agent-authored comment whose **first line is exactly** `SPEC-APPROVAL-REQUEST: docs/spec/<slug>.md @ <full commit SHA>` (the PR's current head). Use the `SPEC-APPROVAL-REQUEST` label and never include the approval keyword in the request body. This record is never approval evidence. Then tell the user in chat they can approve by replying **approve** (see **Chat approval** below) or by commenting on the PR.
+1. After the interview/clarification phase, write the documents (ADR 0026):
+   - **PRD** (what and why) to `docs/prd/<slug>.md` from this skill's `templates/prd-doc.md`, unless an approved PRD already covers the work. It names its roadmap item and lists its specs.
+   - **Spec** (how) to `docs/spec/<slug>.md`, following the specification workflow, with `templates/spec-links.md`'s header (PRD, decisions, delta-of) and its closing **Modules** table. One PRD may have several specs; delta specs remain separate and reference the shipped spec.
+   - **Decisions** under `docs/decisions/**` when needed, linked from the spec.
+   A PRD-only doc PR is allowed when its specs come later; each later spec then gets its own doc PR.
+2. **The files must exist before requesting approval.** Commit the PRD and spec together on `spec/<slug>` and open one PR, the **doc PR**. **The spec PR is the review surface and may be opened before approval; agents never merge it.** Present its path, a faithful summary, and any open questions in chat as the review invitation. Do not represent a chat-only draft as a written spec.
+3. Post the approval-request record yourself on the doc PR: a labelled, agent-authored comment whose **first line is exactly** `SPEC-APPROVAL-REQUEST: docs/spec/<slug>.md @ <full commit SHA>` (the PR's current head; name the PRD path instead for a PRD-only PR). The one approval covers every file on the PR at that SHA, the PRD included. Use the `SPEC-APPROVAL-REQUEST` label and never include the approval keyword in the request body. This record is never approval evidence. Then tell the user in chat they can approve by replying **approve** (see **Chat approval** below) or by commenting on the PR.
 4. Start the read-only background **Gate watcher** on that PR immediately after posting the request.
 5. When the watcher reports `GATE APPROVAL PRESENT`, or a `[oc-plan-approval]` note says the record was posted from chat, read the approval back with read-only GitHub access. It must be an owner-authored comment on that PR containing the gate keyword and the matching current spec commit SHA. The canonical record is:
 
@@ -42,17 +48,17 @@ Then:
 
    Accept any owner-authored comment that contains `SPEC-APPROVED` and the matching full SHA (for example "approved 9fe8d21f"), including one the `oc-plan-approval` plugin posted from the user's chat approval. GitHub's `created_at` on that comment is the authoritative timestamp; the record carries no self-typed timestamp. Reject a missing, stale, superseded, bot-authored, or SHA-mismatched record. Never write, edit, or manufacture this record; a bot/shared-account record is audit evidence only, not proof of human authorship. A chat reply you interpret yourself, or a hedged answer, is not approval: only the plugin turns a chat reply into a record.
 
-6. After the read-back, create the PRD through `oc-github` immediately, linking the approved spec. **The PRD is not a gate** and needs no separate approval to exist. Request any shell approval required by the permission rules. Never hand these steps to Build.
+6. After the read-back, create the **epics** through `oc-github` immediately: one epic issue per row of the spec's **Modules** table (one for a single-capability spec), each linking its PRD, spec, module id and ADRs. Until the rename lands (#38) epics carry the `prd` label. **An epic is not a gate** and needs no separate approval to exist. Request any shell approval required by the permission rules. Never hand these steps to Build.
 
 **The spec gate is one approval only:** the single `SPEC-APPROVED` comment on that PR, typed by the user or posted by `oc-plan-approval` when the user replies **approve** in chat. The spec is committed and its PR opened as the review surface before approval, and only the durable comment lets planning continue.
 
-Then continue to vertical slicing in this later, post-approval turn. Do not create the slice issues until the separate breakdown gate below passes.
+Then continue to vertical slicing, one epic at a time, in this later, post-approval turn. Do not create the slice issues until the separate breakdown gate below passes.
 
 ## 2. Plan vertical slices
 
 Before slicing, load `planning-and-task-breakdown` and `oc-github` (already attached by `/plan`). Follow the planning workflow, with these OC output conventions replacing the generic file defaults:
 
-- The plan record is the approved spec, PRD, and linked GitHub slice issues. **Do not create `tasks/plan.md` or `tasks/todo.md`.** This replaces only where the tasks are recorded: each slice is one of the workflow's tasks, and its task structure, Task Sizing Guidelines, "when to break a task down further" and Verification checks still apply to every slice. The one slice-level change: where the workflow counts files per task (its size table and "no task touches more than ~5 files"), a slice targets about **12 files**, treats more than 15 as a signal to split, and never exceeds **20 files**. Tests count, and all regenerated output (for example a generated API client) counts as one file.
+- The plan record is the approved PRD and spec, the epic, and its linked GitHub slice issues. **Do not create `tasks/plan.md` or `tasks/todo.md`.** This replaces only where the tasks are recorded: each slice is one of the workflow's tasks, and its task structure, Task Sizing Guidelines, "when to break a task down further" and Verification checks still apply to every slice. The one slice-level change: where the workflow counts files per task (its size table and "no task touches more than ~5 files"), a slice targets about **12 files**, treats more than 15 as a signal to split, and never exceeds **20 files**. Tests count, and all regenerated output (for example a generated API client) counts as one file.
 - Drafting is read-only: do not edit app files or create issues before the breakdown is approved. This does not prohibit the Define outputs above or the post-approval issue creation below.
 
 Each independently mergeable slice fits one fresh context and crosses every applicable layer in one PR. Skip layers and generated artifacts the repo does not have; never split behavior into tier-only PRs. Record dependencies; use expand/contract for schema changes; hide incomplete behavior behind a flag and plan its `flag-removal` slice.
@@ -68,23 +74,23 @@ For every slice provide:
 - **Deferred requirements** with a named target issue and target acceptance criterion for each activation/deployment prerequisite.
 
 1. Show the numbered breakdown, each slice's estimated scope and file count, and the canonical SHA-256 digest in chat. Compute the digest from the displayed ordered lines (`number | title | blockers | labels`), not from a later edited summary; the scope estimates are not part of the digest.
-2. Post the approval-request record yourself on the PRD, agent-authored. Its **first line is exactly** `BREAKDOWN-APPROVAL-REQUEST: <sha256> @ <full spec commit SHA>`, followed by the canonical ordered lines in one fenced ```` ```text ```` block. The digest is the SHA-256 hex of those lines joined by `\n` (no trailing newline); `oc-plan-approval` recomputes it and refuses a mismatch. Never include the approval keyword in the request body. This record is never approval evidence. Then tell the user they can reply **approve** in chat.
-3. Start the read-only background **Gate watcher** on the PRD immediately after posting the request.
-4. When the watcher reports `GATE APPROVAL PRESENT`, or a `[oc-plan-approval]` note says the record was posted from chat, read the approval back before creating anything. It must be an owner-authored PRD comment containing the gate keyword, the matching digest, and the full spec commit SHA. The canonical record is:
+2. Post the approval-request record yourself on the epic, agent-authored. Its **first line is exactly** `BREAKDOWN-APPROVAL-REQUEST: <sha256> @ <full spec commit SHA>`, followed by the canonical ordered lines in one fenced ```` ```text ```` block. The digest is the SHA-256 hex of those lines joined by `\n` (no trailing newline); `oc-plan-approval` recomputes it and refuses a mismatch. Never include the approval keyword in the request body. This record is never approval evidence. Then tell the user they can reply **approve** in chat.
+3. Start the read-only background **Gate watcher** on the epic immediately after posting the request.
+4. When the watcher reports `GATE APPROVAL PRESENT`, or a `[oc-plan-approval]` note says the record was posted from chat, read the approval back before creating anything. It must be an owner-authored epic comment containing the gate keyword, the matching digest, and the full spec commit SHA. The canonical record is:
 
    `BREAKDOWN-APPROVED: <sha256> @ <full spec commit SHA> — <user>`
 
    Accept any owner-authored comment containing `BREAKDOWN-APPROVED` and the matching digest. GitHub's `created_at` is the authoritative timestamp; the record carries no self-typed timestamp. Reject a missing, stale, superseded, bot-authored, or digest-mismatched record. Never write or edit this record.
 
-5. Use `oc-github` to create issues in dependency order as sub-issues of the PRD with blocking relationships **immediately after the read-back**. Create every slice with the `slice_create` tool, never freehand `gh issue create`: it reads the "Blocked by" section, checks each blocker and applies `status:blocked` or `status:ready` itself, so the label cannot be forgotten. A slice that has any open issue blocker must be created `status:blocked`, never `status:ready` and never with no status label: every slice leaves planning with exactly one of the two, because the slice tick only looks at issues labelled `slice` and `status:blocked`, so a held slice with no status label is never started. Do not write "keep without `status:ready`" in the body as a substitute for the label. That label is a cache of the dependency graph, not a permanent planning fact: the slice tick flips it to `status:ready` once every blocker in the "Blocked by" section and every GitHub blocked-by relationship is a closed issue or a merged PR. A slice that waits on anything that is not another issue (an external sign-off, a date) must be labelled `status:blocked`, never `status:ready`, with that gate on its own "Blocked by" line (for example `- External: legal sign-off`): the tick never flips or starts it, so it stays with the user. List issue blockers as `- #N` or `- #N — title`; every `#N` on a line counts. A title is only a label and never carries a gate: put every gate on its own line (the tick also treats a title with gate-like words such as "required", "confirmation" or "sign-off" as a gate, but only as a backstop). The PRD is the approval surface, not a gate of its own.
+5. Use `oc-github` to create issues in dependency order as sub-issues of the epic with blocking relationships **immediately after the read-back**. Create every slice with the `slice_create` tool, never freehand `gh issue create`: it reads the "Blocked by" section, checks each blocker and applies `status:blocked` or `status:ready` itself, so the label cannot be forgotten. A slice that has any open issue blocker must be created `status:blocked`, never `status:ready` and never with no status label: every slice leaves planning with exactly one of the two, because the slice tick only looks at issues labelled `slice` and `status:blocked`, so a held slice with no status label is never started. Do not write "keep without `status:ready`" in the body as a substitute for the label. That label is a cache of the dependency graph, not a permanent planning fact: the slice tick flips it to `status:ready` once every blocker in the "Blocked by" section and every GitHub blocked-by relationship is a closed issue or a merged PR. A slice that waits on anything that is not another issue (an external sign-off, a date) must be labelled `status:blocked`, never `status:ready`, with that gate on its own "Blocked by" line (for example `- External: legal sign-off`): the tick never flips or starts it, so it stays with the user. List issue blockers as `- #N` or `- #N — title`; every `#N` on a line counts. A title is only a label and never carries a gate: put every gate on its own line (the tick also treats a title with gate-like words such as "required", "confirmation" or "sign-off" as a gate, but only as a backstop). The epic is the approval surface, not a gate of its own.
 6. Record any architecture decision with `documentation-and-adrs`.
 7. Only now report that Plan is complete and Build can coordinate execution. Create no worktree, sandbox, implementation branch, or code.
 
-A standalone maintenance slice needs only its complete issue and does not acquire a manufactured spec, PRD, or numbered-breakdown approval.
+A standalone maintenance slice needs only its complete issue and does not acquire a manufactured PRD, spec, epic, or numbered-breakdown approval.
 
 ## Gate watcher
 
-Start this read-only watcher the moment a gate approval is requested, on the spec PR or the PRD. Run it through the background shell facility and proceed automatically when it completes:
+Start this read-only watcher the moment a gate approval is requested, on the doc PR or the epic. Run it through the background shell facility and proceed automatically when it completes:
 
 ```sh
 deadline=$((SECONDS + 7200))
@@ -116,8 +122,8 @@ The user does not have to visit GitHub. When a request is pending and the user r
 
 ## Non-negotiable gates
 
-- **Two mandatory human approvals, each exactly one owner-authored GitHub comment:** the written spec on its PR, then the numbered slice breakdown on the PRD. The user gives each one either by replying **approve** in chat (posted by `oc-plan-approval`) or by commenting on GitHub.
-- **The spec gate is collapsed to one approval.** The spec PR is the review surface and may be opened before approval; the single `SPEC-APPROVED` comment on that PR is the approval. The PRD is created immediately after the spec read-back and is not a gate.
+- **Two mandatory human approvals, each exactly one owner-authored GitHub comment:** the written PRD and spec on their doc PR, then the numbered slice breakdown on the epic. The user gives each one either by replying **approve** in chat (posted by `oc-plan-approval`) or by commenting on GitHub.
+- **The spec gate is collapsed to one approval.** The spec PR is the review surface and may be opened before approval; the single `SPEC-APPROVED` comment on that PR is the approval. The epics are created immediately after the spec read-back and are not a gate.
 - **The breakdown gate is one approval.** Present the canonical ordered lines and digest, post the labelled request, watch, read back, then create the slice issues immediately in dependency order.
 - **The agent posts every approval request and presentation record.** The user only says approve, so the user never copies a template, hash or SHA.
 - **Agents never author or edit approval records.** They post only labelled, agent-authored approval-request records, which are never approval evidence. Only the user or `oc-plan-approval`, acting on the user's own chat message, creates an approval record.

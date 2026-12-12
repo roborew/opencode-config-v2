@@ -176,10 +176,11 @@ describe("collapsed Plan approval gates", () => {
     expect(planGateway).toContain("Session-lifetime limitation")
   })
 
-  it("collapses the spec gate to one approval and keeps the PRD off the gate list", () => {
+  it("collapses the spec gate to one approval and keeps epics off the gate list", () => {
     expect(planGateway).toContain("single `SPEC-APPROVED` comment")
     expect(planGateway).toContain("posted by `oc-plan-approval` when the user replies **approve** in chat")
-    expect(planGateway).toContain("**The PRD is not a gate**")
+    expect(planGateway).toContain("**An epic is not a gate**")
+    expect(planGateway).toContain("The one approval covers every file on the PR at that SHA, the PRD included.")
     expect(planGateway).toContain("Two mandatory human approvals, each exactly one owner-authored GitHub comment")
     expect(planGateway).toContain("the user never copies a template, hash or SHA")
     expect(planGateway).toContain("create issues in dependency order")
@@ -197,16 +198,16 @@ describe("collapsed Plan approval gates", () => {
 })
 
 describe("gateway lifecycle invariants", () => {
-  it("does not let an existing PRD bypass linked-spec approval", () => {
+  it("does not let an existing epic bypass linked-spec approval", () => {
     const planGateway = readFileSync("skills/oc/oc-plan-gateway/SKILL.md", "utf8")
-    expect(planGateway).toContain("PRD verifiably linked to an approved spec")
+    expect(planGateway).toContain("an epic verifiably linked to an approved spec")
     expect(planGateway).toContain("cannot prove that its spec was approved")
   })
 
   it("limits Plan read-only drafting without prohibiting required Define outputs", () => {
     const command = readFileSync("commands/plan.md", "utf8")
     expect(command).toContain("Only **slice drafting** is read-only")
-    expect(command).toContain("does not prohibit Define's required spec writes")
+    expect(command).toContain("does not prohibit Define's required PRD and spec writes")
   })
 
   it("keeps the full coordinator algorithm available in bare Build", () => {

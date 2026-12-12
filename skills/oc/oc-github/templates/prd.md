@@ -1,5 +1,5 @@
 <!-- oc-github template — config only (D33), never copied into an app repo.
-     Fill every {{...}} placeholder from the approved spec, delete this comment,
+     Fill every {{...}} placeholder from the approved PRD doc and spec module, delete this comment,
      then create the issue:
      gh issue create --body-file <filled.md> --title "<PRD title>"
      and apply the `prd` label. -->
@@ -17,10 +17,16 @@
 {{user_stories}}
 <!-- one per line: "As a <user>, I can <capability>, so that <benefit>." -->
 
-## Spec link
+## Links
 
-{{spec_link}}
-<!-- docs/spec/<slug>.md, committed on the spec/<slug> branch -->
+- PRD: {{prd_doc}}
+- Spec: {{spec_link}} — module `{{module_id}}`
+- Decisions: {{adrs}}
+- Roadmap item: {{roadmap_item}}
+<!-- relative paths in the app repo (ADR 0026): docs/prd/<slug>.md,
+     docs/spec/<slug>.md, docs/decisions/NNNN-<slug>.md,
+     docs/roadmap/README.md#<item-id>. Write "none" for a missing level;
+     never leave a placeholder. -->
 
 ## Slices
 

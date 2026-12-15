@@ -12,7 +12,7 @@ import {
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import { STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
-import { isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
+import { claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
  * The slice tick (ADR 0021): one idempotent pass over a project that keeps
@@ -761,13 +761,13 @@ async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView | undefi
     if (held) report.freed.push(record.issue)
     deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, freed: true } } : r))
   }
-  if (!current.terminal?.notified) {
+  if (!current.terminal?.notified && claimNotice((m) => deps.update(record.issue, m), kind) === "mine") {
     const text = kind === "merged"
       ? `PR #${pr!.number} for slice #${record.issue} is MERGED: ${pr!.url}. The slice tick is tearing it down and will report what it removed.`
       : kind === "delivered"
         ? `Slice #${record.issue} was delivered elsewhere: its issue is closed and its branch has nothing that is not on main. The slice tick is tearing it down without asking and will report what it removed.`
         : `PR #${pr!.number} for slice #${record.issue} was CLOSED without merging. The slice is BLOCKED until you decide whether to reopen it or close the slice.`
-    if (await deps.notify(text)) deps.update(record.issue, (r) => (r?.terminal ? { ...r, terminal: { ...r.terminal, notified: true } } : r))
+    settleNotice((m) => deps.update(record.issue, m), await deps.notify(text))
   }
   if (kind === "closed") {
     if (current.state !== "blocked") await deps.block(current, `PR #${pr!.number} was closed without merging`)

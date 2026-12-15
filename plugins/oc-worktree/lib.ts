@@ -219,7 +219,7 @@ export type SliceRecord = {
   /** what the tick last saw, to tell a stuck slice from a moving one */
   progress?: { sig: string; at: number; stuckNoted?: string }
   /** merge-watch claims, so a re-run never repeats a notice */
-  terminal?: { kind: "merged" | "closed" | "delivered"; notified?: boolean; commented?: string; freed?: boolean }
+  terminal?: { kind: "merged" | "closed" | "delivered"; notified?: boolean; claimedAt?: number; commented?: string; freed?: boolean }
   /** what the slice waited for at the last slice tick, for /autopilot status */
   waiting?: string
   /** the worker session the live monitor prompts (with monitorAt) */
@@ -544,4 +544,42 @@ export function planSliceCreate(input: {
   const epic = parseParentEpic(input.body ?? "")
   if (waiting.length) return { ok: true, status: "status:blocked", labels: [...labels, "status:blocked"], why: `waiting on ${waiting.join(", ")}`, epic }
   return { ok: true, status: "status:ready", labels: [...labels, "status:ready"], why: "no open blocker", epic }
+}
+
+/** How long a terminal notice being sent stays claimed; an older claim was abandoned. */
+export const NOTICE_CLAIM_MS = 5 * 60_000
+
+/**
+ * Claim the terminal notice for `kind` under the slice lock, so the monitor's
+ * instances and the slice tick send it once between them. A claim on another
+ * kind, or an abandoned one, is taken over.
+ */
+export function claimNotice(
+  update: (mutate: (current: SliceRecord | undefined) => SliceRecord | undefined) => unknown,
+  kind: NonNullable<SliceRecord["terminal"]>["kind"],
+  now = Date.now(),
+): "mine" | "sent" | "busy" {
+  let claim: "mine" | "sent" | "busy" = "sent"
+  update((current) => {
+    if (!current) return current
+    const terminal = current.terminal?.kind === kind ? current.terminal : { kind }
+    if (terminal.notified) return current
+    if (terminal.claimedAt !== undefined && now - terminal.claimedAt < NOTICE_CLAIM_MS) {
+      claim = "busy"
+      return current
+    }
+    claim = "mine"
+    return { ...current, terminal: { ...terminal, claimedAt: now } }
+  })
+  return claim
+}
+
+/** Settle a claim from `claimNotice`: notified when delivered, released when not. */
+export function settleNotice(
+  update: (mutate: (current: SliceRecord | undefined) => SliceRecord | undefined) => unknown,
+  delivered: boolean,
+): void {
+  update((current) => (current?.terminal
+    ? { ...current, terminal: { ...current.terminal, claimedAt: undefined, ...(delivered ? { notified: true } : {}) } }
+    : current))
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
 import { claudeGate, parseClaudeComment, type PRComment, type PRSnapshot } from "../../plugins/oc-pr-monitor/lib"
-import { issueStatus, type SliceRecord } from "../../plugins/oc-worktree/lib"
+import { issueStatus, overlaysAfter, statusRemovalLabels, statusRemovals, type SliceRecord } from "../../plugins/oc-worktree/lib"
 import { adoptedPR, closedIssues, dependencyBot, issueMoves, needsWork, pipelinePass, planPipeline, STAGE_LABELS, type OpenPR, type PipelineDeps } from "../../plugins/oc-worktree/pipeline"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 
@@ -281,6 +281,37 @@ describe("slice issues follow their PR", () => {
     }
     const read = (n: number) => (issues[n] ? { number: n, ...issues[n] } : undefined)
     expect(issueMoves({ body: "Closes #1 closes #2 closes #3 closes #4", headRefName: "x" }, read)).toEqual([])
+  })
+  it("Rekalled #259: a slice moving to in-review drops status:changes-requested, leaving one stage label", () => {
+    // 15 Dec: the Claude review asked for changes (overlay status:changes-requested),
+    // the worker fixed things and the slice went building → in-review.
+    const record = { claudeStage: true, overlays: ["status:changes-requested"] }
+    const labels = new Set(["slice", "status:in-progress", "status:changes-requested", "claude:needs-human"])
+    const remove = statusRemovalLabels("in-review", record)
+    for (const l of remove) labels.delete(l)
+    labels.add("status:in-review")
+    expect([...labels].filter((l) => l.startsWith("status:"))).toEqual(["status:in-review"])
+    expect(labels.has("claude:needs-human")).toBe(true) // an owner's hold, not a stage
+    expect(statusRemovals("in-review", record)).toContain(" --remove-label status:changes-requested")
+    expect(overlaysAfter(record.overlays, remove)).toEqual([])
+  })
+  it("names only stage labels the repo is known to have (gh fails on an unknown label)", () => {
+    expect(statusRemovalLabels("in-progress", undefined)).toEqual(["status:in-review", "status:ready", "status:blocked"])
+    expect(statusRemovalLabels("in-review", { claudeStage: true })).toEqual(["status:in-progress", "status:claude-review", "status:ready", "status:blocked"])
+    expect(statusRemovalLabels("claude-review", { overlays: ["status:conflict", "status:claude-review"] })).toEqual(["status:in-progress", "status:in-review", "status:conflict", "status:ready", "status:blocked"])
+    for (const label of ["in-progress", "in-review", "blocked"]) expect(statusRemovalLabels(label, { overlays: [...STAGE_LABELS] })).not.toContain("claude:needs-human")
+  })
+  it("issueMoves: an issue moved to status:in-review also drops status:changes-requested and status:claude-review", () => {
+    const issues: Record<number, string[]> = {
+      259: ["slice", "status:in-progress", "status:changes-requested", "status:claude-review", "claude:needs-human"],
+      262: ["slice", "status:in-review", "status:changes-requested"],
+      263: ["slice", "status:in-review", "claude:needs-human"],
+    }
+    const read = (n: number) => (issues[n] ? { number: n, state: "OPEN", labels: issues[n] } : undefined)
+    expect(issueMoves({ body: "Closes #259 closes #262 closes #263", headRefName: "x" }, read)).toEqual([
+      { issue: 259, remove: ["status:in-progress", "status:claude-review", "status:changes-requested"] },
+      { issue: 262, remove: ["status:changes-requested"] },
+    ])
   })
   it("a READY slice keeps its issue at status:in-review, not status:ready", () => {
     expect(issueStatus("ready")).toBe("in-review")

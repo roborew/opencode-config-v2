@@ -6,7 +6,7 @@ import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { listSlices, readSlice, removeSlice, tryTickLock, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
 import { casClaudeMemory, holdsSlotFromRecord, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
-import { feedbackKey, holdsSlot, LABELS, pickIssues, runTick, TICK_DEFAULTS, type TickDeps } from "../../plugins/oc-worktree/tick"
+import { failedOnlyNotStarted, feedbackKey, holdsSlot, INFRA_RESUME_NOTE, jobNotStarted, LABELS, pickIssues, runStarted, runTick, TICK_DEFAULTS, type TickDeps, type WorkflowJob, type WorkflowRun } from "../../plugins/oc-worktree/tick"
 
 const HEAD = "4d8edcc4b27be11e85d077fc61f232046babf1db"
 const NEXT = "9a1b2c3d4e5f60718293a4b5c6d7e8f901234567"
@@ -958,5 +958,124 @@ describe("stage labels: CodeRabbit review of PR 31", () => {
     }
     await runTick(deps)
     expect(h.world.labels.filter((l) => l.target === "pr" && l.remove.includes(LABELS.claudeReview))).toEqual([])
+  })
+})
+
+describe("infrastructure blockers clear once CI runs again (blocshed #149, #152)", () => {
+  // 15 Dec: CI jobs on RoborewDev never started (spending limit, then no
+  // runner for vars.CI_RUNNER). Both workers blocked; the runner came back at
+  // 09:26 and PR #160 went green, but the slices stayed blocked.
+  const BLOCKED_AT = T0 - HOUR
+  const notStarted: WorkflowJob = { status: "completed", conclusion: "failure", startedAt: BLOCKED_AT - MINUTE, runner: false, steps: 0 }
+  const started = (at: number, conclusion: string | null = "success"): WorkflowJob => ({ status: "completed", conclusion, startedAt: at, runner: true, steps: 6 })
+  const infra = (over: Partial<SliceRecord> = {}) =>
+    slice(73, { state: "blocked", blockedKind: "infra", blockedAt: BLOCKED_AT, blockedRevision: "rev-1", blockedQuestion: "restore CI and re-run", blockedReason: "CI jobs never started", ...over })
+
+  function infraHarness(record: SliceRecord) {
+    const h = harness({ records: [record] })
+    const ci = {
+      head: [{ id: 1, createdAt: BLOCKED_AT - 2 * MINUTE, status: "completed", conclusion: "failure" }] as WorkflowRun[],
+      repo: [] as WorkflowRun[],
+      jobs: new Map<number, WorkflowJob[]>([[1, [notStarted]]]),
+      reruns: [] as number[],
+      resumed: [] as { issue: number; state: string; note: string }[],
+      reads: 0,
+    }
+    const deps = (): TickDeps => ({
+      ...h.deps(),
+      workflowRuns: (query) => {
+        ci.reads++
+        return "head" in query ? ci.head : ci.repo
+      },
+      runJobs: (id) => ci.jobs.get(id) ?? [],
+      rerunFailed: (id) => {
+        ci.reruns.push(id)
+        return true
+      },
+      resume: async (r, state, note) => {
+        ci.resumed.push({ issue: r.issue, state, note })
+        updateSlice<SliceRecord>(h.canonical, r.issue, (x) => (x ? { ...x, state, blockedKind: undefined, blockedAt: undefined, blockedReason: undefined, blockedQuestion: undefined, blockedRevision: undefined } : x))
+        return { ok: true }
+      },
+    })
+    return { ...h, ci, tick: () => runTick(deps()) }
+  }
+
+  it("resumes an infra-blocked slice once a run on its PR head has started jobs", async () => {
+    const h = infraHarness(infra())
+    h.ci.jobs.set(1, [started(T0 - 5 * MINUTE)]) // the failed jobs were re-run after the runner came back
+    const report = await h.tick()
+    expect(h.ci.resumed).toEqual([{ issue: 73, state: "in-review", note: INFRA_RESUME_NOTE }])
+    expect(INFRA_RESUME_NOTE).toBe("CI is running again; re-check the PR's checks and continue the normal flow")
+    expect(h.record()!.state).not.toBe("blocked")
+    expect(h.record()!.blockedKind).toBeUndefined()
+    expect(report.lines).toContain("#73: CI is running again on PR #77; resumed")
+    expect(h.ci.reruns).toEqual([])
+  })
+
+  it("stays blocked while the head shows only jobs that never started", async () => {
+    const h = infraHarness(infra())
+    const report = await h.tick()
+    expect(h.ci.resumed).toEqual([])
+    expect(h.ci.reruns).toEqual([])
+    expect(h.record()!.state).toBe("blocked")
+    expect(report.lines).toContain("#73: blocked on CI; no workflow run in the repo has started since the block")
+  })
+
+  it("a job that started before the block is not CI running again", async () => {
+    const h = infraHarness(infra())
+    h.ci.jobs.set(1, [started(BLOCKED_AT - 30 * MINUTE)])
+    await h.tick()
+    expect(h.ci.resumed).toEqual([])
+    expect(h.record()!.state).toBe("blocked")
+  })
+
+  it("re-runs the head's not-started jobs once, when CI has started elsewhere in the repo", async () => {
+    const h = infraHarness(infra())
+    h.ci.repo = [{ id: 9, createdAt: T0 - 10 * MINUTE, status: "completed", conclusion: "success" }]
+    h.ci.jobs.set(9, [started(T0 - 9 * MINUTE)])
+    const first = await h.tick()
+    expect(h.ci.reruns).toEqual([1])
+    expect(first.lines).toContain("#73: CI runs again in the repo; re-ran the failed jobs of run 1 on PR #77")
+    expect(h.record()!.infraRerun).toBe("rev-1")
+    // The re-run has not started yet: later passes never repeat it.
+    await h.tick()
+    await h.tick()
+    expect(h.ci.reruns).toEqual([1])
+    expect(h.record()!.state).toBe("blocked")
+    // A new block (a new revision) gets its own single re-run.
+    updateSlice<SliceRecord>(h.canonical, 73, (r) => (r ? { ...r, blockedRevision: "rev-2" } : r))
+    await h.tick()
+    expect(h.ci.reruns).toEqual([1, 1])
+  })
+
+  it("a re-run that brings ordinary test failures still resumes: the worker fixes them", async () => {
+    const h = infraHarness(infra())
+    h.ci.jobs.set(1, [started(T0 - 5 * MINUTE, "failure")])
+    await h.tick()
+    expect(h.ci.resumed.map((r) => r.state)).toEqual(["in-review"])
+  })
+
+  it("never auto-resumes a normal (non-infra) blocked slice", async () => {
+    const h = infraHarness(infra({ blockedKind: undefined }))
+    h.ci.jobs.set(1, [started(T0 - 5 * MINUTE)])
+    h.ci.repo = [{ id: 9, createdAt: T0 - 10 * MINUTE, status: "completed", conclusion: "success" }]
+    h.ci.jobs.set(9, [started(T0 - 9 * MINUTE)])
+    await h.tick()
+    await h.tick()
+    expect(h.ci.reads).toBe(0)
+    expect(h.ci.resumed).toEqual([])
+    expect(h.ci.reruns).toEqual([])
+    expect(h.record()!.state).toBe("blocked")
+  })
+
+  it("reads the not-started pattern from the jobs", () => {
+    expect(jobNotStarted(notStarted)).toBe(true)
+    expect(jobNotStarted({ ...notStarted, runner: true })).toBe(true) // a runner but no steps
+    expect(jobNotStarted(started(T0, "failure"))).toBe(false)
+    expect(runStarted([started(T0)], T0)).toBe(true)
+    expect(runStarted([started(T0), notStarted], T0)).toBe(false)
+    expect(failedOnlyNotStarted({ id: 1, createdAt: T0, status: "completed", conclusion: "failure" }, [notStarted, started(T0)])).toBe(true)
+    expect(failedOnlyNotStarted({ id: 1, createdAt: T0, status: "completed", conclusion: "failure" }, [notStarted, started(T0, "failure")])).toBe(false)
   })
 })

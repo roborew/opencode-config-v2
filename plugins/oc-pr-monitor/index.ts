@@ -18,7 +18,7 @@ import {
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { casClaudeMemory, claimNotice, isClaimed, settleNotice, issueStatus, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { casClaudeMemory, claimNotice, isClaimed, settleNotice, issueStatus, overlaysAfter, statusRemovalLabels, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { feedbackKey } from "../oc-worktree/tick"
@@ -457,7 +457,9 @@ export default Plugin.define({
           const update = gh(`issue edit ${watch.slice} --add-label status:${label}${statusRemovals(label, record)}`, watch.repoDir)
           if (update.code === 0) {
             updateSlice<SliceRecord>(canonical, watch.slice, (latest) => {
-              if (latest && latest.pendingLabel === label) latest.pendingLabel = undefined
+              if (!latest) return latest
+              if (latest.pendingLabel === label) latest.pendingLabel = undefined
+              latest.overlays = overlaysAfter(latest.overlays, statusRemovalLabels(label, record))
               return latest
             })
           } else {
@@ -501,7 +503,9 @@ export default Plugin.define({
         const update = gh(`issue edit ${watch.slice} --add-label status:${label}${statusRemovals(label, current)}`, watch.repoDir)
         if (update.code !== 0) return
         updateSlice<SliceRecord>(canonical, watch.slice, (latest) => {
-          if (latest && latest.pendingLabel === label) latest.pendingLabel = undefined
+          if (!latest) return latest
+          if (latest.pendingLabel === label) latest.pendingLabel = undefined
+          latest.overlays = overlaysAfter(latest.overlays, statusRemovalLabels(label, current))
           return latest
         })
       })

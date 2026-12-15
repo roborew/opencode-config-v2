@@ -233,8 +233,11 @@ function sameHead(a: string | undefined, b: string | undefined): boolean {
 
 /**
  * Keep the issues a PR closes at status:in-review while it is open: a slice
- * issue still at status:ready or status:in-progress is moved. Other issues
- * (no `slice` label and not named by a slice branch) are left alone.
+ * issue still at status:ready or status:in-progress, or carrying another stage
+ * label (status:changes-requested, status:claude-review and the rest), is
+ * moved, so it carries exactly one stage label. claude:needs-human is an
+ * owner's hold and stays. Other issues (no `slice` label and not named by a
+ * slice branch) are left alone.
  */
 export function issueMoves(pr: Pick<OpenPR, "body" | "headRefName">, read: (n: number) => IssueState | undefined): { issue: number; remove: string[] }[] {
   const branchIssue = Number(pr.headRefName.match(/^slice\/(\d+)-/)?.[1] ?? 0)
@@ -243,8 +246,9 @@ export function issueMoves(pr: Pick<OpenPR, "body" | "headRefName">, read: (n: n
     const issue = read(n)
     if (!issue || issue.state.toUpperCase() !== "OPEN") continue
     if (n !== branchIssue && !issue.labels.includes("slice")) continue
-    if (issue.labels.includes(PIPELINE.inReview) || issue.labels.includes("status:blocked")) continue
-    const stale = ["status:ready", "status:in-progress"].filter((l) => issue.labels.includes(l))
+    if (issue.labels.includes("status:blocked")) continue
+    const others = STAGE_LABELS.filter((l) => l !== PIPELINE.inReview && l !== PIPELINE.needsHuman)
+    const stale = ["status:ready", "status:in-progress", ...others].filter((l) => issue.labels.includes(l))
     if (!stale.length) continue
     moves.push({ issue: n, remove: stale })
   }

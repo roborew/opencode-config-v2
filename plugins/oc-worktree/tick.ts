@@ -114,6 +114,27 @@ export interface TickDeps {
   log(message: string): void
   /** the pipeline label pass over open PRs without a slice record (pipeline.ts) */
   pipeline?: PipelineDeps
+  // ---- infrastructure blockers (blockedKind "infra") ----
+  /** workflow runs on a commit, or across the repo created since a time; newest first, or "error" */
+  workflowRuns?(query: { head: string } | { since: number }): WorkflowRun[] | "error"
+  /** the jobs of a run's latest attempt, or "error" */
+  runJobs?(runID: number): WorkflowJob[] | "error"
+  /** re-run a run's failed jobs (gh run rerun --failed); false on failure */
+  rerunFailed?(runID: number): boolean
+  /** resume a BLOCKED slice the way slice_resume does, with `note` as the answer, and move it to `state` */
+  resume?(record: SliceRecord, state: SliceRecord["state"], note: string): Promise<{ ok: true } | { ok: false; why: string }>
+}
+
+export type WorkflowRun = { id: number; createdAt: number; status: string; conclusion?: string | null }
+export type WorkflowJob = {
+  status: string
+  conclusion?: string | null
+  /** when GitHub says the job started (also set on a job that never got a runner) */
+  startedAt: number
+  /** a runner was assigned */
+  runner: boolean
+  /** steps the job ran */
+  steps: number
 }
 
 /** A merge summary that could not be posted yet; kept outside the slice record, which teardown removes. */
@@ -421,6 +442,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         continue
       }
       if (pr.head && record.prHead !== pr.head) deps.update(record.issue, (r) => (r ? { ...r, prHead: pr.head } : r))
+      if (record.state === "blocked" && record.blockedKind === "infra") {
+        if (await infraRecovery(deps, record, pr, report)) record = deps.records().find((r) => r.issue === record.issue) ?? record
+      }
       // Slices that went READY before READY kept its issue at status:in-review
       // (ADR 0022) still say status:ready there: move them once.
       if (record.state === "ready" && !record.readyLabelFixed && !record.pendingLabel) {
@@ -700,6 +724,91 @@ async function announceReady(deps: TickDeps, record: SliceRecord, pr: PRView, no
     settle("coordinator", told)
     if (told) report.lines.push(`#${record.issue}: READY announced`)
   }
+}
+
+// ------------------------------------------------ infrastructure blockers --
+
+/** The note a slice resumed after an infrastructure blocker gets, as slice_resume's answer. */
+export const INFRA_RESUME_NOTE = "CI is running again; re-check the PR's checks and continue the normal flow"
+
+/** A job that got a runner and ran steps, at or after `since`. */
+export function jobStarted(job: WorkflowJob, since = 0): boolean {
+  return job.runner && job.steps > 0 && job.startedAt >= since
+}
+
+/** A job that ended without ever starting: no runner or no steps (billing, spending limit, runner offline). */
+export function jobNotStarted(job: WorkflowJob): boolean {
+  return job.status.toLowerCase() === "completed" && !["success", "skipped", "neutral"].includes(String(job.conclusion ?? "").toLowerCase()) && (!job.runner || job.steps === 0)
+}
+
+/** CI is running again in this run: a job started since `since` and none ended without starting. */
+export function runStarted(jobs: WorkflowJob[], since: number): boolean {
+  return jobs.some((j) => jobStarted(j, since)) && !jobs.some(jobNotStarted)
+}
+
+/** A run that failed only because its jobs never started: re-running it is all it needs. */
+export function failedOnlyNotStarted(run: WorkflowRun, jobs: WorkflowJob[]): boolean {
+  if (run.status.toLowerCase() !== "completed" || run.conclusion === "success") return false
+  const failed = jobs.filter((j) => j.status.toLowerCase() === "completed" && !["success", "skipped", "neutral"].includes(String(j.conclusion ?? "").toLowerCase()))
+  return failed.length > 0 && failed.every(jobNotStarted)
+}
+
+/** Runs read per pass, so a busy repo costs a bounded number of API calls. */
+const INFRA_RUNS = 5
+
+/**
+ * A slice blocked on infrastructure (CI that never started) resumes once CI
+ * runs again: a run on the PR head whose jobs started since the block. If the
+ * head's runs failed only because their jobs never started, and some other run
+ * in the repo has started jobs since the block, the head's failed jobs are
+ * re-run, once per block. Anything else leaves the slice blocked. Real check
+ * failures are not infrastructure: the resumed worker handles them as usual.
+ * Returns true when the slice was resumed.
+ */
+async function infraRecovery(deps: TickDeps, record: SliceRecord, pr: PRView, report: TickReport): Promise<boolean> {
+  if (!deps.workflowRuns || !deps.runJobs || !deps.resume || !pr.head) return false
+  const since = record.blockedAt ?? 0
+  const runs = deps.workflowRuns({ head: pr.head })
+  if (runs === "error") {
+    report.lines.push(`#${record.issue}: blocked on CI; its workflow runs could not be read`)
+    return false
+  }
+  const notStarted: WorkflowRun[] = []
+  for (const run of runs.slice(0, INFRA_RUNS)) {
+    const jobs = deps.runJobs(run.id)
+    if (jobs === "error") continue
+    if (runStarted(jobs, since)) {
+      const resumed = await deps.resume(record, "in-review", INFRA_RESUME_NOTE)
+      report.lines.push(resumed.ok ? `#${record.issue}: CI is running again on PR #${pr.number}; resumed` : `#${record.issue}: CI is running again, but the slice was not resumed (${resumed.why}); retried next tick`)
+      return resumed.ok
+    }
+    if (failedOnlyNotStarted(run, jobs)) notStarted.push(run)
+  }
+  if (!notStarted.length || !record.blockedRevision || record.infraRerun === record.blockedRevision) {
+    report.lines.push(`#${record.issue}: blocked on CI; no job has started on PR #${pr.number} since the block`)
+    return false
+  }
+  const recent = deps.workflowRuns({ since })
+  const seen = new Set(runs.map((r) => r.id))
+  const elsewhere = recent !== "error" && recent.filter((r) => !seen.has(r.id)).slice(0, INFRA_RUNS).some((run) => {
+    const jobs = deps.runJobs!(run.id)
+    return jobs !== "error" && jobs.some((j) => jobStarted(j, since))
+  })
+  if (!elsewhere) {
+    report.lines.push(`#${record.issue}: blocked on CI; no workflow run in the repo has started since the block`)
+    return false
+  }
+  // Claimed before it is sent: the re-run happens at most once per block.
+  let claimed = false
+  deps.update(record.issue, (r) => {
+    if (!r || r.state !== "blocked" || r.blockedRevision !== record.blockedRevision || r.infraRerun === r.blockedRevision) return r
+    claimed = true
+    return { ...r, infraRerun: r.blockedRevision }
+  })
+  if (!claimed) return false
+  const rerun = notStarted.filter((run) => deps.rerunFailed?.(run.id))
+  report.lines.push(`#${record.issue}: CI runs again in the repo; re-ran the failed jobs of ${rerun.length ? rerun.map((r) => `run ${r.id}`).join(", ") : "no run (the re-run failed)"} on PR #${pr.number}`)
+  return false
 }
 
 /**

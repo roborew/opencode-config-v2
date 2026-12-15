@@ -14,7 +14,7 @@ describe("Plan checks new slices against in-flight work (ADR 0029)", () => {
     )
     expect(plan).toContain("`status:ready`, `status:in-progress` or `status:in-review`")
     expect(plan).toContain("open non-draft PRs not opened by Dependabot")
-    expect(plan).toContain("pulls/<n>/files")
+    expect(plan).toContain("pulls/<n>/files?per_page=100\" --paginate")
     expect(plan).toContain("Never use GraphQL")
     expect(plan).toContain("If there is no in-flight work, skip this check")
   })
@@ -27,7 +27,8 @@ describe("Plan checks new slices against in-flight work (ADR 0029)", () => {
   })
 
   it("holds the slice through Blocked by, names the issue, and shows each overlap", () => {
-    expect(plan).toContain("add `- #N — <title>` to the draft slice's \"Blocked by\"")
+    expect(plan).toContain("add a bare `- #N` to the draft slice's \"Blocked by\"")
+    expect(plan).not.toContain("add `- #N — <title>`")
     expect(plan).toContain("name the issue, not the PR")
     expect(plan).toContain("`Overlap: slice <n> ↔ #N (<files>) — held until #N merges`")
     expect(plan).toContain("safe to run in parallel, drop that blocker")

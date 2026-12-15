@@ -26,9 +26,11 @@ In the Plan slices step, before the breakdown is shown:
    routes, auth dependencies, initialisers), or a shared contract change
    (generated client or OpenAPI). Lockfiles, manifests alone and docs-only
    files do not count.
-3. Each overlap adds `- #N — <title>` to the draft slice's "Blocked by",
+3. Each overlap adds a bare `- #N` to the draft slice's "Blocked by",
    naming the in-flight issue rather than its PR, so the tick releases the
-   slice when that work merges.
+   slice when that work merges. The title stays out of that line, because
+   gate-like words in another epic's title would make the tick hold the
+   slice for good.
 4. Each overlap is shown as `Overlap: slice <n> ↔ #N (<files>) — held until
    #N merges`. The user can call a pair safe, and Plan drops that blocker
    before creating the slices.

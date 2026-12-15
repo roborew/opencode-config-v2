@@ -542,6 +542,12 @@ export default Plugin.define({
       const stored = (await ctx.storage.get(watchKey(watch.slice))) as WatchRecord | undefined
       // A registration in this instance replaces the watch object itself.
       if (!stored || registrationQueues.has(watch.slice) || !isCurrent(watch)) return
+      // Every directory of a project runs its own instance, and each re-arms the
+      // same watch. Once one of them stops it, the others stop too.
+      if (stored.watchID === watch.watchID && stored.active === false) {
+        await stop(watch)
+        return
+      }
       for (const key of Object.keys(watch) as (keyof WatchRecord)[]) if (!(key in stored)) delete watch[key]
       Object.assign(watch, stored, { active: true })
     }
@@ -608,10 +614,25 @@ export default Plugin.define({
       if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") setPRLabel(watch, false)
       if (snapshot.state === "MERGED") {
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
+        // One merge notice per slice: claimed in the shared record, so another
+        // instance of this plugin, or the slice tick (ADR 0021), sends none.
+        let claimed = false
+        updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
+          if (!current || current.terminal?.notified) return current
+          claimed = true
+          return { ...current, terminal: { ...current.terminal, kind: "merged", notified: true } }
+        })
+        if (!claimed) {
+          await stop(watch)
+          return
+        }
         const delivery = await notifyCoordinator(
           watch,
           `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and deletes the worker session, and refuses to remove dirty or unpushed work. Report the result and close the epic if complete. The slice tick (ADR 0021) also tears merged slices down and starts newly unblocked slices into the free slot.`,
         )
+        if (delivery !== "delivered") {
+          updateSlice<SliceRecord>(canonical, watch.slice, (current) => (current?.terminal ? { ...current, terminal: { ...current.terminal, notified: false } } : current))
+        }
         if (!isCurrent(watch)) return
         if (delivery === "delivered") await stop(watch)
         else await save(watch)

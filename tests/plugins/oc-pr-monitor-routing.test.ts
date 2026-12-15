@@ -109,7 +109,7 @@ async function setupMonitor(maxRounds = 5, response: () => any = () => githubRes
     },
   }
   await monitorPlugin.setup(ctx as any)
-  return { tools, storage, prompt, canonical }
+  return { tools, storage, prompt, canonical, ctx }
 }
 
 describe("PR monitor coordinator lifecycle", () => {
@@ -282,6 +282,78 @@ describe("PR monitor coordinator lifecycle", () => {
     prompt.mockImplementation(async () => undefined)
     await vi.advanceTimersByTimeAsync(1000)
     expect(storage.values.get("watches/7").active).toBe(false)
+  })
+
+  it("sends one MERGED notice when several instances watch the same PR", async () => {
+    let response = githubResponse()
+    const { tools, prompt, ctx } = await setupMonitor(5, () => response)
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
+      return Buffer.from("")
+    })
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    // Another directory of the same project (a worktree) re-arms the stored watch.
+    await monitorPlugin.setup({ ...ctx, location: { ...ctx.location, directory: "/worktrees/slice-7-empty-states" } } as any)
+    await monitorPlugin.setup({ ...ctx, location: { ...ctx.location, directory: "/worktrees/slice-8-other" } } as any)
+
+    response = githubResponse("MERGED")
+    await vi.advanceTimersByTimeAsync(5000)
+    const merged = prompt.mock.calls.filter(([input]) => input.sessionID === "coordinator" && input.text.includes("MERGED"))
+    expect(merged).toHaveLength(1)
+  })
+
+  it("sends no MERGED notice once the slice tick has sent one", async () => {
+    let response = githubResponse()
+    const { tools, prompt, canonical } = await setupMonitor(5, () => response)
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
+      return Buffer.from("")
+    })
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    updateSlice<SliceRecord>(canonical, 7, (r) => (r ? { ...r, terminal: { kind: "merged", notified: true } } : r))
+
+    response = githubResponse("MERGED")
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(prompt.mock.calls.filter(([input]) => input.sessionID === "coordinator" && input.text.includes("MERGED"))).toHaveLength(0)
+  })
+
+  it("waits on a live MERGED claim, and takes over an abandoned or other-kind one", async () => {
+    let response = githubResponse()
+    const { tools, prompt, canonical, storage } = await setupMonitor(5, () => response)
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
+      return Buffer.from("")
+    })
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    const merged = () => prompt.mock.calls.filter(([input]) => input.sessionID === "coordinator" && input.text.includes("MERGED"))
+
+    // Another sender is delivering it now: no notice, and the watch keeps polling.
+    updateSlice<SliceRecord>(canonical, 7, (r) => (r ? { ...r, terminal: { kind: "merged", claimedAt: Date.now() } } : r))
+    response = githubResponse("MERGED")
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(merged()).toHaveLength(0)
+    expect(storage.values.get("watches/7").active).toBe(true)
+
+    // That sender died mid-send: the claim goes stale and this monitor sends it.
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(merged()).toHaveLength(1)
+    expect(readSlice<SliceRecord>(canonical, 7)?.terminal).toMatchObject({ kind: "merged", notified: true })
+    expect(storage.values.get("watches/7").active).toBe(false)
+  })
+
+  it("still sends MERGED after an earlier CLOSED notice", async () => {
+    let response = githubResponse()
+    const { tools, prompt, canonical } = await setupMonitor(5, () => response)
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.includes("gh pr view 12")) return Buffer.from(JSON.stringify({ url: prURL, headRefName: "slice/7-empty-states" }))
+      return Buffer.from("")
+    })
+    await tools.get("watch").execute({ slice: 7, pr: 12 }, { sessionID: "worker-7" })
+    updateSlice<SliceRecord>(canonical, 7, (r) => (r ? { ...r, terminal: { kind: "closed", notified: true } } : r))
+
+    response = githubResponse("MERGED")
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(prompt.mock.calls.filter(([input]) => input.sessionID === "coordinator" && input.text.includes("MERGED"))).toHaveLength(1)
   })
 
   it("rejects a PR whose head branch does not belong to the slice", async () => {

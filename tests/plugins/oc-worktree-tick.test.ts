@@ -441,6 +441,14 @@ describe("merge-watch and cleanup", () => {
     expect(h.world.comments).toHaveLength(1)
   })
 
+  it("leaves the MERGED notice to a monitor that has claimed it", async () => {
+    const h = harness({ records: [slice(74, { state: "ready", terminal: { kind: "merged", claimedAt: Date.now() } })] })
+    h.world.finishDone = false
+    h.world.prs.set(74, prView({ state: "MERGED" }))
+    await h.tick()
+    expect(h.world.notices.filter((n) => n.includes("is MERGED"))).toHaveLength(0)
+  })
+
   it("retries an unfinished teardown without repeating notices or comments", async () => {
     const h = harness({ records: [slice(73, { state: "ready" })] })
     h.world.finishDone = false

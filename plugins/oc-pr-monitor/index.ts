@@ -18,7 +18,7 @@ import {
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { casClaudeMemory, isClaimed, issueStatus, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { casClaudeMemory, claimNotice, isClaimed, settleNotice, issueStatus, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { feedbackKey } from "../oc-worktree/tick"
@@ -542,6 +542,12 @@ export default Plugin.define({
       const stored = (await ctx.storage.get(watchKey(watch.slice))) as WatchRecord | undefined
       // A registration in this instance replaces the watch object itself.
       if (!stored || registrationQueues.has(watch.slice) || !isCurrent(watch)) return
+      // Every directory of a project runs its own instance, and each re-arms the
+      // same watch. Once one of them stops it, the others stop too.
+      if (stored.watchID === watch.watchID && stored.active === false) {
+        await stop(watch)
+        return
+      }
       for (const key of Object.keys(watch) as (keyof WatchRecord)[]) if (!(key in stored)) delete watch[key]
       Object.assign(watch, stored, { active: true })
     }
@@ -608,10 +614,22 @@ export default Plugin.define({
       if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") setPRLabel(watch, false)
       if (snapshot.state === "MERGED") {
         console.log(`[oc-pr-monitor] PR #${watch.pr} merged — stopping the watch`)
+        // One merge notice per slice: claimed in the shared record, so another
+        // instance of this plugin, or the slice tick (ADR 0021), sends none.
+        // While another sender holds the claim, poll again: it may fail.
+        const update = (mutate: (current: SliceRecord | undefined) => SliceRecord | undefined) => updateSlice<SliceRecord>(canonical, watch.slice, mutate)
+        const claimedAt = Date.now()
+        const claim = claimNotice(update, "merged", claimedAt)
+        if (claim === "busy") return
+        if (claim === "sent") {
+          await stop(watch)
+          return
+        }
         const delivery = await notifyCoordinator(
           watch,
           `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and deletes the worker session, and refuses to remove dirty or unpushed work. Report the result and close the epic if complete. The slice tick (ADR 0021) also tears merged slices down and starts newly unblocked slices into the free slot.`,
         )
+        settleNotice(update, delivery === "delivered", claimedAt)
         if (!isCurrent(watch)) return
         if (delivery === "delivered") await stop(watch)
         else await save(watch)

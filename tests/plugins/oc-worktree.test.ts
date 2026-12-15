@@ -4,6 +4,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import {
+  claimNotice,
+  settleNotice,
+  NOTICE_CLAIM_MS,
   classifyWorktreeError,
   envFilesToCopy,
   listWorktrees,
@@ -135,5 +138,27 @@ describe("the worktree strategy shape (real git)", () => {
     const head = execSync("git rev-parse HEAD", { cwd: wt }).toString().trim()
     const main = execSync("git rev-parse origin/main", { cwd: wt }).toString().trim()
     expect(head).toBe(main) // off origin/main
+  })
+})
+
+describe("claimNotice / settleNotice", () => {
+  const base = { issue: 1, title: "t", labels: [], branch: "b", directory: "/d", state: "ready", createdAt: 1 } as any
+  const store = (record: any) => {
+    let current = record
+    return { update: (m: (r: any) => any) => (current = m(current)), get: () => current }
+  }
+
+  it("leaves a claim that another sender took over to it", () => {
+    const s = store(base)
+    expect(claimNotice(s.update, "merged", 1000)).toBe("mine")
+    expect(claimNotice(s.update, "merged", 1000 + NOTICE_CLAIM_MS - 1)).toBe("busy")
+    const takeover = 1000 + NOTICE_CLAIM_MS + 1
+    expect(claimNotice(s.update, "merged", takeover)).toBe("mine")
+    // The slow first sender fails: the newer claim must survive.
+    settleNotice(s.update, false, 1000)
+    expect(s.get().terminal.claimedAt).toBe(takeover)
+    settleNotice(s.update, true, takeover)
+    expect(s.get().terminal).toMatchObject({ kind: "merged", notified: true, claimedAt: undefined })
+    expect(claimNotice(s.update, "merged", takeover + 1)).toBe("sent")
   })
 })

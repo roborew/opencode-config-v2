@@ -14,7 +14,9 @@ import {
   processIsAlive,
   removalGuard,
   slugify,
+  statusRemovalLabels,
   statusRemovals,
+  overlaysAfter,
   issueStatus,
   holdsSlotFromRecord,
   readNativeBlockers,
@@ -158,6 +160,7 @@ export default Plugin.define({
       resume = false,
       patch: Partial<SliceRecord> = {},
       expectedBlockedRevision?: string,
+      onlyIf?: (latest: SliceRecord) => boolean,
     ): Promise<boolean> => {
       let current: SliceRecord | undefined
       let applied = false
@@ -165,6 +168,7 @@ export default Plugin.define({
         current = latest
         if (!latest) return undefined
         if (expectedBlockedRevision && latest.blockedRevision !== expectedBlockedRevision) return latest
+        if (onlyIf && !onlyIf(latest)) return latest
         if (latest.state === "blocked" && state !== "blocked" && !resume) return latest
         Object.assign(latest, patch)
         latest.state = state
@@ -180,7 +184,9 @@ export default Plugin.define({
       const update = gh(canonical, `issue edit ${record.issue} --add-label status:${label}${removals}`)
       if (update.code === 0) {
         updateSlice<SliceRecord>(canonical, record.issue, (latest) => {
-          if (latest && latest.pendingLabel === label) latest.pendingLabel = undefined
+          if (!latest) return latest
+          if (latest.pendingLabel === label) latest.pendingLabel = undefined
+          latest.overlays = overlaysAfter(latest.overlays, statusRemovalLabels(label, current))
           return latest
         })
       } else {
@@ -189,6 +195,58 @@ export default Plugin.define({
       const saved = readSlice<SliceRecord>(canonical, record.issue)
       if (saved) Object.assign(record, saved)
       return applied
+    }
+
+    /**
+     * Wake a BLOCKED slice's worker with the coordinator's answer (or a note)
+     * and move the slice to `state`, clearing the blocker: slice_resume, and the
+     * tick once an infrastructure blocker clears. Refused when the worker
+     * cannot be woken or a newer blocker was recorded meanwhile.
+     */
+    const resumeBlocked = async (record: SliceRecord, answer: string | undefined, state: SliceRecord["state"] = "building"): Promise<{ ok: true } | { ok: false; why: string }> => {
+      if (!record.sessionID) return { ok: false, why: `slice #${record.issue} has no worker session; retry slice_start to recover it` }
+      const sessionID = record.sessionID
+      const observedBlocker = record.blockedRevision
+      const blocker = { blockedReason: record.blockedReason, blockedQuestion: record.blockedQuestion, blockedRevision: record.blockedRevision, blockedKind: record.blockedKind, blockedAt: record.blockedAt, infraRerun: record.infraRerun }
+      // The guarded state change comes first: a worker that recorded a newer
+      // blocker meanwhile never gets a resume prompt for the old one.
+      const cleared = { blockedReason: undefined, blockedRevision: undefined, blockedQuestion: undefined, blockedKind: undefined, blockedAt: undefined, infraRerun: undefined }
+      if (!await setSliceState(record, state, true, cleared, observedBlocker)) {
+        return { ok: false, why: `slice #${record.issue} reported a newer blocker while resume was pending; it remains BLOCKED and was not resumed` }
+      }
+      let text: string
+      if (blocker.blockedQuestion) {
+        text = [
+          `The central Build coordinator answered the question slice #${record.issue} was blocked on:`,
+          `Question: ${blocker.blockedQuestion}`,
+          `Answer: ${answer}`,
+          `Resume work in the existing worktree and branch. Follow the current /build #${record.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR. A pending user question form, if any, was cancelled — never present one; route further questions through slice_block.`,
+        ].join("\n\n")
+        try {
+          await ctx.session.interrupt({ sessionID, resume: false })
+        } catch (error: any) {
+          console.error(`[oc-worktree] interrupt before answer failed for slice #${record.issue}:`, error?.message ?? error)
+        }
+        // The worker may have recorded a newer blocker while it was being
+        // interrupted: never deliver the old answer over it.
+        const latest = readSlice<SliceRecord>(canonical, record.issue)
+        if (!latest || latest.state !== state || latest.blockedRevision) {
+          return { ok: false, why: `slice #${record.issue} changed state while the answer was being delivered${latest?.blockedReason ? ` (new blocker: ${latest.blockedReason})` : ""}; the answer was not delivered` }
+        }
+      } else if (answer) {
+        text = `The blocker for slice #${record.issue} has been resolved or replanned.\n\nCoordinator note: ${answer}\n\nResume work in the existing worktree and branch. Follow the current /build #${record.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR.`
+      } else {
+        text = `The blocker for slice #${record.issue} has been resolved or replanned. Resume work in the existing worktree and branch. Follow the current /build #${record.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR.`
+      }
+      try {
+        await ctx.session.prompt({ sessionID, text, delivery: "queue" })
+      } catch (error: any) {
+        // The worker never heard: put the blocker back as it was, unless a
+        // newer blocker (or any other move) has landed since.
+        await setSliceState(record, "blocked", false, blocker, undefined, (latest) => latest.state === state && !latest.blockedRevision)
+        return { ok: false, why: `could not wake the worker for slice #${record.issue}: ${error?.message ?? error}` }
+      }
+      return { ok: true }
     }
 
     const notifyCoordinator = async (record: SliceRecord, text: string) => {
@@ -792,12 +850,12 @@ export default Plugin.define({
                 ensureLabel(canonical, `status:${label}`)
                 const removals = statusRemovals(label, effective)
                 const labelUpdate = gh(canonical, `issue edit ${input.issue} --add-label status:${label}${removals}`)
-                if (labelUpdate.code !== 0) {
-                  updateSlice<SliceRecord>(canonical, input.issue, (current) => {
-                    if (current) current.pendingLabel = label
-                    return current
-                  })
-                }
+                updateSlice<SliceRecord>(canonical, input.issue, (current) => {
+                  if (!current) return current
+                  if (labelUpdate.code !== 0) current.pendingLabel = label
+                  else current.overlays = overlaysAfter(current.overlays, statusRemovalLabels(label, effective))
+                  return current
+                })
               }
               return { content: `recovered worker session ${sessionID} for existing slice #${input.issue} in ${effective.directory}` }
             } catch (error: any) {
@@ -1045,6 +1103,7 @@ export default Plugin.define({
               updateSlice<SliceRecord>(canonical, record.issue, (latest) => {
                 if (!latest) return undefined
                 if (!latest.coordinatorSessionID) latest.coordinatorSessionID = context.sessionID
+                if (labelOk && current.pendingLabel) latest.overlays = overlaysAfter(latest.overlays, statusRemovalLabels(current.pendingLabel, current))
                 if (labelOk && latest.pendingLabel === current.pendingLabel) latest.pendingLabel = undefined
                 return latest
               })
@@ -1054,7 +1113,7 @@ export default Plugin.define({
         }
         if (slices.length === 0) return { content: "no active slices" }
         const lines = slices.map(
-          (s) => `  #${s.issue} ${s.state} — ${s.branch} — session ${s.sessionID ?? "-"}${s.prURL ? ` — ${s.prURL}` : ""}${s.blockedReason ? ` — reason: ${s.blockedReason}` : ""}${s.blockedQuestion ? ` — question: ${s.blockedQuestion}` : ""}${s.dispatchPending ? " — worker dispatch pending (question deny not installed; retry slice_start)" : ""}${s.pendingLabel ? ` — label retry pending: ${s.pendingLabel}` : ""}${s.syncPending ? " — sync pending" : ""}${s.pushPending ? " — push pending" : ""}`,
+          (s) => `  #${s.issue} ${s.state} — ${s.branch} — session ${s.sessionID ?? "-"}${s.prURL ? ` — ${s.prURL}` : ""}${s.blockedReason ? ` — reason: ${s.blockedReason}${s.blockedKind === "infra" ? " (infra: resumes once CI runs again)" : ""}` : ""}${s.blockedQuestion ? ` — question: ${s.blockedQuestion}` : ""}${s.dispatchPending ? " — worker dispatch pending (question deny not installed; retry slice_start)" : ""}${s.pendingLabel ? ` — label retry pending: ${s.pendingLabel}` : ""}${s.syncPending ? " — sync pending" : ""}${s.pushPending ? " — push pending" : ""}`,
         )
         return { content: `slice_status:\n${lines.join("\n")}${denyFailures.length ? `\n${denyFailures.join("\n")}` : ""}` }
       })
@@ -1184,32 +1243,8 @@ export default Plugin.define({
             }
             return { content: `answer delivered to the existing worker of slice #${input.issue}; the slice remains ${record.state}` }
           }
-          const observedBlocker = record.blockedRevision
-          let text: string
-          if (record.blockedQuestion) {
-            text = [
-              `The central Build coordinator answered the question slice #${input.issue} was blocked on:`,
-              `Question: ${record.blockedQuestion}`,
-              `Answer: ${answer}`,
-              `Resume work in the existing worktree and branch. Follow the current /build #${input.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR. A pending user question form, if any, was cancelled — never present one; route further questions through slice_block.`,
-            ].join("\n\n")
-            try {
-              await ctx.session.interrupt({ sessionID: record.sessionID, resume: false })
-            } catch (error: any) {
-              console.error(`[oc-worktree] interrupt before answer failed for slice #${input.issue}:`, error?.message ?? error)
-            }
-          } else if (answer) {
-            text = `The blocker for slice #${input.issue} has been resolved or replanned.\n\nCoordinator note: ${answer}\n\nResume work in the existing worktree and branch. Follow the current /build #${input.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR.`
-          } else {
-            text = `The blocker for slice #${input.issue} has been resolved or replanned. Resume work in the existing worktree and branch. Follow the current /build #${input.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR.`
-          }
-          try {
-            await ctx.session.prompt({ sessionID: record.sessionID, text, delivery: "queue" })
-          } catch (error: any) {
-            return { content: `BLOCKED: could not wake the worker for slice #${input.issue}: ${error?.message ?? error}` }
-          }
-          const resumed = await setSliceState(record, "building", true, { blockedReason: undefined, blockedRevision: undefined, blockedQuestion: undefined }, observedBlocker)
-          if (!resumed) return { content: `BLOCKED: slice #${input.issue} reported a newer blocker while resume was pending; it remains BLOCKED and was not resumed` }
+          const resumed = await resumeBlocked(record, answer)
+          if (!resumed.ok) return { content: `BLOCKED: ${resumed.why}` }
           return { content: `slice #${input.issue} resumed in its existing worker${record.pendingLabel ? " (GitHub label retry pending; slice_status will retry)" : ""}` }
         },
       )
@@ -1221,8 +1256,9 @@ export default Plugin.define({
           issue: { type: "number", description: "the slice issue number" },
           reason: { type: "string", description: "the actionable blocker or spec gap; with a question, the context behind it" },
           question: { type: "string", description: "an actionable question for the central coordinator — answered through slice_resume" },
+          kind: { type: "string", enum: ["infra"], description: "\"infra\" only for a blocker no commit can fix that clears on its own: CI jobs that never start (0 steps, no runner assigned, billing or spending-limit annotations) or the runner being unavailable. The slice tick resumes the slice once CI runs again" },
         },
-        async (input: { issue: number; reason: string; question?: string }, context) => {
+        async (input: { issue: number; reason: string; question?: string; kind?: string }, context) => {
           const dir = await sessionDir(context.sessionID)
           const record = readSlice<SliceRecord>(canonical, input.issue)
           if (!record) return { content: `BLOCKED: no slice record for #${input.issue}` }
@@ -1233,7 +1269,9 @@ export default Plugin.define({
 
           const reason = input.reason.trim()
           const question = input.question?.trim() || undefined
-          if (!await setSliceState(record, "blocked", false, { blockedReason: reason, blockedQuestion: question, blockedRevision: randomUUID(), syncClaim: undefined, syncClaimPID: undefined })) {
+          if (input.kind !== undefined && input.kind !== "infra") return { content: `BLOCKED: kind must be "infra" or left out, not ${JSON.stringify(input.kind)}` }
+          const blockedKind = input.kind === "infra" ? ("infra" as const) : undefined
+          if (!await setSliceState(record, "blocked", false, { blockedReason: reason, blockedQuestion: question, blockedRevision: randomUUID(), blockedKind, blockedAt: Date.now(), syncClaim: undefined, syncClaimPID: undefined })) {
             return { content: `BLOCKED: slice #${input.issue} no longer exists; blocker was not recorded and no notification was sent` }
           }
           const commentBody = question
@@ -1710,7 +1748,7 @@ export default Plugin.define({
         return { done, summary: result.content.replace(/^refused: /, "not finished: ") }
       },
       block: async (record, reason) => {
-        if (!await setSliceState(record, "blocked", false, { blockedReason: reason, blockedRevision: randomUUID() })) return
+        if (!await setSliceState(record, "blocked", false, { blockedReason: reason, blockedRevision: randomUUID(), blockedKind: undefined, blockedAt: Date.now() })) return
         gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`BLOCKED: ${reason}`)}`)
         const sessionID = readAutopilot(canonical).coordinatorSessionID ?? record.coordinatorSessionID
         if (sessionID) {
@@ -1746,6 +1784,39 @@ export default Plugin.define({
           (page) => gh(canonical, `api 'repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by?per_page=${NATIVE_PAGE_SIZE}&page=${page}'`),
           `/repos/${slug.owner}/${slug.name}`,
         ),
+      workflowRuns: (query) => {
+        const filter = "head" in query ? `head_sha=${query.head}&` : ""
+        const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs?${filter}per_page=10'`)
+        if (res.code !== 0) return "error"
+        try {
+          return ((JSON.parse(res.out || "{}").workflow_runs ?? []) as any[])
+            .map((r) => ({ id: Number(r.id), createdAt: Date.parse(r.created_at) || 0, status: String(r.status ?? ""), conclusion: r.conclusion ?? null }))
+            .sort((a, b) => b.createdAt - a.createdAt)
+        } catch {
+          return "error"
+        }
+      },
+      runJobs: (runID) => {
+        const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs/${runID}/jobs?filter=latest&per_page=100'`)
+        if (res.code !== 0) return "error"
+        try {
+          const page = JSON.parse(res.out || "{}")
+          const jobs = (page.jobs ?? []) as any[]
+          // A partial list could hide a job that never started: unknown, not started.
+          if (Number(page.total_count ?? jobs.length) > jobs.length) return "error"
+          return jobs.map((j) => ({
+            status: String(j.status ?? ""),
+            conclusion: j.conclusion ?? null,
+            startedAt: Date.parse(j.started_at) || 0,
+            runner: Boolean(j.runner_id) || Boolean(j.runner_name),
+            steps: Array.isArray(j.steps) ? j.steps.length : 0,
+          }))
+        } catch {
+          return "error"
+        }
+      },
+      rerunFailed: (runID) => gh(canonical, `run rerun ${runID} --failed`).code === 0,
+      resume: (record, state, note) => resumeBlocked(record, note, state),
       unblock: (issue) => {
         ensureLabel(canonical, "status:ready")
         return gh(canonical, `issue edit ${issue} --remove-label status:blocked --add-label status:ready`).code === 0

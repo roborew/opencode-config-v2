@@ -1,6 +1,7 @@
 import { execSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { join } from "node:path"
+import { PIPELINE, STAGE_LABELS } from "./pipeline"
 
 /**
  * oc-worktree — slice worktrees and sessions (blueprint §7.1).
@@ -192,6 +193,12 @@ export type SliceRecord = {
   blockedReason?: string
   blockedQuestion?: string
   blockedRevision?: string
+  /** "infra": CI never started (no runner, billing); the tick resumes the slice once CI runs again */
+  blockedKind?: "infra"
+  /** when the slice was blocked */
+  blockedAt?: number
+  /** the blockedRevision whose not-started CI the tick already re-ran, so it re-runs once per block */
+  infraRerun?: string
   syncPending?: boolean
   syncClaim?: string
   syncClaimPID?: number
@@ -254,15 +261,30 @@ export function issueStatus(state: SliceRecord["state"]): string {
 }
 
 /**
- * The `gh issue edit` flags removing every status label except `label`.
- * status:claude-review is only touched on slices that used it: repos without
- * that stage may not have the label at all.
+ * The status labels to remove when a slice issue is set to `status:<label>`:
+ * every other status and pipeline stage label (STAGE_LABELS, ADR 0022/0023),
+ * so the issue carries exactly one. `gh issue edit` fails outright on a label
+ * the repo does not have, so a label is only named where it is known to exist:
+ * the base statuses always; status:claude-review once the slice used that
+ * stage; any other stage label once the tick put it on the issue (`overlays`).
+ * claude:needs-human is an owner's hold, never a stage to clear.
  */
-export function statusRemovals(label: string, record: Pick<SliceRecord, "claudeStage"> | undefined): string {
-  return ["in-progress", "in-review", ...(record?.claudeStage ? ["claude-review"] : []), "ready", "blocked"]
-    .filter((name) => name !== label)
-    .map((name) => ` --remove-label status:${name}`)
-    .join("")
+export function statusRemovalLabels(label: string, record: Pick<SliceRecord, "claudeStage" | "overlays"> | undefined): string[] {
+  const set = `status:${label}`
+  const known = new Set(record?.overlays ?? [])
+  const stages = STAGE_LABELS.filter((l) => l !== PIPELINE.needsHuman)
+    .filter((l) => l === PIPELINE.inReview || known.has(l) || (l === PIPELINE.claudeReview && record?.claudeStage))
+  return ["status:in-progress", ...stages, "status:ready", "status:blocked"].filter((l) => l !== set)
+}
+
+/** The `gh issue edit` flags for statusRemovalLabels. */
+export function statusRemovals(label: string, record: Pick<SliceRecord, "claudeStage" | "overlays"> | undefined): string {
+  return statusRemovalLabels(label, record).map((name) => ` --remove-label ${name}`).join("")
+}
+
+/** The record's overlays once `removed` labels are off the issue. */
+export function overlaysAfter(overlays: string[] | undefined, removed: string[]): string[] | undefined {
+  return overlays?.filter((l) => !removed.includes(l))
 }
 
 /** A live writer owns its claim; a claim left by a dead process is reclaimable. */

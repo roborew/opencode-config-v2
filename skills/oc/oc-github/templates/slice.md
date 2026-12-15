@@ -68,6 +68,8 @@
 {{blocked_by}}
 <!-- none, or the slice issue numbers this one waits on. Recorded as GitHub
      blocking relationships where available, with this section as the fallback.
+     A blocker can also be in-flight work from another epic that changes the
+     same files (ADR 0029).
      A slice with any open blocker is labelled status:blocked (the slice tick flips it
      to status:ready once every blocker is closed or merged); never leave it with no status label. -->
 

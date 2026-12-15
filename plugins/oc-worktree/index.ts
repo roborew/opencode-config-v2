@@ -203,17 +203,25 @@ export default Plugin.define({
      */
     const resumeBlocked = async (record: SliceRecord, answer: string | undefined, state: SliceRecord["state"] = "building"): Promise<{ ok: true } | { ok: false; why: string }> => {
       if (!record.sessionID) return { ok: false, why: `slice #${record.issue} has no worker session; retry slice_start to recover it` }
+      const sessionID = record.sessionID
       const observedBlocker = record.blockedRevision
+      const blocker = { blockedReason: record.blockedReason, blockedQuestion: record.blockedQuestion, blockedRevision: record.blockedRevision, blockedKind: record.blockedKind, blockedAt: record.blockedAt, infraRerun: record.infraRerun }
+      // The guarded state change comes first: a worker that recorded a newer
+      // blocker meanwhile never gets a resume prompt for the old one.
+      const cleared = { blockedReason: undefined, blockedRevision: undefined, blockedQuestion: undefined, blockedKind: undefined, blockedAt: undefined, infraRerun: undefined }
+      if (!await setSliceState(record, state, true, cleared, observedBlocker)) {
+        return { ok: false, why: `slice #${record.issue} reported a newer blocker while resume was pending; it remains BLOCKED and was not resumed` }
+      }
       let text: string
-      if (record.blockedQuestion) {
+      if (blocker.blockedQuestion) {
         text = [
           `The central Build coordinator answered the question slice #${record.issue} was blocked on:`,
-          `Question: ${record.blockedQuestion}`,
+          `Question: ${blocker.blockedQuestion}`,
           `Answer: ${answer}`,
           `Resume work in the existing worktree and branch. Follow the current /build #${record.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR. A pending user question form, if any, was cancelled — never present one; route further questions through slice_block.`,
         ].join("\n\n")
         try {
-          await ctx.session.interrupt({ sessionID: record.sessionID, resume: false })
+          await ctx.session.interrupt({ sessionID, resume: false })
         } catch (error: any) {
           console.error(`[oc-worktree] interrupt before answer failed for slice #${record.issue}:`, error?.message ?? error)
         }
@@ -223,13 +231,11 @@ export default Plugin.define({
         text = `The blocker for slice #${record.issue} has been resolved or replanned. Resume work in the existing worktree and branch. Follow the current /build #${record.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR.`
       }
       try {
-        await ctx.session.prompt({ sessionID: record.sessionID, text, delivery: "queue" })
+        await ctx.session.prompt({ sessionID, text, delivery: "queue" })
       } catch (error: any) {
+        // The worker never heard: put the blocker back as it was.
+        await setSliceState(record, "blocked", false, blocker)
         return { ok: false, why: `could not wake the worker for slice #${record.issue}: ${error?.message ?? error}` }
-      }
-      const cleared = { blockedReason: undefined, blockedRevision: undefined, blockedQuestion: undefined, blockedKind: undefined, blockedAt: undefined, infraRerun: undefined }
-      if (!await setSliceState(record, state, true, cleared, observedBlocker)) {
-        return { ok: false, why: `slice #${record.issue} reported a newer blocker while resume was pending; it remains BLOCKED and was not resumed` }
       }
       return { ok: true }
     }
@@ -1770,8 +1776,8 @@ export default Plugin.define({
           `/repos/${slug.owner}/${slug.name}`,
         ),
       workflowRuns: (query) => {
-        const filter = "head" in query ? `head_sha=${query.head}` : `created=${encodeURIComponent(`>=${new Date(query.since).toISOString()}`)}`
-        const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs?${filter}&per_page=10'`)
+        const filter = "head" in query ? `head_sha=${query.head}&` : ""
+        const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs?${filter}per_page=10'`)
         if (res.code !== 0) return "error"
         try {
           return ((JSON.parse(res.out || "{}").workflow_runs ?? []) as any[])
@@ -1785,7 +1791,11 @@ export default Plugin.define({
         const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs/${runID}/jobs?filter=latest&per_page=100'`)
         if (res.code !== 0) return "error"
         try {
-          return ((JSON.parse(res.out || "{}").jobs ?? []) as any[]).map((j) => ({
+          const page = JSON.parse(res.out || "{}")
+          const jobs = (page.jobs ?? []) as any[]
+          // A partial list could hide a job that never started: unknown, not started.
+          if (Number(page.total_count ?? jobs.length) > jobs.length) return "error"
+          return jobs.map((j) => ({
             status: String(j.status ?? ""),
             conclusion: j.conclusion ?? null,
             startedAt: Date.parse(j.started_at) || 0,

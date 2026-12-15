@@ -115,8 +115,8 @@ export interface TickDeps {
   /** the pipeline label pass over open PRs without a slice record (pipeline.ts) */
   pipeline?: PipelineDeps
   // ---- infrastructure blockers (blockedKind "infra") ----
-  /** workflow runs on a commit, or across the repo created since a time; newest first, or "error" */
-  workflowRuns?(query: { head: string } | { since: number }): WorkflowRun[] | "error"
+  /** workflow runs on a commit, or the repo's newest runs; newest first, or "error" */
+  workflowRuns?(query: { head: string } | { repo: true }): WorkflowRun[] | "error"
   /** the jobs of a run's latest attempt, or "error" */
   runJobs?(runID: number): WorkflowJob[] | "error"
   /** re-run a run's failed jobs (gh run rerun --failed); false on failure */
@@ -788,7 +788,8 @@ async function infraRecovery(deps: TickDeps, record: SliceRecord, pr: PRView, re
     report.lines.push(`#${record.issue}: blocked on CI; no job has started on PR #${pr.number} since the block`)
     return false
   }
-  const recent = deps.workflowRuns({ since })
+  // Not filtered by creation time: a run created before the block can start its jobs after it.
+  const recent = deps.workflowRuns({ repo: true })
   const seen = new Set(runs.map((r) => r.id))
   const elsewhere = recent !== "error" && recent.filter((r) => !seen.has(r.id)).slice(0, INFRA_RUNS).some((run) => {
     const jobs = deps.runJobs!(run.id)

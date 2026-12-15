@@ -353,6 +353,7 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
   const prs = deps.openPRs()
   if (prs === "error") return ["pipeline labels skipped: open PRs could not be read"]
   const records = new Map(deps.records().map((r) => [r.branch, r]))
+  const recordIssues = new Set([...records.values()].map((r) => r.issue))
   const config = deps.projectReviewConfig()
   const now = deps.now()
   let adoptions: Map<number, number> | "error" | undefined
@@ -364,7 +365,8 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
     const record = records.get(listed.headRefName)
     if (record && !options.includeOwned) continue
     if (!record && !listed.labels.includes("claude:skip")) {
-      for (const move of issueMoves(listed, (n) => deps.issue(n))) {
+      // A slice record owns its issue's labels, even when another PR names it.
+      for (const move of issueMoves(listed, (n) => deps.issue(n)).filter((m) => !recordIssues.has(m.issue))) {
         if (deps.label("issue", move.issue, [PIPELINE.inReview], move.remove)) lines.push(`#${move.issue}: ${move.remove.join(", ")} → ${PIPELINE.inReview} (PR #${listed.number} is open)`)
         else lines.push(`#${move.issue}: could not set ${PIPELINE.inReview}; retried next tick`)
       }

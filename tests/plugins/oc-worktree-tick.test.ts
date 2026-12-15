@@ -1049,6 +1049,14 @@ describe("infrastructure blockers clear once CI runs again (blocshed #149, #152)
     expect(h.ci.reruns).toEqual([1, 1])
   })
 
+  it("a repo run created before the block whose jobs started after it counts (CodeRabbit, PR 50)", async () => {
+    const h = infraHarness(infra())
+    h.ci.repo = [{ id: 9, createdAt: BLOCKED_AT - 5 * MINUTE, status: "completed", conclusion: "success" }]
+    h.ci.jobs.set(9, [started(BLOCKED_AT + 5 * MINUTE)])
+    await h.tick()
+    expect(h.ci.reruns).toEqual([1])
+  })
+
   it("a re-run that brings ordinary test failures still resumes: the worker fixes them", async () => {
     const h = infraHarness(infra())
     h.ci.jobs.set(1, [started(T0 - 5 * MINUTE, "failure")])

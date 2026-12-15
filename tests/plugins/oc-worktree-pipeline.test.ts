@@ -362,6 +362,11 @@ describe("pipelinePass", () => {
     expect(lines.join("\n")).toContain("PR #171 (no slice record): +status:claude-review")
   })
 
+  it("leaves an issue a slice record owns alone, even when another PR closes it (CodeRabbit, PR 50)", async () => {
+    const { calls } = await run([listed(171, { body: "Closes #156" })], [{ issue: 156, branch: "slice/156-x" }])
+    expect(calls.filter((c) => c.target === "issue")).toEqual([])
+  })
+
   it("labels claude:skip PRs for the owner (no Claude sign-off, so no merge gate)", async () => {
     const { calls } = await run([listed(5, { labels: ["claude:skip"], body: "Closes #156" })])
     expect(calls).toContainEqual({ target: "pr", number: 5, add: ["claude:needs-human"], remove: [] })

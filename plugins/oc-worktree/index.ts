@@ -160,6 +160,7 @@ export default Plugin.define({
       resume = false,
       patch: Partial<SliceRecord> = {},
       expectedBlockedRevision?: string,
+      onlyIf?: (latest: SliceRecord) => boolean,
     ): Promise<boolean> => {
       let current: SliceRecord | undefined
       let applied = false
@@ -167,6 +168,7 @@ export default Plugin.define({
         current = latest
         if (!latest) return undefined
         if (expectedBlockedRevision && latest.blockedRevision !== expectedBlockedRevision) return latest
+        if (onlyIf && !onlyIf(latest)) return latest
         if (latest.state === "blocked" && state !== "blocked" && !resume) return latest
         Object.assign(latest, patch)
         latest.state = state
@@ -225,6 +227,12 @@ export default Plugin.define({
         } catch (error: any) {
           console.error(`[oc-worktree] interrupt before answer failed for slice #${record.issue}:`, error?.message ?? error)
         }
+        // The worker may have recorded a newer blocker while it was being
+        // interrupted: never deliver the old answer over it.
+        const latest = readSlice<SliceRecord>(canonical, record.issue)
+        if (!latest || latest.state !== state || latest.blockedRevision) {
+          return { ok: false, why: `slice #${record.issue} changed state while the answer was being delivered${latest?.blockedReason ? ` (new blocker: ${latest.blockedReason})` : ""}; the answer was not delivered` }
+        }
       } else if (answer) {
         text = `The blocker for slice #${record.issue} has been resolved or replanned.\n\nCoordinator note: ${answer}\n\nResume work in the existing worktree and branch. Follow the current /build #${record.issue} workflow; if a PR already exists, run the normal verification, review and ship flow, then restart its prmon_watch. Do not create a replacement worktree or PR.`
       } else {
@@ -233,8 +241,9 @@ export default Plugin.define({
       try {
         await ctx.session.prompt({ sessionID, text, delivery: "queue" })
       } catch (error: any) {
-        // The worker never heard: put the blocker back as it was.
-        await setSliceState(record, "blocked", false, blocker)
+        // The worker never heard: put the blocker back as it was, unless a
+        // newer blocker (or any other move) has landed since.
+        await setSliceState(record, "blocked", false, blocker, undefined, (latest) => latest.state === state && !latest.blockedRevision)
         return { ok: false, why: `could not wake the worker for slice #${record.issue}: ${error?.message ?? error}` }
       }
       return { ok: true }

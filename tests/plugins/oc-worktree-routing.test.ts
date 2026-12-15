@@ -635,6 +635,38 @@ describe("question deny failure handling and settle races", () => {
     expect(storage.values.get("slices/7").state).toBe("blocked")
   })
 
+  it("never delivers a resume over a blocker recorded during the interrupt (CodeRabbit, PR 50)", async () => {
+    const blocked = { ...record(), state: "blocked" as const, blockedReason: "CI never started", blockedQuestion: "restore CI and re-run", blockedRevision: "rev-1" }
+    const { tools, storage, prompt, ctx } = await setupWorktree(blocked)
+    ctx.session.interrupt.mockImplementationOnce(async () => {
+      storage.values.set("slices/7", { ...storage.values.get("slices/7"), state: "blocked" as const, blockedReason: "spec gap", blockedRevision: "rev-2" })
+      return { interrupted: false }
+    })
+
+    const result = await tools.get("resume").execute({ issue: 7, answer: "CI is back" }, { sessionID: "coordinator" })
+
+    expect(result.content).toContain("spec gap")
+    expect(prompt).not.toHaveBeenCalled()
+    expect(storage.values.get("slices/7")).toMatchObject({ state: "blocked", blockedRevision: "rev-2" })
+  })
+
+  it("restores the blocker when the resume prompt fails, but never over a newer one (CodeRabbit, PR 50)", async () => {
+    const blocked = { ...record(), state: "blocked" as const, blockedReason: "CI never started", blockedRevision: "rev-1" }
+    const first = await setupWorktree(blocked)
+    first.prompt.mockRejectedValueOnce(new Error("server went away"))
+    const failed = await first.tools.get("resume").execute({ issue: 7, answer: "CI is back" }, { sessionID: "coordinator" })
+    expect(failed.content).toContain("could not wake the worker")
+    expect(first.storage.values.get("slices/7")).toMatchObject({ state: "blocked", blockedReason: "CI never started", blockedRevision: "rev-1" })
+
+    const second = await setupWorktree(blocked)
+    second.prompt.mockImplementationOnce(async () => {
+      second.storage.values.set("slices/7", { ...second.storage.values.get("slices/7"), state: "blocked" as const, blockedReason: "spec gap", blockedRevision: "rev-2" })
+      throw new Error("server went away")
+    })
+    await second.tools.get("resume").execute({ issue: 7, answer: "CI is back" }, { sessionID: "coordinator" })
+    expect(second.storage.values.get("slices/7")).toMatchObject({ state: "blocked", blockedReason: "spec gap", blockedRevision: "rev-2" })
+  })
+
   it("still delivers the settle answer when nothing changed during the interrupt", async () => {
     const building = { ...record(), state: "building" as const }
     const { tools, prompt } = await setupWorktree(building)

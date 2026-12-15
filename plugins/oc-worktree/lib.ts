@@ -574,12 +574,19 @@ export function claimNotice(
   return claim
 }
 
-/** Settle a claim from `claimNotice`: notified when delivered, released when not. */
+/**
+ * Settle the claim `claimNotice` took at `claimedAt`: notified when delivered,
+ * released when not. A claim another sender took over since is left to it.
+ */
 export function settleNotice(
   update: (mutate: (current: SliceRecord | undefined) => SliceRecord | undefined) => unknown,
   delivered: boolean,
+  claimedAt: number,
 ): void {
-  update((current) => (current?.terminal
-    ? { ...current, terminal: { ...current.terminal, claimedAt: undefined, ...(delivered ? { notified: true } : {}) } }
-    : current))
+  update((current) => {
+    if (!current?.terminal) return current
+    const terminal = { ...current.terminal, ...(delivered ? { notified: true } : {}) }
+    if (terminal.claimedAt === claimedAt) terminal.claimedAt = undefined
+    return { ...current, terminal }
+  })
 }

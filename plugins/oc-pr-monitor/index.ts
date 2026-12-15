@@ -618,7 +618,8 @@ export default Plugin.define({
         // instance of this plugin, or the slice tick (ADR 0021), sends none.
         // While another sender holds the claim, poll again: it may fail.
         const update = (mutate: (current: SliceRecord | undefined) => SliceRecord | undefined) => updateSlice<SliceRecord>(canonical, watch.slice, mutate)
-        const claim = claimNotice(update, "merged")
+        const claimedAt = Date.now()
+        const claim = claimNotice(update, "merged", claimedAt)
         if (claim === "busy") return
         if (claim === "sent") {
           await stop(watch)
@@ -628,7 +629,7 @@ export default Plugin.define({
           watch,
           `PR #${watch.pr} for slice #${watch.slice} is MERGED${watch.prURL ? `: ${watch.prURL}` : ""}. Run slice_finish for slice #${watch.slice} now — it stops the worker, tears down the sandbox, removes the worktree and branch, and deletes the worker session, and refuses to remove dirty or unpushed work. Report the result and close the epic if complete. The slice tick (ADR 0021) also tears merged slices down and starts newly unblocked slices into the free slot.`,
         )
-        settleNotice(update, delivery === "delivered")
+        settleNotice(update, delivery === "delivered", claimedAt)
         if (!isCurrent(watch)) return
         if (delivery === "delivered") await stop(watch)
         else await save(watch)

@@ -2,7 +2,7 @@
 name: code-reviewer
 description: Senior code reviewer that evaluates changes across five dimensions — correctness, readability, architecture, security, and performance. Use for thorough code review before merge.
 mode: subagent
-model: opencode-go/minimax-m3.1-flash
+model: opencode-go/muse-ember-1.1
 permissions:
   - action: edit
     resource: "*"

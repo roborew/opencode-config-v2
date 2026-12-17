@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import worktreePlugin from "../../plugins/oc-worktree/index"
-import { docPathProblem, docWorktreeDir, publishDocPR, symlinkProblem, type Run } from "../../plugins/oc-worktree/doc-pr"
+import { docPathProblem, docWorktreeDir, githubRepoOf, publishDocPR, symlinkProblem, type Run } from "../../plugins/oc-worktree/doc-pr"
 import { inMainCheckout, mainCheckoutViolation, tokenize } from "../../plugins/oc-worktree/main-guard"
 import { mainSyncNote, syncMainCheckout } from "../../plugins/oc-worktree/main-sync"
 
@@ -505,5 +505,34 @@ describe("review hardening", () => {
     expect(git(r.canonical, "rev-parse", "HEAD")).toBe(tip)
     expect(result.lines[0]).toContain(`detached HEAD whose commit ${tip} is on no branch`)
     expect(result.lines[0]).toContain(`git branch <name> ${tip}`)
+  })
+})
+
+describe("PR lookup is pinned to origin", () => {
+  it("reads owner/name from GitHub remote URLs", () => {
+    expect(githubRepoOf("https://github.com/RoborewDev/blocshed.git\n")).toBe("RoborewDev/blocshed")
+    expect(githubRepoOf("git@github.com:RoborewDev/blocshed.git")).toBe("RoborewDev/blocshed")
+    expect(githubRepoOf("ssh://git@github.com/RoborewDev/blocshed")).toBe("RoborewDev/blocshed")
+    expect(githubRepoOf("/tmp/origin.git")).toBeUndefined()
+  })
+
+  it("passes --repo <origin> to gh when origin is on GitHub", () => {
+    const r = repo()
+    // origin names GitHub; insteadOf below routes git's traffic to the local bare repo.
+    git(r.canonical, "remote", "set-url", "origin", "git@github.com:RoborewDev/blocshed.git")
+    git(r.canonical, "remote", "set-url", "--push", "origin", "https://github.com/RoborewDev/blocshed.git")
+    const calls: string[][] = []
+    const gh: Run = (_c, args) => {
+      calls.push(args)
+      return args[1] === "list" ? { code: 0, out: "[]" } : { code: 0, out: "https://github.com/RoborewDev/blocshed/pull/1\n" }
+    }
+    const local: Run = (cwd, args) =>
+      args[0] === "remote" ? run(cwd, args) : run(cwd, ["-c", `url.${r.origin}.insteadOf=https://github.com/RoborewDev/blocshed.git`, "-c", `url.${r.origin}.insteadOf=git@github.com:RoborewDev/blocshed.git`, ...args])
+    const result = publishDocPR(
+      { branch: "spec/x", message: "m", files: [{ path: "docs/spec/x.md", content: "x\n" }], title: "t", body: "b" },
+      { canonical: r.canonical, worktreeRoot: r.root, projectKey: "app", git: local, gh },
+    )
+    expect(result.ok, result.content).toBe(true)
+    for (const c of calls) expect(c.slice(2, 4)).toEqual(["--repo", "RoborewDev/blocshed"])
   })
 })

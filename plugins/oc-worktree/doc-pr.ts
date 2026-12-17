@@ -81,6 +81,12 @@ export function symlinkProblem(dir: string, path: string): string | undefined {
   return undefined
 }
 
+/** owner/name of a GitHub remote URL (https, ssh or scp form), or undefined. */
+export function githubRepoOf(url: string): string | undefined {
+  const m = url.trim().match(/github\.com[:/]+([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/)
+  return m ? `${m[1]}/${m[2]}` : undefined
+}
+
 /** A `rev-list --count` that must succeed: undefined when Git could not answer. */
 const countOf = (r: { code: number; out: string }): number | undefined => {
   const t = r.out.trim()
@@ -242,8 +248,12 @@ export function publishDocPR(input: DocPRInput, deps: DocPRDeps): DocPRResult {
     }
     const head = git(dir, ["rev-parse", "HEAD"]).out.trim()
 
-    // 5. One PR per branch: reuse the open one, otherwise open it.
-    const list = gh(canonical, ["pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "number,url,headRefOid,isCrossRepository", "--limit", "10"])
+    // 5. One PR per branch: reuse the open one, otherwise open it. Pin gh
+    //    to the repository the branch was pushed to (origin), so an upstream
+    //    remote or GH_REPO cannot pick another repository's PR.
+    const origin = githubRepoOf(git(canonical, ["remote", "get-url", "--push", "origin"]).out)
+    const repoArgs = origin ? ["--repo", origin] : []
+    const list = gh(canonical, ["pr", "list", ...repoArgs, "--head", branch, "--base", "main", "--state", "open", "--json", "number,url,headRefOid,isCrossRepository", "--limit", "10"])
     let prURL: string | undefined
     let prHead: string | undefined
     if (list.code === 0) {
@@ -263,7 +273,7 @@ export function publishDocPR(input: DocPRInput, deps: DocPRDeps): DocPRResult {
       }
       const bodyFile = join(scratch, "body.md")
       writeFileSync(bodyFile, input.body)
-      const create = gh(canonical, ["pr", "create", "--base", "main", "--head", branch, "--title", input.title, "--body-file", bodyFile])
+      const create = gh(canonical, ["pr", "create", ...repoArgs, "--base", "main", "--head", branch, "--title", input.title, "--body-file", bodyFile])
       if (create.code !== 0) return { ok: false, head, content: `pushed ${branch} @ ${head}, but gh pr create failed (${firstLine(create.out)}); call docpr_publish again to open it.${cleanup()}` }
       prURL = create.out.trim().split("\n").reverse().find((l) => /^https?:\/\//.test(l.trim()))?.trim() ?? create.out.trim()
       opened = true

@@ -156,6 +156,20 @@ export function casClaudeMemory(current: ClaudeMemory | undefined, observed: Cla
   return sameClaudeMemory(current, observed) ? next : current
 }
 
+/**
+ * One compare-and-set write of the monitor's Claude memory: `next`, keeping the
+ * record's handoffClearedAt unless `cleared` sets it. `written` is set only when
+ * the write held; when another writer (the tick) changed the memory since
+ * `observed`, the record keeps its memory and `written` is undefined, so the
+ * caller drops a decision made on the old reading.
+ */
+export function shareClaudeWrite(current: ClaudeMemory | undefined, observed: ClaudeMemory | undefined, next: ClaudeMemory, cleared?: number): { claude: ClaudeMemory | undefined; written?: ClaudeMemory } {
+  const keep = cleared ?? current?.handoffClearedAt
+  const full = { ...next, ...(keep !== undefined ? { handoffClearedAt: keep } : {}) }
+  const claude = casClaudeMemory(current, observed, full)
+  return claude === full ? { claude, written: full } : { claude }
+}
+
 /** Equal Claude memories, ignoring key order and unset fields. */
 export function sameClaudeMemory(a: ClaudeMemory | undefined, b: ClaudeMemory | undefined): boolean {
   const norm = (m: ClaudeMemory | undefined) =>

@@ -165,7 +165,37 @@ describe("what the owner reads", () => {
     expect(guide).toMatch(/<!--\s*decision-guide v1\s*-->/)
     const options = guide.split("\n").map((l) => /^- \*\*([A-Z])\.\s+(.+?)\*\*(\s+_\(recommended\)_)?\s*(?:—|-)\s*(.*)$/.exec(l.trim())).filter(Boolean)
     expect(options.map((m) => [m![1], m![2], Boolean(m![3])])).toEqual([["A", "Keep fixing", false], ["B", "Split the test out", true]])
-    expect(decisionGuide(90, requestFromBlock(blocked()))).toBeUndefined()
+  })
+
+  it("a question the tick opens itself always has options and a recommendation (blocshed #169)", () => {
+    for (const reason of ["The PR did not converge within 5 review rounds: each fix led to more feedback.", "needs a schema decision", ""]) {
+      const request = requestFromBlock(blocked({ blockedReason: reason }))
+      expect(request.question).not.toBe("How should this slice continue?")
+      expect(request.options!.length).toBeGreaterThanOrEqual(2)
+      expect(request.recommended).toBe(1)
+      expect(request.why).toBeTruthy()
+      expect(decisionGuide(90, request)).toMatch(/_\(recommended\)_/)
+    }
+  })
+
+  it("a round-cap question names the PR and summarises the newest Claude review", () => {
+    const review = {
+      kind: "review" as const, key: "k", createdAt: "2026-12-17T21:03:37Z", reviewSha: "efce52073cefbf28f19f777fe23fd563b9aa1ec2", verdict: "changes-needed" as const,
+      items: [
+        { id: "C1", severity: "required" as const, title: "No test shows a production 500 reaching PostHog" },
+        { id: "C2", severity: "recommended" as const, title: "Real job errors carry no user id" },
+        { id: "C3", severity: "human" as const, title: "Staging evidence after merge" },
+        { id: "C4", severity: "fyi" as const, title: "Noted" },
+      ],
+    }
+    const request = requestFromBlock(blocked({ blockedReason: "The PR did not converge within 5 review rounds: each fix led to more feedback." }), review)
+    expect(request.question).toContain("#12 hit the review-round limit")
+    expect(request.context).toContain("efce520")
+    expect(request.context).toContain("C1 (required): No test shows a production 500 reaching PostHog")
+    expect(request.context).toContain("C3 (for the owner)")
+    expect(request.context).toContain("C3 is a question for you")
+    expect(request.context).not.toContain("C4")
+    expect(request.options!.map((o) => o.label)).toEqual(["Carry on", "Stop and re-plan"])
   })
 
   it("puts the question, background, recommendation and PR in the issue", () => {

@@ -26,7 +26,8 @@ recorder already records an answer on one and closes it.
 2. `slice_ask_owner` opens a `question` issue for a BLOCKED slice: context, 2 to
    4 options with consequences, and a recommendation. It refuses thin context.
 3. If a slice has been BLOCKED for 30 minutes with nobody asking, the slice tick
-   opens the issue from the recorded reason. `infra` blocks are left out: they
+   opens the issue from the recorded reason, with standard options and the
+   newest Claude review (ADR 0035). `infra` blocks are left out: they
    clear on their own.
 4. While a decision is open the PR carries `claude:no-automerge`, so the merge
    gate leaves it alone. The label comes off only if the tick put it on.

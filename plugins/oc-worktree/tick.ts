@@ -647,12 +647,14 @@ async function dispatch(
   // Count the round once per key, across sessions and restarts. A new Claude
   // review (a first review, or the owner's claude:rereview) starts its own
   // budget, and merging main to clear a conflict is not a review round.
+  // CI that never started (an outage) is not a round either (ADR 0035).
   let rounds = record.rounds ?? 0
   const newReview = kind === "claude" && !key.endsWith(" correction")
+  const free = kind === "conflict" || (kind === "feedback" && !(record.roundKeys ?? []).includes(key) && outageOnly(pr, deps))
   deps.update(record.issue, (r) => {
     if (!r) return r
     if (!(r.roundKeys ?? []).includes(key)) {
-      r.rounds = newReview ? 1 : kind === "conflict" ? r.rounds ?? 0 : (r.rounds ?? 0) + 1
+      r.rounds = newReview ? 1 : free ? r.rounds ?? 0 : (r.rounds ?? 0) + 1
       r.roundKeys = keep(r.roundKeys, key)
     }
     rounds = r.rounds ?? 0
@@ -767,6 +769,59 @@ export function failedOnlyNotStarted(run: WorkflowRun, jobs: WorkflowJob[]): boo
 
 /** Runs read per pass, so a busy repo costs a bounded number of API calls. */
 const INFRA_RUNS = 5
+
+/** `gh api …/actions/runs` output as runs, newest first; "error" when it cannot be read. */
+export function parseWorkflowRuns(out: string): WorkflowRun[] | "error" {
+  try {
+    return ((JSON.parse(out || "{}").workflow_runs ?? []) as any[])
+      .map((r) => ({ id: Number(r.id), createdAt: Date.parse(r.created_at) || 0, status: String(r.status ?? ""), conclusion: r.conclusion ?? null }))
+      .sort((a, b) => b.createdAt - a.createdAt)
+  } catch {
+    return "error"
+  }
+}
+
+/** `gh api …/actions/runs/<id>/jobs` output as jobs; "error" when it cannot be read or is partial. */
+export function parseRunJobs(out: string): WorkflowJob[] | "error" {
+  try {
+    const page = JSON.parse(out || "{}")
+    const jobs = (page.jobs ?? []) as any[]
+    // A partial list could hide a job that never started: unknown, not started.
+    if (Number(page.total_count ?? jobs.length) > jobs.length) return "error"
+    return jobs.map((j) => ({
+      status: String(j.status ?? ""),
+      conclusion: j.conclusion ?? null,
+      startedAt: Date.parse(j.started_at) || 0,
+      runner: Boolean(j.runner_id) || Boolean(j.runner_name),
+      steps: Array.isArray(j.steps) ? j.steps.length : 0,
+    }))
+  } catch {
+    return "error"
+  }
+}
+
+/**
+ * Feedback that is only a CI outage: no open review threads, and every failed
+ * workflow run on the head failed because its jobs never started (no runner,
+ * billing, spending limit). That is not a review round, so it must not use up
+ * the slice's round budget (blocshed #152, 15 Dec 2026: runner outage rounds
+ * pushed it to the cap). Anything unreadable counts as a real round.
+ */
+export function outageOnly(
+  pr: Pick<PRView, "head" | "threads">,
+  read: { workflowRuns?: TickDeps["workflowRuns"]; runJobs?: TickDeps["runJobs"] },
+): boolean {
+  if (!pr.head || !read.workflowRuns || !read.runJobs) return false
+  if (pr.threads.some((t) => !t.resolved)) return false
+  const runs = read.workflowRuns({ head: pr.head })
+  if (runs === "error") return false
+  const failedRuns = runs.slice(0, INFRA_RUNS).filter((r) => r.status.toLowerCase() === "completed" && !["success", "skipped", "neutral"].includes(String(r.conclusion ?? "").toLowerCase()))
+  if (!failedRuns.length) return false
+  return failedRuns.every((run) => {
+    const jobs = read.runJobs!(run.id)
+    return jobs !== "error" && failedOnlyNotStarted(run, jobs)
+  })
+}
 
 /**
  * A slice blocked on infrastructure (CI that never started) resumes once CI

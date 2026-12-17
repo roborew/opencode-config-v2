@@ -1,0 +1,35 @@
+# 0035 — Questions the tick opens are complete, and CI outages are not review rounds
+
+Status: proposed (2026-12-17). Amends [0030](0030-owner-decisions-go-to-the-board.md).
+
+## Context
+
+Blocshed #169 reached the owner's board as "Decision needed on #152: How should
+this slice continue?" with no options and no recommendation. Slice #152 had hit
+the 5-round review cap and nobody called `slice_ask_owner`, so after the grace
+period the tick opened the question from the bare block, and `slice_ask_owner`'s
+checks never ran.
+
+Most of those five rounds were CI jobs that never started (the runner outage on
+15 Dec), not review churn. The tick and the PR monitor counted each one.
+
+## Decision
+
+1. A question the tick opens itself is built from the block and the PR's newest
+   Claude review. It always has two options and a recommendation, so the board
+   shows a guide:
+   - a round-cap block asks "carry on with the open items, or re-plan?", with
+     the review's required, recommended and owner items listed in the context;
+   - any other block offers "carry on as the worker proposes" or "stop and
+     re-plan", with the worker's note in the context.
+2. CI feedback where every failed run on the head failed only because its jobs
+   never started (no runner, billing, spending limit), with no open review
+   threads, still wakes the worker but is not counted as a review round, in the
+   tick and in the PR monitor. Anything that can't be read counts as a round.
+
+## Consequences
+
+- The owner can answer every decision from the board without opening the PR.
+- An outage no longer pushes a slice to the round cap. A transient failure in a
+  job that did start (for example the board-sync GraphQL error on 17 Dec) still
+  counts.

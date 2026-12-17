@@ -22,7 +22,7 @@ import { casClaudeMemory, claimNotice, isClaimed, settleNotice, issueStatus, ove
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { STATUS_ONLY } from "../oc-worktree/owner-decision"
-import { feedbackKey } from "../oc-worktree/tick"
+import { feedbackKey, outageOnly, parseRunJobs, parseWorkflowRuns } from "../oc-worktree/tick"
 import { readSlice, tryTickLock, updateSlice } from "../shared/slice-store"
 
 /**
@@ -894,7 +894,18 @@ export default Plugin.define({
         await save(watch)
         return
       }
-      if (!retrying) {
+      // CI that never started (an outage) is woken on but is not a round (ADR 0035).
+      const outage = !retrying && diff.newUnresolvedThreads.length === 0 && outageOnly(snapshot, {
+        workflowRuns: (query) => {
+          const res = gh(`api 'repos/{owner}/{repo}/actions/runs?${"head" in query ? `head_sha=${query.head}&` : ""}per_page=10'`, watch.repoDir)
+          return res.code !== 0 ? "error" : parseWorkflowRuns(res.out)
+        },
+        runJobs: (runID) => {
+          const res = gh(`api 'repos/{owner}/{repo}/actions/runs/${runID}/jobs?filter=latest&per_page=100'`, watch.repoDir)
+          return res.code !== 0 ? "error" : parseRunJobs(res.out)
+        },
+      })
+      if (!retrying && !outage) {
         watch.round += 1
         // Rounds are counted in the slice record too, shared with the slice tick.
         if (key) {

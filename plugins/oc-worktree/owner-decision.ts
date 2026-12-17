@@ -14,6 +14,7 @@
 import type { SliceRecord } from "./lib"
 import type { TickDeps, TickReport } from "./tick"
 import type { PRView } from "../shared/pr-fetch"
+import { currentClaudeRound, parseClaudeComment, rereviewTime, type ClaudeComment, type ClaudeReview } from "../oc-pr-monitor/lib"
 
 export const QUESTION_LABEL = "question"
 /** The merge gate skips a PR with this label, so a held PR cannot merge under a pending decision. */
@@ -56,11 +57,64 @@ export function validateRequest(request: DecisionRequest): string | undefined {
   return undefined
 }
 
-/** The request for a block nobody escalated: built from what the block recorded. */
-export function requestFromBlock(record: SliceRecord): DecisionRequest {
+/** What the newest Claude review on the PR still asks for, in one line per item (fyi left out). */
+export function reviewSummary(review: ClaudeReview | undefined): string | undefined {
+  if (!review) return undefined
+  const items = review.items.filter((i) => i.severity !== "fyi")
+  if (!items.length) return `Claude's latest review (${review.reviewSha.slice(0, 7)}) found nothing to fix.`
+  const shown = items.slice(0, 8).map((i) => `${i.id} (${i.severity === "human" ? "for the owner" : i.severity}): ${oneLine(i.title)}`)
+  const more = items.length > shown.length ? `; and ${items.length - shown.length} more` : ""
+  return `Claude's latest review (${review.reviewSha.slice(0, 7)}) asks for: ${shown.join("; ")}${more}.`
+}
+
+const ROUND_CAP = /did not converge within \d+ review rounds/i
+
+/**
+ * The request for a block nobody escalated (the tick asks after the grace
+ * period), built from what the block recorded and the PR's newest Claude
+ * review. It always carries options and a recommendation, so the owner never
+ * gets a bare "How should this slice continue?" (blocshed #169, 17 Dec 2026).
+ */
+export function requestFromBlock(record: SliceRecord, review?: ClaudeReview): DecisionRequest {
+  const reason = oneLine(record.blockedReason ?? "")
+  const pr = record.prURL ? `PR ${record.prURL.replace(/^.*\/pull\//, "#")}` : "the slice"
+  const summary = reviewSummary(review)
+  const forOwner = (review?.items ?? []).filter((i) => i.severity === "human").map((i) => i.id)
+  const stopped = `Slice #${record.issue} (${oneLine(record.title)}) was stopped automatically`
+  const replan: DecisionOption = {
+    label: "Stop and re-plan",
+    consequence: `The slice is abandoned, its PR is closed, and #${record.issue} goes back to the backlog to be re-sized or re-specified.`,
+  }
+  if (ROUND_CAP.test(reason)) {
+    return {
+      context: [
+        `${stopped}: ${pr} used up its review rounds. Each round is one batch of CI, review-thread or Claude feedback sent to the worker.`,
+        summary ?? "There is no Claude review on the PR yet.",
+        forOwner.length ? `${forOwner.join(", ")} ${forOwner.length === 1 ? "is a question" : "are questions"} for you; answer ${forOwner.length === 1 ? "it" : "them"} with your decision.` : "",
+      ].filter(Boolean).join(" "),
+      question: `${pr === "the slice" ? `Slice #${record.issue}` : pr} hit the review-round limit. Carry on with the open items, or re-plan slice #${record.issue}?`,
+      options: [
+        { label: "Carry on", consequence: `The round count resets and the worker fixes the open items in the same PR; it then goes through Claude review and the merge gate as usual.` },
+        replan,
+      ],
+      recommended: 1,
+      why: "the remaining items are fixes within the slice, and starting over would throw away work that already passed earlier rounds",
+    }
+  }
+  const asked = oneLine(record.blockedQuestion ?? "")
   return {
-    context: record.blockedReason?.trim() || "The slice was marked BLOCKED without a recorded reason; the latest comments on the slice issue and its PR say what happened.",
-    question: record.blockedQuestion?.trim() || "How should this slice continue?",
+    context: [
+      `${stopped} and has been waiting for an answer for more than ${OWNER_GRACE_MS / 60_000} minutes.`,
+      reason ? `The worker's note: ${reason}` : "The block recorded no reason; the latest comments on the slice issue and its PR say what happened.",
+      summary ?? "",
+    ].filter(Boolean).join(" "),
+    question: asked || `Slice #${record.issue} is blocked${reason ? `: ${clip(reason, 90)}` : ""}. How should it continue?`,
+    options: [
+      { label: "Carry on as the worker proposes", consequence: "The worker gets this answer and continues on the same branch and PR, doing what its note above proposes." },
+      replan,
+    ],
+    recommended: 1,
+    why: "the worker has the context of the block and the slice keeps its work so far; re-planning is for when the note shows the slice itself is wrong",
   }
 }
 
@@ -194,7 +248,8 @@ async function reconcile(deps: TickDeps, api: DecisionApi, record: SliceRecord, 
   }
   if (!asking) return
   if (deps.now() - (record.blockedAt ?? 0) < OWNER_GRACE_MS) return
-  const opened = api.open(record, requestFromBlock(record))
+  const pr = view && view !== "error" ? view : undefined
+  const opened = api.open(record, requestFromBlock(record, pr ? newestReview(pr, deps.reviewConfig?.(record)?.claude?.authors ?? []) : undefined))
   report.lines.push(opened ? `#${record.issue}: asked the owner on #${opened}` : `#${record.issue}: the decision issue could not be opened; retried next tick`)
 }
 
@@ -204,4 +259,10 @@ export type DecisionApi = {
   read(number: number): { open: boolean; comments: DecisionComment[] } | "error"
   /** close an unanswered question with a comment; true when closed, or already closed */
   close(number: number, why: string): boolean
+}
+
+/** The newest Claude review on a PR (since any claude:rereview), when it can be read. */
+export function newestReview(pr: PRView, authors: string[]): ClaudeReview | undefined {
+  const parsed = (pr.comments ?? []).map((c) => parseClaudeComment(c, authors, pr.number)).filter((c): c is ClaudeComment => c !== undefined)
+  return currentClaudeRound(parsed, rereviewTime(pr)).review
 }

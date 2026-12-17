@@ -1020,6 +1020,23 @@ describe("infrastructure blockers clear once CI runs again (blocshed #149, #152)
     return { ...h, ci, tick: () => runTick(deps()) }
   }
 
+  it("CI jobs that never started do not use up a review round (blocshed #152)", async () => {
+    const h = infraHarness(slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] }))
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }] }))
+    await h.tick()
+    expect(h.world.blocked).toEqual([])
+    expect(h.record()!.rounds).toBe(5)
+    expect(h.to("worker-73")).toHaveLength(1)
+  })
+
+  it("a real CI failure still counts as a round", async () => {
+    const h = infraHarness(slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] }))
+    h.ci.jobs.set(1, [notStarted, started(T0 - 5 * MINUTE, "failure")])
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }] }))
+    await h.tick()
+    expect(h.world.blocked[0]!.reason).toContain("5 review rounds")
+  })
+
   it("resumes an infra-blocked slice once a run on its PR head has started jobs", async () => {
     const h = infraHarness(infra())
     h.ci.jobs.set(1, [started(T0 - 5 * MINUTE)]) // the failed jobs were re-run after the runner came back

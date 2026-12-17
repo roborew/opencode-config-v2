@@ -3,6 +3,7 @@ import {
   claudeGate,
   currentClaudeRound,
   isReady,
+  lateClaudeComment,
   parseClaudeComment,
   rereviewTime,
   signedOffSha,
@@ -230,6 +231,15 @@ export function mergeGateDecision(pr: PRView, config: ReviewConfig): { decision:
  * with no hand-off on record is the owner's own hold and is never stale.
  */
 function staleHandoff(pr: PRView, config: ReviewConfig, memory: ClaudeMemory = {}): boolean {
+  // A timeout hand-off that a late Claude review or verification replaced
+  // (ADR 0034): the label put on before the late comment was the timeout's.
+  // One the owner adds afterwards is his hold again.
+  const parsed = claudeComments(pr, config)
+  if (lateClaudeComment(parsed, memory, rereviewTime(pr))) return true
+  if (memory.handoffClearedAt !== undefined) {
+    const labelledAt = Math.max(0, ...(pr.labelEvents ?? []).filter((e) => e.name === PIPELINE.needsHuman).map((e) => Date.parse(e.createdAt) || 0))
+    if (labelledAt <= memory.handoffClearedAt) return true
+  }
   if (!pr.head) return false
   const handoffs: { sha: string; at: number }[] = []
   const decided = mergeGateDecision(pr, config)

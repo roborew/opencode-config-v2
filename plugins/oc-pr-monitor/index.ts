@@ -299,10 +299,13 @@ export default Plugin.define({
     }
 
     /** Write this watch's Claude memory to the slice record the tick reads. */
-    const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"]) =>
+    // handoffClearedAt is the tick's (pipeline staleHandoff): carried over, or
+    // set here when a late Claude comment reopens a timed-out stage.
+    const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"], handoffClearedAt?: number) =>
       updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
         if (!current) return current
-        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, closedHead: watch.claudeClosedHead, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
+        const cleared = handoffClearedAt ?? current.claude?.handoffClearedAt
+        const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, closedHead: watch.claudeClosedHead, note: watch.claudeNote, wokenFor: watch.claudeWokenFor, ...(cleared !== undefined ? { handoffClearedAt: cleared } : {}) }
         return { ...current, claude: casClaudeMemory(current.claude, observed, next) }
       })
 
@@ -718,7 +721,7 @@ export default Plugin.define({
         })
         if (claude.reopened) {
           watch.claudeClosedAt = watch.claudeClosedHead = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
-          shareClaude(watch, sharedClaude)
+          shareClaude(watch, sharedClaude, claude.late ? now : undefined)
         }
       }
       watch.gateStatus = reviewers.waiting.length

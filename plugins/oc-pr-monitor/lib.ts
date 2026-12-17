@@ -434,9 +434,27 @@ export type ClaudeMemory = {
   note?: string
   /** key of the last wake sent to the worker */
   wokenFor?: string
+  /** when a late Claude review or verification replaced a timeout hand-off: a claude:needs-human put on before this is that hand-off's, not the owner's hold */
+  handoffClearedAt?: number
 }
 
-export type ClaudeDecision = { reopened?: boolean } & (
+/** A close that was a timeout (no Claude comment arrived in time), not a Claude-backed READY. */
+export const isTimeoutClose = (memory: ClaudeMemory): boolean =>
+  memory.closedAt !== undefined && /not received within/.test(memory.note ?? "")
+
+/**
+ * A Claude review or verification posted after a timeout handed the PR to the
+ * owner. The timeout only stood in for the missing comment, so once it
+ * arrives the stage reopens and the comment is acted on (blocshed #161,
+ * 17 Dec 2026: the review came after the 3 h timeout and was ignored, and the
+ * PR kept going back to the owner).
+ */
+export function lateClaudeComment(parsed: ClaudeComment[], memory: ClaudeMemory, since = 0): boolean {
+  if (!isTimeoutClose(memory)) return false
+  return parsed.some((c) => (c.kind === "review" || c.kind === "verify") && time(c.createdAt) > memory.closedAt! && time(c.createdAt) >= since)
+}
+
+export type ClaudeDecision = { reopened?: boolean; /** reopened by a Claude comment that came after a timeout */ late?: boolean } & (
   | { action: "ready"; note?: string }
   | { action: "wait"; phase: ClaudePhase }
   | { action: "wake"; review: ClaudeReview; key: string; problems?: string[] }
@@ -456,10 +474,11 @@ export function claudeGate(input: {
   const labels = snapshot.labels ?? []
   const head = snapshot.head
   const rereviewAt = rereviewTime(snapshot)
-  const reopened = memory.closedAt !== undefined && rereviewAt > memory.closedAt
   const parsed = (snapshot.comments ?? [])
     .map((c) => parseClaudeComment(c, reviewer.authors, pr))
     .filter((c): c is ClaudeComment => c !== undefined)
+  const late = lateClaudeComment(parsed, memory, rereviewAt)
+  const reopened = memory.closedAt !== undefined && (rereviewAt > memory.closedAt || late)
   const newest = <T extends ClaudeComment["kind"]>(kind: T, match: (c: Extract<ClaudeComment, { kind: T }>) => boolean) =>
     parsed
       .filter((c): c is Extract<ClaudeComment, { kind: T }> => c.kind === kind)
@@ -476,7 +495,7 @@ export function claudeGate(input: {
   // sign-off the result is read again, so its note is never a stale one.
   const heldHere = !head || (memory.closedHead !== undefined ? sameSha(memory.closedHead, head) : covered === undefined)
   if (memory.closedAt !== undefined && !reopened && heldHere) return { action: "ready", ...(memory.note ? { note: memory.note } : {}) }
-  const state = reopened ? { reopened } : {}
+  const state = reopened ? { reopened, ...(late ? { late } : {}) } : {}
   if (labels.includes("claude:skip")) return { ...state, action: "ready" }
   for (const c of parsed) if (c.kind === "invalid") log?.(`ignoring an invalid Claude comment — ${c.reason}`)
 

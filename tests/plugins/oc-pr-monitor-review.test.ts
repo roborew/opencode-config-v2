@@ -9,6 +9,7 @@ import {
   readyComment,
   threadGate,
   limitMinutes,
+  type ClaudeDecision,
   type ClaudeReview,
   type PRComment,
   type PRSnapshot,
@@ -406,11 +407,32 @@ describe("Claude gate table", () => {
   })
 
   it("stays closed after a Claude-backed READY until claude:rereview is added", () => {
-    const memory = { closedAt: T0 + 4 * HOUR, note: "Claude review not received within 3 h" }
-    const late = snap({ comments: [reviewComment(5)] })
-    expect(gate(late, 6, memory)).toEqual({ action: "ready", note: memory.note })
-    const rereview = { ...late, labels: ["claude:rereview"], labelEvents: [{ name: "claude:rereview", createdAt: at(6) }] }
+    const memory = { closedAt: T0 + 4 * HOUR, note: "Claude verification: all verified" }
+    const done = snap({ comments: [reviewComment(1), responseComment(2), verifyComment(3)] })
+    expect(gate(done, 6, memory)).toEqual({ action: "ready", note: memory.note })
+    const rereview = { ...done, labels: ["claude:rereview"], labelEvents: [{ name: "claude:rereview", createdAt: at(6) }] }
     expect(gate(rereview, 6.1, memory)).toMatchObject({ action: "wait", reopened: true })
+  })
+
+  it("a review that arrives after the timeout reopens the stage and wakes the worker (blocshed #161)", () => {
+    const memory = { closedAt: T0 + 4 * HOUR, closedHead: HEAD, note: "Claude review not received within 3 h" }
+    expect(gate(snap(), 5, memory)).toEqual({ action: "ready", note: memory.note })
+    const late = snap({ comments: [reviewComment(5)] })
+    expect(gate(late, 6, memory)).toMatchObject({ action: "wake", reopened: true, late: true })
+    // Once woken (the tick cleared the close), it holds for the worker's answer.
+    const woken = gate(late, 6, memory) as Extract<ClaudeDecision, { action: "wake" }>
+    expect(gate(late, 6.2, { wokenFor: woken.key, handoffClearedAt: T0 + 6 * HOUR })).toEqual({ action: "hold" })
+  })
+
+  it("a verification that arrives after its timeout is read, not the timeout note", () => {
+    const memory = { closedAt: T0 + 6 * HOUR, closedHead: HEAD, note: "Claude verification not received within 3 h" }
+    const late = snap({ comments: [reviewComment(1), responseComment(2), verifyComment(7, "open-items", ["not-addressed"])] })
+    expect(gate(late, 7.5, memory)).toMatchObject({ action: "ready", reopened: true, late: true, note: "Claude verification: 1 items open, see comment" })
+  })
+
+  it("a review older than the timeout does not reopen it", () => {
+    const memory = { closedAt: T0 + 4 * HOUR, closedHead: HEAD, note: "Claude review not received within 3 h" }
+    expect(gate(snap({ comments: [reviewComment(3)] }), 6, memory)).toEqual({ action: "ready", note: memory.note })
   })
 
   it("ignores a response or verify that predates the current review", () => {

@@ -419,6 +419,23 @@ describe("CodeRabbit review of PR 31: hand-offs and timeouts", () => {
     const pr = view(HEAD, comments, { labels: ["claude:needs-human"], checks: [{ name: "ci-ok", state: "pending" }] })
     expect(planPipeline(pr, config, now)).toMatchObject({ stage: "ci", add: ["status:in-review"], remove: [] })
   })
+  it("a review that lands after the timeout takes the hand-off's claude:needs-human off and goes to opencode (blocshed #161)", () => {
+    const memory = { closedAt: T0 + 4 * HOUR, closedHead: REVIEWED, note: "Claude review not received within 3 h" }
+    const handedOver = { labels: ["claude:needs-human"], labelEvents: [{ name: "claude:needs-human", createdAt: at(4) }] }
+    expect(planPipeline(view(REVIEWED, [], handedOver), config, now, memory)).toMatchObject({ stage: "owner" })
+    const late = view(REVIEWED, [review(5)], handedOver)
+    expect(planPipeline(late, config, now, memory)).toMatchObject({ stage: "changes", add: ["status:changes-requested"], remove: ["claude:needs-human"] })
+    // After the tick reopened the stage, its memory only says when: a label
+    // the timeout put on before then (or re-added while the review was ignored) comes off.
+    const reopened = { handoffClearedAt: T0 + 6 * HOUR }
+    const readded = view(REVIEWED, [review(5)], { labels: ["claude:needs-human"], labelEvents: [{ name: "claude:needs-human", createdAt: at(5.5) }] })
+    expect(planPipeline(readded, config, now, reopened)).toMatchObject({ stage: "changes", remove: ["claude:needs-human"] })
+    // One the owner adds afterwards is his hold.
+    const ownerHold = view(REVIEWED, [review(5)], { labels: ["claude:needs-human"], labelEvents: [{ name: "claude:needs-human", createdAt: at(7) }] })
+    const kept = planPipeline(ownerHold, config, now, reopened)
+    expect(kept).toMatchObject({ stage: "changes" })
+    expect(kept.remove).not.toContain("claude:needs-human")
+  })
   it("a timeout hand-off is cleared by new commits, from the slice's memory", () => {
     const memory = { closedAt: T0 + 4 * HOUR, closedHead: REVIEWED, note: "Claude review not received within 3 h" }
     const pr = view(HEAD, [], { labels: ["claude:needs-human"] })

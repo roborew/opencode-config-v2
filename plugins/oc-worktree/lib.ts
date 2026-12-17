@@ -216,7 +216,7 @@ export type SliceRecord = {
   /** follow-up work the tick dispatched, by key: claimed first, then confirmed sent */
   followUps?: FollowUp[]
   /** the tick's memory of the Claude stage (the monitor keeps its own) */
-  claude?: { since?: number; phase?: "review" | "verify"; closedAt?: number; closedHead?: string; note?: string; wokenFor?: string }
+  claude?: { since?: number; phase?: "review" | "verify"; closedAt?: number; closedHead?: string; note?: string; wokenFor?: string; handoffClearedAt?: number }
   /** overlay labels the tick applied, so it only removes labels it knows exist */
   overlays?: string[]
   /** sessions the tick created for this slice when the worker was gone */

@@ -252,6 +252,24 @@ describe("reconciler: the Claude stage", () => {
     expect(h.world.comments.find((c) => c.body.startsWith("READY"))!.body).toContain("Claude review not received within 3 h")
   })
 
+  it("acts on a Claude review that lands after the timeout (blocshed #161)", async () => {
+    const h = harness()
+    await h.tick()
+    h.world.now += 3 * HOUR + MINUTE
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    h.world.now += HOUR
+    h.world.prs.set(73, prView({ comments: [review(h.world.now - MINUTE)], labels: ["claude:needs-human"] }))
+    await h.tick()
+    expect(h.to("worker-73").some((p) => p.text.includes("C1"))).toBe(true)
+    expect(h.record()!.claude?.handoffClearedAt).toBe(h.world.now)
+    expect(h.record()!.claude?.closedAt).toBeUndefined()
+    // It is sent once, not on every tick.
+    const sent = h.to("worker-73").length
+    await h.tick()
+    expect(h.to("worker-73").length).toBe(sent)
+  })
+
   it("starts a new session on the same worktree when the worker session is gone", async () => {
     const h = harness()
     h.world.sessions.delete("worker-73")

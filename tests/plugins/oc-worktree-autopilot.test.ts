@@ -72,7 +72,8 @@ describe("/autopilot on and off", () => {
     writeSlice(canonical, { issue: 5, title: "x", labels: [], branch: "slice/5-x", directory: "/nowhere", state: "building", createdAt: 1 } as any)
     const result = await tick("run")
     expect(result.content).toMatch(/^off \(never turned on in this project\): no slice work done/)
-    const commands = mocks.execSync.mock.calls.map((c) => String(c[0]))
+    // The main-checkout check runs on every tick; with no readable branch it stops at its first read.
+    const commands = mocks.execSync.mock.calls.map((c) => String(c[0])).filter((c) => c !== "git 'rev-parse' '--abbrev-ref' 'HEAD'")
     expect(commands.every((c) => /^gh repo view /.test(c))).toBe(true)
   })
 

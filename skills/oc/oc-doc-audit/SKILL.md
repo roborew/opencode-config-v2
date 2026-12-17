@@ -67,9 +67,12 @@ header (PRD: `none — maintenance under ADR 0026`) and these sections:
 6. **Modules** table: one row per group of document changes. These become
    the epics and slices of the migration.
 
-Add `-2`, `-3` to the date when a spec from the same day exists. Commit it on `spec/doc-audit-<YYYY-MM-DD>[-n]`, open the doc PR, and request
-the spec approval exactly as `oc-plan-gateway` describes. Never apply a
-change before the read-back.
+Add `-2`, `-3` to the date when a spec from the same day exists. Publish it
+with `docpr_publish` on `spec/doc-audit-<YYYY-MM-DD>[-n]` (its own worktree off
+a fresh `origin/main`, removed once the PR is open; the main checkout stays on
+`main`), and request the spec approval exactly as `oc-plan-gateway` describes.
+Never apply a change before the read-back. Keep inventory notes and any diffs
+in a temp directory outside the repo (`mktemp -d`), never in the working tree.
 
 ## 3. After approval
 
@@ -80,6 +83,8 @@ change before the read-back.
 
 ## Rules
 
+- Never switch, branch or commit in the main checkout; `docpr_publish` is the
+  only way the audit reaches GitHub.
 - Read-only until the `SPEC-APPROVED` read-back. No label, title or file
   changes before it.
 - Never rewrite closed issues, merged PRs or shipped ADRs; link to them.

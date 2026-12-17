@@ -47,6 +47,9 @@ import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
 import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
+import { publishDocPR, type DocPRInput } from "./doc-pr"
+import { guardMessage, inMainCheckout, mainCheckoutViolation } from "./main-guard"
+import { mainSyncNote, syncMainCheckout } from "./main-sync"
 import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
 
 /**
@@ -71,6 +74,9 @@ const sh = (cmd: string, cwd: string, timeoutMs = 60_000): { code: number; out: 
 
 const gitIn = (cwd: string, args: string) => sh(`git ${args}`, cwd, 30_000)
 const shellQuote = (value: string) => "'" + value.replace(/'/g, `'"'"'`) + "'"
+/** git with an argument vector, each argument shell-quoted. */
+const gitArgv = (cwd: string, args: string[], timeoutMs = 30_000) => sh(`git ${args.map(shellQuote).join(" ")}`, cwd, timeoutMs)
+const ghArgv = (cwd: string, args: string[]) => sh(`gh ${args.map(shellQuote).join(" ")}`, cwd, 60_000)
 const positive = (value: unknown, fallback: number) => {
   const n = Number(value)
   return Number.isFinite(n) && n > 0 ? n : fallback
@@ -123,6 +129,63 @@ export default Plugin.define({
     }
 
     const gh = (repoDir: string, args: string) => sh(`gh ${args}`, repoDir, 60_000)
+
+    // ---- the main checkout stays on an up-to-date main ----
+    const isMainCheckout = (dir: string) => inMainCheckout(dir, canonical, worktreeRoot)
+
+    /** Report on the main checkout and fix what is safe (switch back, fast-forward). */
+    let lastMainSync = 0
+    const syncMain = (): string => {
+      if (!existsSync(join(canonical, ".git"))) return ""
+      try {
+        lastMainSync = Date.now()
+        return mainSyncNote(syncMainCheckout((args) => gitArgv(canonical, args, args[0] === "fetch" ? 20_000 : 30_000)))
+      } catch (error: any) {
+        return `[oc-worktree] main checkout: the check failed (${error?.message ?? error})`
+      }
+    }
+
+    // Guard: no branch switch, branch creation, commit or file write in the
+    // main checkout from any shell tool call. Rejecting execute.before fails
+    // that one call with the message below.
+    try {
+      await (ctx as any).tool?.hook?.("execute.before", async (event: any) => {
+        const input = event?.input
+        const command = input && typeof input === "object" ? (input as any).command : undefined
+        if (typeof command !== "string" || !/(^|_)(bash|shell)$/i.test(String(event?.tool ?? ""))) return
+        const given = (input as any).workdir ?? (input as any).cwd ?? (input as any).directory
+        const base = await sessionDir(event.sessionID)
+        const cwd = typeof given === "string" && given ? (given.startsWith("/") ? given : join(base, given)) : base
+        const problem = mainCheckoutViolation(command, { cwd, canonical, worktreeRoot })
+        if (problem) {
+          console.log(`[oc-worktree] guard refused in ${cwd}: ${problem}`)
+          throw new Error(guardMessage(problem, canonical))
+        }
+      })
+    } catch (error: any) {
+      console.error(`[oc-worktree] could not register the main-checkout guard: ${error?.message ?? error}`)
+    }
+
+    // Session start: the first prompt of each session in the main checkout
+    // checks it (and fast-forwards when clean); findings are appended to that prompt.
+    const checkedSessions = new Set<string>()
+    try {
+      await (ctx as any).session?.hook?.("prompt", async (event: any) => {
+        try {
+          const id = String(event?.sessionID ?? "")
+          if (!id || checkedSessions.has(id)) return
+          checkedSessions.add(id)
+          if (!isMainCheckout(await sessionDir(id)) || Date.now() - lastMainSync < 60_000) return
+          const note = syncMain()
+          if (note && event.prompt && typeof event.prompt.text === "string") event.prompt.text = `${event.prompt.text}\n\n${note}`
+          if (note) console.log(`[oc-worktree] ${note}`)
+        } catch (error: any) {
+          console.error(`[oc-worktree] session-start main check failed: ${error?.message ?? error}`)
+        }
+      })
+    } catch (error: any) {
+      console.error(`[oc-worktree] could not register the session-start main check: ${error?.message ?? error}`)
+    }
 
     const claimSync = (issue: number): string | undefined => {
       const token = randomUUID()
@@ -2081,11 +2144,73 @@ export default Plugin.define({
       }
     }
 
+    // ---- doc PRs from their own worktree (docpr_publish) ----
+    await ctx.tool.transform((editor: any) => {
+      editor.namespace({ name: "docpr", description: "Planning-document PRs, written in their own worktree so the main checkout stays on main" })
+      const fileItem = {
+        type: "object",
+        properties: { path: { type: "string" }, content: { type: "string" } },
+        required: ["path", "content"],
+        additionalProperties: false,
+      }
+      const replaceItem = {
+        type: "object",
+        properties: { path: { type: "string" }, old: { type: "string" }, new: { type: "string" } },
+        required: ["path", "old", "new"],
+        additionalProperties: false,
+      }
+      editor.add({
+        name: "publish",
+        description:
+          "Commit planning documents (docs/prd, docs/spec, docs/roadmap, docs/decisions) on a doc branch and open or update its PR, without touching the main checkout. " +
+          "Creates a worktree under the slice worktree root from a fresh origin/main (or from origin/<branch> when the PR branch exists), writes `files` (whole content), applies `replace` (each `old` must occur exactly once) and `remove`, commits with `message`, pushes, opens the PR with `title`/`body` when the branch has none, then removes the worktree and the local branch. " +
+          "Returns the PR URL and the full head SHA for the SPEC-APPROVAL-REQUEST line. Call it again on the same branch to revise an open doc PR.",
+        input: {
+          type: "object",
+          properties: {
+            branch: { type: "string", description: "spec/<slug>, spec/doc-audit-<date>, spec/roadmap-<item-id>; docs/, audit/ or backup/ prefixes also work" },
+            message: { type: "string", description: "commit message" },
+            files: { type: "array", items: fileItem, description: "files to write in full, paths relative to the repo root" },
+            replace: { type: "array", items: replaceItem, description: "exact text replacements in files already on the branch" },
+            remove: { type: "array", items: { type: "string" }, description: "files to delete" },
+            title: { type: "string", description: "PR title, used only when the branch has no open PR" },
+            body: { type: "string", description: "PR body, used only when the branch has no open PR" },
+          },
+          required: ["branch", "message"],
+          additionalProperties: false,
+        },
+        options: { namespace: "docpr", codemode: true },
+        execute: async (input: DocPRInput, context: any) => {
+          const dir = await sessionDir(context?.sessionID)
+          if (!isMainCheckout(dir)) {
+            return { content: `refused: run docpr_publish from the project's main-checkout session (${canonical}), not from ${dir}` }
+          }
+          const result = publishDocPR(input, {
+            canonical,
+            worktreeRoot,
+            projectKey: projectID || canonical.split("/").filter(Boolean).pop() || "project",
+            git: (cwd, args) => gitArgv(cwd, args, args[0] === "push" || args[0] === "fetch" ? 120_000 : 30_000),
+            gh: (cwd, args) => ghArgv(cwd, args),
+          })
+          console.log(`[oc-worktree] docpr_publish ${input?.branch}: ${result.content.slice(0, 300)}`)
+          return { content: result.content }
+        },
+      })
+    })
+
     /** This server process's start time: an autopilot turned on before it is off. */
     const serverStart = () => Date.now() - process.uptime() * 1000
 
     /** One tick for this project: run, report, or turn the autopilot on or off. */
     const runSliceTick = async (requested: "run" | "status" | "pause" | "resume" | "on" | "off" = "run"): Promise<string> => {
+      // Every tick first keeps the main checkout on an up-to-date main.
+      const note = requested === "run" && ctx.location.directory === canonical ? syncMain() : ""
+      if (note) console.log(`[oc-worktree] tick ${canonical}: ${note}`)
+      const outcome = await runSliceTickBody(requested)
+      return note ? `${note} ${outcome}` : outcome
+    }
+
+    const runSliceTickBody = async (requested: "run" | "status" | "pause" | "resume" | "on" | "off" = "run"): Promise<string> => {
       const action = requested === "on" ? "resume" : requested === "off" ? "pause" : requested
       if (ctx.location.directory !== canonical || !existsSync(join(canonical, ".git"))) {
         return `skipped: the slice tick runs only in a project's main checkout (this instance is ${ctx.location.directory})`

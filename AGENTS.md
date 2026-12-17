@@ -28,6 +28,19 @@ Core rules in every mode:
   only, and tests never depend on them.
 - Models come from OpenCode Zen and OpenCode Go only; force-push and
   push-to-main are denied by policy.
+- **The main checkout always stays on an up-to-date `main`** (ADR 0033).
+  Anything that commits or opens a PR does it from its own worktree under the
+  slice worktree root, branched from a fresh `origin/main`: `slice_start` for
+  code, `docpr_publish` for PRD, spec, roadmap, decision and doc-audit PRs
+  (it removes its worktree and local branch once the PR is open). Never run
+  `git checkout`, `git switch`, `git branch <new>`, `git commit` or
+  `gh pr checkout` in the main checkout; the oc-worktree guard refuses them.
+  At session start and on every slice tick, oc-worktree switches a clean main
+  checkout back to `main` and fast-forwards it, and reports a dirty one
+  without touching it.
+- Scratch notes, diffs (`gh pr diff N > …`) and other working files go in a
+  temp directory outside the repo (`mktemp -d`), never in the working tree;
+  the guard refuses shell redirects into the main checkout.
 
 ## Code index (when available)
 

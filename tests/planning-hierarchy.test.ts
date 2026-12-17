@@ -17,9 +17,13 @@ describe("planning hierarchy (ADR 0026)", () => {
     expect(existsSync("skills/oc/oc-github/templates/prd.md")).toBe(false)
   })
 
-  it("lets Plan edit only the planning document folders", () => {
+  it("lets Plan change only the planning document folders, and only through docpr_publish", () => {
+    // No file edits in the working tree: drafts would land in the main checkout.
     const allowed = planRules.filter((r) => r.action === "edit" && r.effect === "allow").map((r) => r.resource)
-    expect(allowed.sort()).toEqual(["docs/decisions/**", "docs/prd/**", "docs/roadmap/**", "docs/spec/**"])
+    expect(allowed).toEqual([])
+    expect(planRules).toContainEqual({ action: "edit", resource: "*", effect: "deny" })
+    const src = read("plugins/oc-worktree/doc-pr.ts")
+    expect(src).toContain('["docs/prd/", "docs/spec/", "docs/roadmap/", "docs/decisions/"]')
   })
 
   it("plans from the roadmap by following links and stopping on a named gap", () => {

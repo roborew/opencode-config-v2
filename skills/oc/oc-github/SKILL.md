@@ -12,7 +12,8 @@ no flow reference material.
 ## Creating epic issues (after spec approval)
 
 The doc PR (PRD and spec) is the review surface and may be opened before
-approval. Epics are not a gate: create them immediately after the single
+approval. It is opened with `docpr_publish` from its own worktree, never by
+switching or committing in the main checkout. Epics are not a gate: create them immediately after the single
 `SPEC-APPROVED` comment on the doc PR has been read back (ADR 0026).
 
 1. Create **one epic per row** of the approved spec's **Modules** table (one

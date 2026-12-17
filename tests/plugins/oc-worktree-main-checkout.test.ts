@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import worktreePlugin from "../../plugins/oc-worktree/index"
-import { docPathProblem, docWorktreeDir, publishDocPR, type Run } from "../../plugins/oc-worktree/doc-pr"
+import { docPathProblem, docWorktreeDir, publishDocPR, symlinkProblem, type Run } from "../../plugins/oc-worktree/doc-pr"
 import { inMainCheckout, mainCheckoutViolation, tokenize } from "../../plugins/oc-worktree/main-guard"
 import { mainSyncNote, syncMainCheckout } from "../../plugins/oc-worktree/main-sync"
 
@@ -68,13 +68,17 @@ function repo() {
 }
 
 /** A fake gh: records calls; `pr list` answers from `open`, `pr create` opens one. */
-function fakeGh(open: { branch: string; url: string }[] = []) {
+function fakeGh(open: { branch: string; url: string }[] = [], headOf?: (branch: string) => string) {
   const calls: string[][] = []
   const gh: Run = (_cwd, args) => {
     calls.push(args)
     if (args[0] === "pr" && args[1] === "list") {
       const head = args[args.indexOf("--head") + 1]
-      return { code: 0, out: JSON.stringify(open.filter((p) => p.branch === head).map((p, i) => ({ number: 100 + i, url: p.url }))) }
+      expect(args[args.indexOf("--base") + 1]).toBe("main")
+      return {
+        code: 0,
+        out: JSON.stringify(open.filter((p) => p.branch === head).map((p, i) => ({ number: 100 + i, url: p.url, isCrossRepository: false, headRefOid: headOf?.(head) }))),
+      }
     }
     if (args[0] === "pr" && args[1] === "create") {
       const head = args[args.indexOf("--head") + 1]
@@ -306,6 +310,7 @@ describe("docpr_publish worktree flow", () => {
   it("/doc-audit: branches from a fresh origin/main even when the main checkout is behind", () => {
     const r = repo()
     r.advance("newer.md")
+    const before = git(r.canonical, "rev-parse", "HEAD")
     const { gh } = fakeGh()
     const result = publishDocPR(
       {
@@ -320,12 +325,14 @@ describe("docpr_publish worktree flow", () => {
     expect(result.ok, result.content).toBe(true)
     expect(git(r.origin, "rev-parse", "spec/doc-audit-2026-12-17~1")).toBe(git(r.origin, "rev-parse", "main"))
     expect(git(r.origin, "show", "spec/doc-audit-2026-12-17:newer.md")).toBe("newer.md")
+    // The main checkout is not even fast-forwarded by a publish: only the sync moves it.
+    expect(git(r.canonical, "rev-parse", "HEAD")).toBe(before)
     expectMainUntouched(r.canonical)
   })
 
   it("revises an open doc PR on its existing branch without opening a second one", () => {
     const r = repo()
-    const fake = fakeGh()
+    const fake = fakeGh([], (b) => git(r.origin, "rev-parse", `refs/heads/${b}`))
     const first = publishDocPR(
       { branch: "spec/app-layout", message: "docs: spec", files: [{ path: "docs/spec/app-layout.md", content: "# Spec\n\nOpen question: A\n" }], title: "Spec", body: "b" },
       deps(r, fake.gh),
@@ -426,5 +433,76 @@ describe("commands and skills use the worktree flow", () => {
     }
     expect(read("commands/doc-audit.md")).toContain("mktemp -d")
     expect(read("AGENTS.md")).toContain("mktemp -d")
+  })
+})
+
+describe("review hardening", () => {
+  const deps = (r: ReturnType<typeof repo>, gh: Run) => ({ canonical: r.canonical, worktreeRoot: r.root, projectKey: "app", git: run, gh })
+
+  it("never writes through a symlink committed on the branch", () => {
+    const r = repo()
+    const outside = tmp("outside-")
+    symlinkSync(outside, join(r.seed, "docs", "decisions"))
+    git(r.seed, "add", "-A")
+    git(r.seed, "commit", "-qm", "link")
+    git(r.seed, "push", "-q", "origin", "main")
+    const result = publishDocPR({ branch: "spec/x", message: "m", files: [{ path: "docs/decisions/0001.md", content: "pwned\n" }], title: "t", body: "b" }, deps(r, fakeGh().gh))
+    expect(result.ok).toBe(false)
+    expect(result.content).toContain("docs/decisions is a symlink")
+    expect(existsSync(join(outside, "0001.md"))).toBe(false)
+    expect(symlinkProblem(r.seed, "docs/spec/old.md")).toBeUndefined()
+    expectMainUntouched(r.canonical)
+  })
+
+  it("keeps a leftover worktree that holds uncommitted files, and one on another branch", () => {
+    const r = repo()
+    const dir = docWorktreeDir(r.root, "app", "spec/x")
+    mkdirSync(join(r.root, "app"), { recursive: true })
+    git(r.canonical, "worktree", "add", "-q", "-b", "spec/x", dir, "origin/main")
+    writeFileSync(join(dir, "docs", "spec", "draft.md"), "unsaved\n")
+    const result = publishDocPR({ branch: "spec/x", message: "m", files: [{ path: "docs/spec/x.md", content: "x" }] }, deps(r, fakeGh().gh))
+    expect(result.content).toContain("holds uncommitted or ignored files")
+    expect(readFileSync(join(dir, "docs", "spec", "draft.md"), "utf8")).toBe("unsaved\n")
+
+    git(dir, "switch", "-q", "-c", "spec/other")
+    rmSync(join(dir, "docs", "spec", "draft.md"))
+    const other = publishDocPR({ branch: "spec/x", message: "m", files: [{ path: "docs/spec/x.md", content: "x" }] }, deps(r, fakeGh().gh))
+    expect(other.content).toContain("is on spec/other, not spec/x")
+    expect(existsSync(dir)).toBe(true)
+    expect(docWorktreeDir(r.root, "app", "spec/a-b")).not.toBe(docWorktreeDir(r.root, "app", "spec/a/b"))
+  })
+
+  it("reports a PR whose live head is not the commit it pushed", () => {
+    const r = repo()
+    const { gh } = fakeGh([{ branch: "spec/x", url: "https://github.com/example/app/pull/7" }], () => "f".repeat(40))
+    git(r.seed, "push", "-q", "origin", "main:refs/heads/spec/x")
+    const result = publishDocPR({ branch: "spec/x", message: "m", files: [{ path: "docs/spec/x.md", content: "x\n" }] }, deps(r, gh))
+    expect(result.ok).toBe(false)
+    expect(result.content).toContain(`has head ${"f".repeat(40)}`)
+    expectMainUntouched(r.canonical)
+  })
+
+  it("sync never overwrites an ignored local file that main starts tracking", () => {
+    const r = repo()
+    writeFileSync(join(r.canonical, ".git", "info", "exclude"), "local.env\n")
+    writeFileSync(join(r.canonical, "local.env"), "SECRET=mine\n")
+    r.advance("local.env")
+    const result = syncMainCheckout((args) => run(r.canonical, args))
+    expect(result.changed).toBe(false)
+    expect(result.lines.join("\n")).toContain("the fast-forward failed")
+    expect(readFileSync(join(r.canonical, "local.env"), "utf8")).toBe("SECRET=mine\n")
+  })
+
+  it("sync leaves a detached HEAD whose commit is on no branch", () => {
+    const r = repo()
+    git(r.canonical, "switch", "-q", "--detach")
+    writeFileSync(join(r.canonical, "lost.md"), "x\n")
+    git(r.canonical, "add", "-A")
+    git(r.canonical, "commit", "-qm", "detached work")
+    const tip = git(r.canonical, "rev-parse", "HEAD")
+    const result = syncMainCheckout((args) => run(r.canonical, args))
+    expect(result.changed).toBe(false)
+    expect(git(r.canonical, "rev-parse", "HEAD")).toBe(tip)
+    expect(result.lines[0]).toContain("detached HEAD whose commit is on no branch")
   })
 })

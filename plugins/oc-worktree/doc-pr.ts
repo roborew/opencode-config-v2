@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, posix } from "node:path"
 
@@ -54,8 +55,36 @@ export interface DocPRResult {
   directory?: string
 }
 
+/** One directory per branch: the hash keeps spec/a-b and spec/a/b apart. */
 export function docWorktreeDir(worktreeRoot: string, projectKey: string, branch: string): string {
-  return join(worktreeRoot, projectKey.replace(/[^A-Za-z0-9._-]+/g, "-") || "project", `doc-${branch.replace(/[^A-Za-z0-9._-]+/g, "-")}`)
+  const hash = createHash("sha1").update(branch).digest("hex").slice(0, 8)
+  return join(worktreeRoot, projectKey.replace(/[^A-Za-z0-9._-]+/g, "-") || "project", `doc-${branch.replace(/[^A-Za-z0-9._-]+/g, "-")}-${hash}`)
+}
+
+/**
+ * Refuses a path whose existing components inside `dir` include a symlink, so
+ * a link committed on the base cannot redirect a write outside the worktree
+ * or the planning folders.
+ */
+export function symlinkProblem(dir: string, path: string): string | undefined {
+  let cur = dir
+  for (const part of path.split("/")) {
+    cur = join(cur, part)
+    let st
+    try {
+      st = lstatSync(cur)
+    } catch {
+      return undefined // the rest does not exist yet: it is created as plain dirs and files
+    }
+    if (st.isSymbolicLink()) return `${path}: ${cur.slice(dir.length + 1)} is a symlink on the branch; refusing to write through it`
+  }
+  return undefined
+}
+
+/** A `rev-list --count` that must succeed: undefined when Git could not answer. */
+const countOf = (r: { code: number; out: string }): number | undefined => {
+  const t = r.out.trim()
+  return r.code === 0 && /^\d+$/.test(t) ? Number(t) : undefined
 }
 
 /** Returns the problem with a doc path, or undefined when it may be written. */
@@ -123,7 +152,9 @@ export function publishDocPR(input: DocPRInput, deps: DocPRDeps): DocPRResult {
   }
   const localExists = git(canonical, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).code === 0
   if (localExists) {
-    const ahead = Number(git(canonical, ["rev-list", "--count", `${base}..refs/heads/${branch}`]).out.trim() || "0")
+    const res = git(canonical, ["rev-list", "--count", `${base}..refs/heads/${branch}`])
+    const ahead = countOf(res)
+    if (ahead === undefined) return fail(`refused: could not compare the local branch ${branch} with ${base} (${firstLine(res.out)}); nothing was changed`)
     if (ahead > 0) return fail(`refused: the local branch ${branch} has ${ahead} commit(s) that are not on ${base}; push or remove them first. Nothing was changed`)
   }
 
@@ -131,8 +162,18 @@ export function publishDocPR(input: DocPRInput, deps: DocPRDeps): DocPRResult {
   if (existsSync(dir)) {
     const known = porcelain.split("\n").includes(`worktree ${dir}`)
     if (!known) return fail(`refused: ${dir} exists but is not a worktree of this repo; move it away. Nothing was changed`)
-    const ahead = Number(git(dir, ["rev-list", "--count", `${base}..HEAD`]).out.trim() || "0")
+    const owner = git(dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if (owner.code !== 0 || owner.out.trim() !== branch) {
+      return fail(`refused: the leftover worktree ${dir} is on ${owner.out.trim() || "an unreadable HEAD"}, not ${branch}; check it and remove it yourself (/cleanup lists it). Nothing was changed`)
+    }
+    const res = git(dir, ["rev-list", "--count", `${base}..HEAD`])
+    const ahead = countOf(res)
+    if (ahead === undefined) return fail(`refused: could not compare the leftover worktree ${dir} with ${base} (${firstLine(res.out)}); nothing was changed`)
     if (ahead > 0) return fail(`refused: the leftover worktree ${dir} has ${ahead} unpushed commit(s); push or remove them first. Nothing was changed`)
+    const dirty = git(dir, ["status", "--porcelain", "--ignored"])
+    if (dirty.code !== 0 || dirty.out.trim()) {
+      return fail(`refused: the leftover worktree ${dir} holds uncommitted or ignored files (${firstLine(dirty.out) || "status failed"}); recover them from there, then remove it (/cleanup lists it). Nothing was changed`)
+    }
     const rm = git(canonical, ["worktree", "remove", "--force", dir])
     if (rm.code !== 0) return fail(`refused: could not remove the leftover worktree ${dir} (${firstLine(rm.out)}). Nothing was changed`)
   }
@@ -161,7 +202,11 @@ export function publishDocPR(input: DocPRInput, deps: DocPRDeps): DocPRResult {
   }
 
   try {
-    // 4. Apply the changes inside the worktree only.
+    // 4. Apply the changes inside the worktree only, never through a symlink.
+    for (const p of [...(input.files ?? []).map((f) => f.path), ...(input.replace ?? []).map((r) => r.path), ...(input.remove ?? [])]) {
+      const problem = symlinkProblem(dir, p)
+      if (problem) return fail(`refused: ${problem}; nothing was pushed.${cleanup()}`)
+    }
     for (const f of input.files ?? []) {
       const target = join(dir, f.path)
       mkdirSync(dirname(target), { recursive: true })
@@ -198,12 +243,18 @@ export function publishDocPR(input: DocPRInput, deps: DocPRDeps): DocPRResult {
     const head = git(dir, ["rev-parse", "HEAD"]).out.trim()
 
     // 5. One PR per branch: reuse the open one, otherwise open it.
-    const list = gh(canonical, ["pr", "list", "--head", branch, "--state", "open", "--json", "number,url", "--limit", "1"])
+    const list = gh(canonical, ["pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "number,url,headRefOid,isCrossRepository", "--limit", "10"])
     let prURL: string | undefined
+    let prHead: string | undefined
     if (list.code === 0) {
       try {
-        prURL = (JSON.parse(list.out || "[]") as { url?: string }[])[0]?.url
+        const own = (JSON.parse(list.out || "[]") as { url?: string; headRefOid?: string; isCrossRepository?: boolean }[]).find((p) => !p.isCrossRepository)
+        prURL = own?.url
+        prHead = own?.headRefOid
       } catch { }
+    }
+    if (prURL && prHead && prHead !== head) {
+      return { ok: false, head, prURL, content: `${prURL} has head ${prHead}, not the ${head} this call ${changed ? "pushed" : "found"}: someone else moved ${branch}. Read the PR before requesting approval.${cleanup()}` }
     }
     let opened = false
     if (!prURL) {

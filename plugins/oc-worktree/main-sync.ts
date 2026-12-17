@@ -41,15 +41,25 @@ export function syncMainCheckout(git: GitArgv, opts: { fetch?: boolean } = {}): 
   }
   const haveOrigin = git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]).code === 0
 
-  if (branch !== "main") {
+  if (branch === "HEAD") {
+    // Detached: a commit no branch or remote ref holds would be lost from view.
+    const held = git(["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/heads", "refs/remotes"])
+    if (held.code !== 0 || !held.out.trim()) {
+      lines.push("the main checkout has a detached HEAD whose commit is on no branch, so it was left as it is; save it to a branch (git branch <name> from a worktree) before switching back to main")
+      branch = ""
+    }
+  }
+
+  if (branch && branch !== "main") {
     const ahead = haveOrigin ? count(git(["rev-list", "--count", `origin/main..${branch}`])) : 0
     const kept = `${branch} is kept${ahead ? ` with ${ahead} commit(s) not on origin/main` : ""}`
     if (tracked.length) {
       lines.push(`the main checkout is on ${branch}, not main, and has ${tracked.length} uncommitted change(s) to tracked files, so it was left as it is; move that work to a worktree, then switch back to main`)
     } else {
-      let sw = git(["switch", "--quiet", "main"])
+      // --no-overwrite-ignore: never replace an ignored local file that main tracks.
+      let sw = git(["switch", "--quiet", "--no-overwrite-ignore", "main"])
       if (sw.code !== 0 && haveOrigin && git(["rev-parse", "--verify", "--quiet", "refs/heads/main"]).code !== 0) {
-        sw = git(["switch", "--quiet", "-c", "main", "--track", "origin/main"])
+        sw = git(["switch", "--quiet", "--no-overwrite-ignore", "-c", "main", "--track", "origin/main"])
       }
       if (sw.code === 0) {
         changed = true
@@ -70,7 +80,7 @@ export function syncMainCheckout(git: GitArgv, opts: { fetch?: boolean } = {}): 
       if (tracked.length) {
         lines.push(`main is ${behind} commit(s) behind origin/main but has ${tracked.length} uncommitted change(s) to tracked files; not fast-forwarded`)
       } else {
-        const ff = git(["merge", "--ff-only", "--quiet", "origin/main"])
+        const ff = git(["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "origin/main"])
         if (ff.code === 0) {
           changed = true
           lines.push(`fast-forwarded main by ${behind} commit(s) to origin/main`)

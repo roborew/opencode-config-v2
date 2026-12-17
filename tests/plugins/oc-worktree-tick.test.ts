@@ -1043,7 +1043,17 @@ describe("infrastructure blockers clear once CI runs again (blocshed #149, #152)
     await h.tick()
     expect(h.world.blocked).toEqual([])
     expect(h.record()!.rounds).toBe(5)
+    // Not recorded as counted: a failed send is classified again on retry.
+    expect(h.record()!.roundKeys).toEqual(["a", "b", "c", "d", "e"])
     expect(h.to("worker-73")).toHaveLength(1)
+  })
+
+  it("a head with more runs than one pass inspects counts as a round", async () => {
+    const h = infraHarness(slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] }))
+    h.ci.head = Array.from({ length: 6 }, (_, i) => ({ id: 1, createdAt: BLOCKED_AT - (i + 2) * MINUTE, status: "completed", conclusion: "failure" }))
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }] }))
+    await h.tick()
+    expect(h.world.blocked[0]!.reason).toContain("5 review rounds")
   })
 
   it("a real CI failure still counts as a round", async () => {

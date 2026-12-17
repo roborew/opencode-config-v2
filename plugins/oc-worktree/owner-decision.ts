@@ -62,7 +62,10 @@ export function reviewSummary(review: ClaudeReview | undefined): string | undefi
   if (!review) return undefined
   const items = review.items.filter((i) => i.severity !== "fyi")
   if (!items.length) return `Claude's latest review (${review.reviewSha.slice(0, 7)}) found nothing to fix.`
-  const shown = items.slice(0, 8).map((i) => `${i.id} (${i.severity === "human" ? "for the owner" : i.severity}): ${oneLine(i.title)}`)
+  // Every question for the owner is shown; the limit applies to the rest.
+  let others = 0
+  const kept = items.filter((i) => i.severity === "human" || ++others <= 8)
+  const shown = kept.map((i) => `${i.id} (${i.severity === "human" ? "for the owner" : i.severity}): ${oneLine(i.title)}`)
   const more = items.length > shown.length ? `; and ${items.length - shown.length} more` : ""
   return `Claude's latest review (${review.reviewSha.slice(0, 7)}) asks for: ${shown.join("; ")}${more}.`
 }
@@ -75,7 +78,7 @@ const ROUND_CAP = /did not converge within \d+ review rounds/i
  * review. It always carries options and a recommendation, so the owner never
  * gets a bare "How should this slice continue?" (blocshed #169, 17 Dec 2026).
  */
-export function requestFromBlock(record: SliceRecord, review?: ClaudeReview): DecisionRequest {
+export function requestFromBlock(record: SliceRecord, review?: ClaudeReview, earlierReview = false): DecisionRequest {
   const reason = oneLine(record.blockedReason ?? "")
   const pr = record.prURL ? `PR ${record.prURL.replace(/^.*\/pull\//, "#")}` : "the slice"
   const summary = reviewSummary(review)
@@ -83,13 +86,13 @@ export function requestFromBlock(record: SliceRecord, review?: ClaudeReview): De
   const stopped = `Slice #${record.issue} (${oneLine(record.title)}) was stopped automatically`
   const replan: DecisionOption = {
     label: "Stop and re-plan",
-    consequence: `The slice is abandoned, its PR is closed, and #${record.issue} goes back to the backlog to be re-sized or re-specified.`,
+    consequence: `The worker is not resumed; the coordinator abandons the slice from the main checkout, which closes its PR and puts #${record.issue} back in the backlog to be re-sized or re-specified.`,
   }
   if (ROUND_CAP.test(reason)) {
     return {
       context: [
         `${stopped}: ${pr} used up its review rounds. Each round is one batch of CI, review-thread or Claude feedback sent to the worker.`,
-        summary ?? "There is no Claude review on the PR yet.",
+        summary ?? (earlierReview ? "Claude's earlier review was set aside by claude:rereview, and the new review has not arrived yet." : "There is no Claude review on the PR yet."),
         forOwner.length ? `${forOwner.join(", ")} ${forOwner.length === 1 ? "is a question" : "are questions"} for you; answer ${forOwner.length === 1 ? "it" : "them"} with your decision.` : "",
       ].filter(Boolean).join(" "),
       question: `${pr === "the slice" ? `Slice #${record.issue}` : pr} hit the review-round limit. Carry on with the open items, or re-plan slice #${record.issue}?`,
@@ -218,8 +221,12 @@ async function reconcile(deps: TickDeps, api: DecisionApi, record: SliceRecord, 
     const answer = ownerAnswer(answered.comments)
     // Only the coordinator can act on a closed PR, or on work left behind by a closed issue.
     const workerCanAct = !record.terminal && deps.delivered?.(record).state !== "ahead"
-    if (!answer || !workerCanAct || !deps.resume) {
-      const told = await deps.notify(answer
+    // Stopping a slice is the coordinator's job (slice_abandon runs only from the main checkout).
+    const replan = answer !== undefined && choosesReplan(answer, answered.comments)
+    if (!answer || replan || !workerCanAct || !deps.resume) {
+      const told = await deps.notify(replan
+        ? `The owner chose to stop and re-plan slice #${record.issue} on #${current.number}: ${answer}. Run slice_abandon for #${record.issue} from the main checkout (the owner's decision is the confirmation), so its PR is closed and the issue goes back to the backlog.`
+        : answer
         ? `The owner decided slice #${record.issue} on #${current.number}: ${answer}. Carry it out from the main checkout.`
         : `Decision #${current.number} for slice #${record.issue} was closed without a "Decision:" comment. The slice stays BLOCKED.`)
       if (told && release()) save({ ...current, heldPR: undefined, settled: true })
@@ -249,7 +256,8 @@ async function reconcile(deps: TickDeps, api: DecisionApi, record: SliceRecord, 
   if (!asking) return
   if (deps.now() - (record.blockedAt ?? 0) < OWNER_GRACE_MS) return
   const pr = view && view !== "error" ? view : undefined
-  const opened = api.open(record, requestFromBlock(record, pr ? newestReview(pr, deps.reviewConfig?.(record)?.claude?.authors ?? []) : undefined))
+  const authors = deps.reviewConfig?.(record)?.claude?.authors ?? []
+  const opened = api.open(record, requestFromBlock(record, pr ? newestReview(pr, authors) : undefined, pr ? anyReview(pr, authors) : false))
   report.lines.push(opened ? `#${record.issue}: asked the owner on #${opened}` : `#${record.issue}: the decision issue could not be opened; retried next tick`)
 }
 
@@ -259,6 +267,24 @@ export type DecisionApi = {
   read(number: number): { open: boolean; comments: DecisionComment[] } | "error"
   /** close an unanswered question with a comment; true when closed, or already closed */
   close(number: number, why: string): boolean
+}
+
+/** Whether the PR has any Claude review, including one set aside by claude:rereview. */
+export function anyReview(pr: PRView, authors: string[]): boolean {
+  return (pr.comments ?? []).some((c) => parseClaudeComment(c, authors, pr.number)?.kind === "review")
+}
+
+/**
+ * Whether the owner's answer picks the "Stop and re-plan" option: by its label,
+ * or by its letter in the question's decision guide.
+ */
+export function choosesReplan(answer: string, comments: DecisionComment[]): boolean {
+  const text = oneLine(answer.replace(/\*/g, ""))
+  if (/^stop and re-?plan\b/i.test(text)) return true
+  const letter = /^([A-D])(?:[.):,\s]|$)/.exec(text)?.[1]?.toUpperCase()
+  if (!letter) return false
+  const guide = [...comments].reverse().find((c) => c.body.includes("<!-- decision-guide v1 -->"))
+  return Boolean(guide && new RegExp(`\\*\\*${letter}\\. Stop and re-plan\\*\\*`).test(guide.body))
 }
 
 /** The newest Claude review on a PR (since any claude:rereview), when it can be read. */

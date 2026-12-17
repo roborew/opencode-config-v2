@@ -653,8 +653,10 @@ async function dispatch(
   const free = kind === "conflict" || (kind === "feedback" && !(record.roundKeys ?? []).includes(key) && outageOnly(pr, deps))
   deps.update(record.issue, (r) => {
     if (!r) return r
-    if (!(r.roundKeys ?? []).includes(key)) {
-      r.rounds = newReview ? 1 : free ? r.rounds ?? 0 : (r.rounds ?? 0) + 1
+    // A free key is not recorded as counted: if its send fails, the retry
+    // classifies it again, so a real failure since then is charged.
+    if (!free && !(r.roundKeys ?? []).includes(key)) {
+      r.rounds = newReview ? 1 : (r.rounds ?? 0) + 1
       r.roundKeys = keep(r.roundKeys, key)
     }
     rounds = r.rounds ?? 0
@@ -815,7 +817,9 @@ export function outageOnly(
   if (pr.threads.some((t) => !t.resolved)) return false
   const runs = read.workflowRuns({ head: pr.head })
   if (runs === "error") return false
-  const failedRuns = runs.slice(0, INFRA_RUNS).filter((r) => r.status.toLowerCase() === "completed" && !["success", "skipped", "neutral"].includes(String(r.conclusion ?? "").toLowerCase()))
+  // Only a full inspection proves every failure was an outage.
+  if (runs.length > INFRA_RUNS) return false
+  const failedRuns = runs.filter((r) => r.status.toLowerCase() === "completed" && !["success", "skipped", "neutral"].includes(String(r.conclusion ?? "").toLowerCase()))
   if (!failedRuns.length) return false
   return failedRuns.every((run) => {
     const jobs = read.runJobs!(run.id)

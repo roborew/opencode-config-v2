@@ -22,10 +22,19 @@ Most of those five rounds were CI jobs that never started (the runner outage on
      the review's required, recommended and owner items listed in the context;
    - any other block offers "carry on as the worker proposes" or "stop and
      re-plan", with the worker's note in the context.
+
+   Every owner item of the review is listed; the limit of eight applies only
+   to the others. Choosing "stop and re-plan" (by its label or its letter in
+   the guide) does not resume the worker: the coordinator is told to run
+   `slice_abandon` from the main checkout, which closes the PR and puts the
+   issue back in the backlog.
 2. CI feedback where every failed run on the head failed only because its jobs
    never started (no runner, billing, spending limit), with no open review
    threads, still wakes the worker but is not counted as a review round, in the
-   tick and in the PR monitor. Anything that can't be read counts as a round.
+   tick and in the PR monitor. Anything that can't be read counts as a round,
+   and so does a head with more runs than one pass inspects. A free wake that
+   fails to send is classified again on retry, so a real failure since then is
+   charged.
 
 ## Consequences
 

@@ -12,7 +12,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 import worktreePlugin from "../../plugins/oc-worktree/index"
 import { ownerDecisionGate, planSliceCreate, type SliceRecord } from "../../plugins/oc-worktree/lib"
-import { blockKey, decisionBody, decisionGuide, decisionMarker, HOLD_LABEL, OWNER_GRACE_MS, ownerAnswer, ownerDecisionPass, requestFromBlock, validateRequest, type DecisionComment, type DecisionRequest } from "../../plugins/oc-worktree/owner-decision"
+import { blockKey, choosesReplan, decisionBody, decisionGuide, decisionMarker, HOLD_LABEL, OWNER_GRACE_MS, ownerAnswer, ownerDecisionPass, requestFromBlock, validateRequest, type DecisionComment, type DecisionRequest } from "../../plugins/oc-worktree/owner-decision"
 import type { TickDeps, TickReport } from "../../plugins/oc-worktree/tick"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { readSlice, writeSlice } from "../../plugins/shared/slice-store"
@@ -133,6 +133,18 @@ describe("the tick and owner decisions", () => {
     expect(h.w.notes).toHaveLength(1)
   })
 
+  it("sends a stop-and-re-plan answer to the coordinator, not the worker", async () => {
+    for (const body of ["Decision: B", "Decision: Stop and re-plan"]) {
+      const h = world(blocked({ decision: { number: 90, key: "rev-1" } }))
+      const guide = decisionGuide(90, requestFromBlock(blocked()))!
+      h.w.issue = { open: false, comments: [{ body: guide, mine: true }, ...answered(body).comments] }
+      await h.pass()
+      expect(h.w.notes).toHaveLength(0)
+      expect(h.w.notices).toHaveLength(1)
+      expect(h.w.notices[0]).toContain("slice_abandon")
+    }
+  })
+
   it("tells the coordinator, once, when no worker can act or nobody answered", async () => {
     for (const set of [(h: ReturnType<typeof world>) => { h.w.ahead = true; h.w.issue = answered() }, (h: ReturnType<typeof world>) => { h.w.issue = { open: false, comments: [] } }]) {
       const h = world(blocked({ decision: { number: 90, key: "rev-1" } }))
@@ -196,6 +208,28 @@ describe("what the owner reads", () => {
     expect(request.context).toContain("C3 is a question for you")
     expect(request.context).not.toContain("C4")
     expect(request.options!.map((o) => o.label)).toEqual(["Carry on", "Stop and re-plan"])
+  })
+
+  it("lists every owner item, says when a review was set aside, and reads the re-plan letter from the guide", () => {
+    const items = [
+      ...Array.from({ length: 9 }, (_, i) => ({ id: `C${i + 1}`, severity: "required" as const, title: `fix ${i + 1}` })),
+      { id: "C10", severity: "human" as const, title: "Which plan tier?" },
+    ]
+    const review = { kind: "review" as const, key: "k", createdAt: "2026-12-17T21:03:37Z", reviewSha: "efce52073cefbf28f19f777fe23fd563b9aa1ec2", verdict: "changes-needed" as const, items }
+    const cap = blocked({ blockedReason: "The PR did not converge within 5 review rounds." })
+    const context = requestFromBlock(cap, review).context
+    expect(context).toContain("C10 (for the owner): Which plan tier?")
+    expect(context).not.toContain("C9 (required)")
+    expect(context).toContain("and 1 more")
+    expect(requestFromBlock(cap, undefined, true).context).toContain("set aside by claude:rereview")
+    expect(requestFromBlock(cap).context).toContain("no Claude review on the PR yet")
+    const guide = [{ body: decisionGuide(90, requestFromBlock(cap))!, mine: true }]
+    expect(choosesReplan("B", guide)).toBe(true)
+    expect(choosesReplan("**B.** please", guide)).toBe(true)
+    expect(choosesReplan("A", guide)).toBe(false)
+    expect(choosesReplan("B", [])).toBe(false)
+    expect(choosesReplan("But wait", guide)).toBe(false)
+    expect(choosesReplan("B. Split the test out", [{ body: decisionGuide(90, request)!, mine: true }])).toBe(false)
   })
 
   it("puts the question, background, recommendation and PR in the issue", () => {

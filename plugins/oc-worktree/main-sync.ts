@@ -45,7 +45,8 @@ export function syncMainCheckout(git: GitArgv, opts: { fetch?: boolean } = {}): 
     // Detached: a commit no branch or remote ref holds would be lost from view.
     const held = git(["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/heads", "refs/remotes"])
     if (held.code !== 0 || !held.out.trim()) {
-      lines.push("the main checkout has a detached HEAD whose commit is on no branch, so it was left as it is; save it to a branch (git branch <name> from a worktree) before switching back to main")
+      const sha = git(["rev-parse", "HEAD"]).out.trim() || "<commit>"
+      lines.push(`the main checkout has a detached HEAD whose commit ${sha} is on no branch, so it was left as it is; save it first with \`git branch <name> ${sha}\` (run from a worktree: the guard refuses new branches in the main checkout), then sync switches back to main`)
       branch = ""
     }
   }

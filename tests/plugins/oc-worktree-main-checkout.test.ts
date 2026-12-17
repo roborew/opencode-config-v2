@@ -503,6 +503,7 @@ describe("review hardening", () => {
     const result = syncMainCheckout((args) => run(r.canonical, args))
     expect(result.changed).toBe(false)
     expect(git(r.canonical, "rev-parse", "HEAD")).toBe(tip)
-    expect(result.lines[0]).toContain("detached HEAD whose commit is on no branch")
+    expect(result.lines[0]).toContain(`detached HEAD whose commit ${tip} is on no branch`)
+    expect(result.lines[0]).toContain(`git branch <name> ${tip}`)
   })
 })

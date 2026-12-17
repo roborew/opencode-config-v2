@@ -449,9 +449,15 @@ export const isTimeoutClose = (memory: ClaudeMemory): boolean =>
  * 17 Dec 2026: the review came after the 3 h timeout and was ignored, and the
  * PR kept going back to the owner).
  */
-export function lateClaudeComment(parsed: ClaudeComment[], memory: ClaudeMemory, since = 0): boolean {
+export function lateClaudeComment(parsed: ClaudeComment[], memory: ClaudeMemory, since = 0, head?: string): boolean {
   if (!isTimeoutClose(memory)) return false
-  return parsed.some((c) => (c.kind === "review" || c.kind === "verify") && time(c.createdAt) > memory.closedAt! && time(c.createdAt) >= since)
+  return parsed.some((c) => {
+    if (time(c.createdAt) <= memory.closedAt! || time(c.createdAt) < since) return false
+    if (c.kind === "review") return true
+    // A verification only answers the timeout if it covers the head that timed
+    // out; one for an earlier head leaves the hand-off with the owner.
+    return c.kind === "verify" && (!c.verifiedSha || !head || sameSha(c.verifiedSha, head))
+  })
 }
 
 export type ClaudeDecision = { reopened?: boolean; /** reopened by a Claude comment that came after a timeout */ late?: boolean } & (
@@ -477,7 +483,7 @@ export function claudeGate(input: {
   const parsed = (snapshot.comments ?? [])
     .map((c) => parseClaudeComment(c, reviewer.authors, pr))
     .filter((c): c is ClaudeComment => c !== undefined)
-  const late = lateClaudeComment(parsed, memory, rereviewAt)
+  const late = lateClaudeComment(parsed, memory, rereviewAt, head)
   const reopened = memory.closedAt !== undefined && (rereviewAt > memory.closedAt || late)
   const newest = <T extends ClaudeComment["kind"]>(kind: T, match: (c: Extract<ClaudeComment, { kind: T }>) => boolean) =>
     parsed

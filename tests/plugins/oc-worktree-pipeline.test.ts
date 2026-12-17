@@ -435,6 +435,9 @@ describe("CodeRabbit review of PR 31: hand-offs and timeouts", () => {
     const kept = planPipeline(ownerHold, config, now, reopened)
     expect(kept).toMatchObject({ stage: "changes" })
     expect(kept.remove).not.toContain("claude:needs-human")
+    // A label whose event isn't in the history read is kept too.
+    const unknown = planPipeline(view(REVIEWED, [review(5)], { labels: ["claude:needs-human"], labelEvents: [] }), config, now, reopened)
+    expect(unknown.remove).not.toContain("claude:needs-human")
   })
   it("a timeout hand-off is cleared by new commits, from the slice's memory", () => {
     const memory = { closedAt: T0 + 4 * HOUR, closedHead: REVIEWED, note: "Claude review not received within 3 h" }

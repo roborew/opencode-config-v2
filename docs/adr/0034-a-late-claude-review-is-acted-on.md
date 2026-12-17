@@ -20,13 +20,16 @@ meant to decide that a review which does arrive is not needed.
 1. When the stage was closed by a timeout (its note says "not received
    within"), a Claude review or verification posted after the close reopens it,
    the same way `claude:rereview` does. A late review wakes the worker with
-   its items; a late verification is read for its result. A close backed by a
+   its items; a late verification of the head that timed out is read for its
+   result (open items go to the owner, as always). A verification of an older
+   head does not reopen it. A close backed by a
    Claude comment (a verification, a clear review) still needs new commits or
    `claude:rereview`, as before.
 2. The tick records when it reopened a timed-out stage (`handoffClearedAt` in
    the slice's Claude memory, also written by the PR monitor when it reopens
    first). A `claude:needs-human` added before then was the timeout's hand-off
-   and comes off; one added after is the owner's hold and stays.
+   and comes off; one added after, or one whose label event can't be read, is
+   the owner's hold and stays.
 
 ## Consequences
 

@@ -721,7 +721,7 @@ export default Plugin.define({
         })
         if (claude.reopened) {
           watch.claudeClosedAt = watch.claudeClosedHead = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
-          shareClaude(watch, sharedClaude, claude.late ? now : undefined)
+          sharedClaude = shareClaude(watch, sharedClaude, claude.late ? now : undefined)?.claude
         }
       }
       watch.gateStatus = reviewers.waiting.length
@@ -743,7 +743,7 @@ export default Plugin.define({
         if (watch.claudeSince === undefined || watch.claudePhase !== claude.phase) {
           watch.claudeSince = now
           watch.claudePhase = claude.phase
-          shareClaude(watch, sharedClaude)
+          sharedClaude = shareClaude(watch, sharedClaude)?.claude
         }
         setPRLabel(watch, true)
         resetReady(watch, observed)

@@ -430,6 +430,12 @@ describe("Claude gate table", () => {
     expect(gate(late, 7.5, memory)).toMatchObject({ action: "ready", reopened: true, late: true, note: "Claude verification: 1 items open, see comment" })
   })
 
+  it("a late verification of an older head leaves the timeout with the owner", () => {
+    const memory = { closedAt: T0 + 6 * HOUR, closedHead: "9999999aaaaaaa", note: "Claude verification not received within 3 h" }
+    const late = snap({ head: "9999999aaaaaaa", comments: [reviewComment(1), responseComment(2), verifyComment(7)] })
+    expect(gate(late, 7.5, memory)).toEqual({ action: "ready", note: memory.note })
+  })
+
   it("a review older than the timeout does not reopen it", () => {
     const memory = { closedAt: T0 + 4 * HOUR, closedHead: HEAD, note: "Claude review not received within 3 h" }
     expect(gate(snap({ comments: [reviewComment(3)] }), 6, memory)).toEqual({ action: "ready", note: memory.note })

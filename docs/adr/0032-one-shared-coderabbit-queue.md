@@ -46,8 +46,11 @@ only thing that ever posts `@coderabbitai review` (`plugins/shared/coderabbit-qu
   records' locking. It holds `entries` (oldest first: `repo`, `pr`,
   `queuedAt`, and the repo's `request` text to post), `inFlight` (`repo`,
   `pr`, `askedAt`, or null), `notBefore` (the latest "available in N
-  minutes" from any notice on any repo) and each open PR's head and when it
-  was first seen.
+  minutes" from any notice on any repo) and each open PR's head with the
+  earliest it can have moved there (when the previous head was last seen),
+  so a review CodeRabbit posted before the tick saw the new head still
+  counts. An entry also keeps the time it joined, so a review that lands
+  after its ask timed out still ends it.
 - **One asker.** Each project's slice tick observes its own open PRs during
   its label pass, then, under the lock, syncs that repo's entries and drains
   one step:
@@ -59,8 +62,9 @@ only thing that ever posts `@coderabbitai review` (`plugins/shared/coderabbit-qu
     `inFlight` and sends the PR to the back, so one stuck PR cannot block the
     rest; it is not asked again for an hour;
   - with nothing in flight and `now >= notBefore`, the oldest entry is asked
-    and `inFlight` is set before the comment is posted (a failed post
-    releases it). At most one ask per tick across all repos, and never while
+    and the claim (`inFlight`, timed from the post) and the post both happen
+    under the lock, so no other drain can expire or replace it meanwhile; a
+    failed post leaves no claim. At most one ask per tick across all repos, and never while
     a limit is in force: CodeRabbit's own notice says when it is free, so
     there is no probing.
 - **Hold, don't give up.** A queued PR stays `status:in-review` and does not
@@ -74,19 +78,23 @@ only thing that ever posts `@coderabbitai review` (`plugins/shared/coderabbit-qu
 - **Recovery.** If the file is missing or unreadable (an unreadable one is
   moved aside), each repo's next tick puts its open PRs carrying
   `coderabbit:queued` back in line, ordered by when the label was added.
+  That resets the queue; it releases no PR: a hold ends only with a
+  CodeRabbit review.
 - **Lean.** No backfill or migration: open PRs pick the behaviour up on the
   next tick, and an old `request_after_minutes` key is ignored.
 
-A thread reviewer without a `request` (Kilo) keeps the plain wait: its
+Only the first thread reviewer with a `request` is the queue's. Any other
+reviewer (Kilo, or a second one with a `request`, whose text is never posted)
+keeps the plain wait: its
 timeout, or its notice's time plus its timeout, then a note on READY.
 
 ## Consequences
 
 - One ask at a time for the whole account: a limit window is spent on one
   review instead of a burst of bounces.
-- A PR CodeRabbit never reviews is held, not let through. The owner clears a
-  stuck entry by hand (`docs/runbook.md`), posts the ask, or adds
-  `claude:skip`.
+- A PR CodeRabbit never reviews is held, not let through, and `claude:skip`
+  does not release it. The owner can post the ask by hand; the review it
+  brings ends the hold (`docs/runbook.md`).
 - The queue depends on the tick: with the slice scheduler stopped nothing
   asks. The label pass runs every tick even with the autopilot off, so the
   queue keeps draining.

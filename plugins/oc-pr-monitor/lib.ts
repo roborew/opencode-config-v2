@@ -252,8 +252,9 @@ export function queuedLabelAt(snapshot: PRSnapshot): number | undefined {
  * If it posted something (say "Review skipped") but no review, it is given
  * up on at the timeout as before.
  *
- * A reviewer without a `request` keeps the plain wait: its timeout, or the
- * time its notice gives plus its timeout.
+ * Only the first reviewer with a `request` is the queue's; every other
+ * reviewer keeps the plain wait: its timeout, or the time its notice gives
+ * plus its timeout.
  */
 export function threadGate(
   snapshot: PRSnapshot,
@@ -267,13 +268,16 @@ export function threadGate(
   const gate: ThreadGate = { waiting: [], reviewed: [], owed: [], queued: [], notes: [], limited: [] }
   const since = Math.max(openedAt, headMovedAt)
   const labelAt = queuedLabelAt(snapshot)
+  // The queue asks for one reviewer, the first with a `request` (CodeRabbit);
+  // any other keeps the plain wait.
+  const queueReviewer = reviewers.find((r) => r.request)
   for (const reviewer of reviewers) {
     const limit = limitNotice(snapshot, reviewer)
     const last = lastReviewAt(snapshot, reviewer.authors)
     const allowed = byAuthor(reviewer.authors)
     const reviewed = alreadyReviewed.includes(reviewer.name) || (snapshot.reviews ?? []).some((r) => allowed(r.author) && r.state.toUpperCase() !== "PENDING")
     const timedOut = now - since >= reviewer.timeoutHours * HOUR
-    if (reviewer.request) {
+    if (reviewer === queueReviewer) {
       if (limit) {
         gate.waiting.push(reviewer.name)
         gate.limited.push({ name: reviewer.name, until: limit.until })

@@ -69,6 +69,9 @@ export const OVERLAY_LABEL_SPECS: Record<string, { color: string; description: s
   [QUEUED_LABEL]: { color: "bfd4f2", description: "Waiting in the shared CodeRabbit queue; the merge gate holds this PR until CodeRabbit has reviewed it." },
 }
 
+/** How many open PRs `openPRs` lists at most (`gh pr list --limit`). */
+export const OPEN_PR_LIMIT = 200
+
 /** One open PR as `gh pr list` gives it. */
 export type OpenPR = {
   number: number
@@ -368,8 +371,15 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
   const queue = options.queue ?? (deps.queue ? queueSession(deps.queue, now) : undefined)
   const prs = deps.openPRs()
   if (prs === "error") {
-    if (queue) lines.push(...queue.flush(undefined))
-    return ["pipeline labels skipped: open PRs could not be read", ...lines]
+    lines.push("pipeline labels skipped: open PRs could not be read")
+    if (queue) {
+      try {
+        lines.push(...queue.flush(undefined))
+      } catch (error: any) {
+        lines.push(`CodeRabbit queue: ${error?.message ?? error}`)
+      }
+    }
+    return lines
   }
   const records = new Map(deps.records().map((r) => [r.branch, r]))
   const recordIssues = new Set([...records.values()].map((r) => r.issue))
@@ -438,7 +448,8 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
   // The shared CodeRabbit queue: sync this repo's PRs, then at most one ask.
   if (queue) {
     try {
-      lines.push(...queue.flush(prs.map((p) => p.number)))
+      // A full page may not be every open PR: then nothing is pruned.
+      lines.push(...queue.flush(prs.length >= OPEN_PR_LIMIT ? undefined : prs.map((p) => p.number)))
     } catch (error: any) {
       lines.push(`CodeRabbit queue: ${error?.message ?? error}`)
     }

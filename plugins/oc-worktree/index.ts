@@ -44,7 +44,7 @@ import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
-import { DEPENDENCY_LABEL, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
+import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
 import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
 import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
@@ -1979,7 +1979,7 @@ export default Plugin.define({
       now: () => Date.now(),
       records: () => listSlices<SliceRecord>(canonical),
       openPRs: () => {
-        const res = gh(canonical, "pr list --state open --limit 200 --json number,headRefName,isDraft,labels,author,body,title")
+        const res = gh(canonical, `pr list --state open --limit ${OPEN_PR_LIMIT} --json number,headRefName,isDraft,labels,author,body,title`)
         if (res.code !== 0) return "error"
         try {
           return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({

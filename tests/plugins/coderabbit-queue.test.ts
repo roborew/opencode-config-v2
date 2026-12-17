@@ -107,6 +107,7 @@ function machine() {
   }
   const queueDeps = (repo: string): QueueDeps => ({
     repo,
+    now: () => world.now,
     read: () => readQueue(file),
     update: (mutate) => updateQueue(file, mutate),
     post: (r, n, body) => {
@@ -163,7 +164,7 @@ describe("the shared queue file", () => {
     m.add("acme/api", 1, { comments: [notice(T0, T0)] })
     await m.round(0)
     const state = m.state()
-    expect(state.entries).toEqual([{ repo: "acme/api", pr: 1, queuedAt: T0, request: "@coderabbitai review" }])
+    expect(state.entries).toEqual([{ repo: "acme/api", pr: 1, queuedAt: T0, since: T0, request: "@coderabbitai review" }])
     expect(state.notBefore).toBe(T0 + 20 * MINUTE)
     expect(state.inFlight).toBeNull()
   })
@@ -353,5 +354,78 @@ describe("recovery", () => {
     await m.round(1)
     expect(m.state().entries.map((e) => `${e.repo}#${e.pr}`)).toEqual(before)
     expect(m.world.asks).toEqual([])
+  })
+})
+
+describe("review findings on PR 52", () => {
+  it("a review of a new head posted before the tick saw it is not treated as missing", async () => {
+    const m = machine()
+    const pr = m.add("acme/api", 9, { createdAt: iso(T0), reviews: [review(T0 + 5 * MINUTE)] })
+    await m.round(10) // head 1 seen at 10:45
+    pr.head = "head-9-2" // pushed at 10:50, reviewed at 10:51
+    pr.reviews = [review(T0 + 5 * MINUTE), review(T0 + 16 * MINUTE)]
+    await m.round(10) // first seen at 10:55
+    for (let i = 0; i < 8; i++) await m.round(10)
+    expect(m.state().entries).toEqual([])
+    expect(pr.labels).not.toContain(QUEUED_LABEL)
+  })
+
+  it("a review that lands after its ask timed out still ends the entry", async () => {
+    const m = machine()
+    const a = m.add("acme/api", 1, { comments: [notice(T0, T0, "5 minutes")] })
+    m.add("acme/web", 2, { comments: [notice(T0, T0 + MINUTE, "5 minutes")] })
+    await m.round(10)
+    expect(m.state().inFlight).toMatchObject({ pr: 1 })
+    // Only acme/web ticks for a while: #1's ask times out, and #2 is asked.
+    m.world.now += 20 * MINUTE
+    await m.tick("acme/web")
+    expect(m.state().entries.map((e) => e.pr)).toEqual([2, 1])
+    // CodeRabbit had reviewed #1 at minute 12, before acme/api saw it.
+    a.reviews = [review(T0 + 12 * MINUTE)]
+    await m.tick("acme/api")
+    expect(m.state().entries.map((e) => e.pr)).toEqual([2])
+    expect(a.labels).not.toContain(QUEUED_LABEL)
+  })
+
+  it("a failed post leaves no claim, and the next tick asks again", async () => {
+    const m = machine()
+    m.add("acme/api", 1, { comments: [notice(T0, T0, "5 minutes")] })
+    const deps = m.pipelineDeps("acme/api")
+    let fail = true
+    deps.queue = { ...deps.queue!, post: (r, n, body) => (fail ? false : (m.world.asks.push({ repo: r, pr: n, body, at: m.world.now }), true)) }
+    m.world.now += 10 * MINUTE
+    const lines = await pipelinePass(deps)
+    expect(lines.join("\n")).toContain("could not be posted")
+    expect(m.state().inFlight).toBeNull()
+    fail = false
+    m.world.now += 10 * MINUTE
+    await pipelinePass(deps)
+    expect(m.world.asks.map((x) => x.pr)).toEqual([1])
+  })
+
+  it("the ask's deadline starts when it is posted, not when the pass began", () => {
+    const m = machine()
+    let clock = T0
+    const session = queueSession({ ...m.queueDeps("acme/api"), now: () => clock }, T0)
+    updateQueue(m.file, () => ({ ...emptyQueue(), entries: [{ repo: "acme/api", pr: 1, queuedAt: T0, since: T0, request: "@coderabbitai review" }] }))
+    clock = T0 + 7 * MINUTE
+    session.flush(undefined)
+    expect(m.state().inFlight).toEqual({ repo: "acme/api", pr: 1, askedAt: T0 + 7 * MINUTE })
+  })
+
+  it("does not prune the queue from a full page of open PRs", async () => {
+    const m = machine()
+    updateQueue(m.file, () => ({ ...emptyQueue(), notBefore: T0 + HOUR, entries: [{ repo: "acme/api", pr: 999, queuedAt: T0, since: T0, request: "@coderabbitai review" }] }))
+    for (let n = 1; n <= 200; n++) m.add("acme/api", n, { reviews: [review(T0 - HOUR)] })
+    await m.tick("acme/api")
+    expect(m.state().entries.map((e) => e.pr)).toEqual([999])
+  })
+
+  it("queues only the first reviewer with a request; a second keeps the plain timeout", async () => {
+    const two = parseReviewConfig("review:\n  reviewers:\n    coderabbit: { kind: threads, authors: [\"coderabbitai[bot]\"], request: \"@coderabbitai review\" }\n    other: { kind: threads, authors: [other-bot], request: \"@other review\" }")
+    const { threadGate } = await import("../../plugins/oc-pr-monitor/lib")
+    const pr = { threads: [], checks: [], state: "OPEN", createdAt: iso(T0), reviews: [review(T0 + MINUTE)], comments: [] }
+    const gate = threadGate(pr, two.threads, T0 + 2 * HOUR, T0)
+    expect(gate).toMatchObject({ reviewed: ["coderabbit"], waiting: [], owed: [], notes: ["other did not review within 1 h"] })
   })
 })

@@ -1132,6 +1132,7 @@ describe("the shared CodeRabbit queue is the only asker (ADR 0032)", () => {
         },
         queue: {
           repo: "RoborewDev/blocshed",
+          now: () => h.world.now,
           read: () => readQueue(file),
           update: (mutate) => updateQueue(file, mutate),
           post: (repo, pr) => {

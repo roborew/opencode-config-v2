@@ -35,7 +35,10 @@ export const ASK_TIMEOUT_MINUTES = 15
 export type QueueEntry = {
   repo: string
   pr: number
+  /** its place in line (moved to now when an ask times out) */
   queuedAt: number
+  /** when it joined: a review after this ends the wait, wherever it stands in line */
+  since?: number
   /** the text to post: the repo's `request:` */
   request: string
   askTimeoutMinutes?: number
@@ -51,8 +54,12 @@ export type QueueState = {
   inFlight: QueueAsk | null
   /** no ask before this: the latest "available in N minutes" from any notice on any repo */
   notBefore: number
-  /** each open PR's head and when it was first seen there, for the missing-review timeout */
-  heads?: Record<string, { head: string; at: number }>
+  /**
+   * Each open PR's head, for the missing-review timeout: `at` is the earliest
+   * the head can have moved there (the last time the previous head was seen),
+   * `seenAt` the last time it was seen.
+   */
+  heads?: Record<string, { head: string; at: number; seenAt?: number }>
 }
 
 export const emptyQueue = (): QueueState => ({ entries: [], inFlight: null, notBefore: 0, heads: {} })
@@ -133,11 +140,16 @@ export type QueueObservation = {
   askTimeoutMinutes?: number
 }
 
-/** When the PR's head last moved, from the queue's record; 0 when it is not known yet. */
-export function headMovedAt(state: QueueState | undefined, repo: string, pr: number, head: string | undefined, now: number): number {
+/**
+ * The earliest the PR's head can have moved to `head`, from the queue's
+ * record; 0 when not known yet. A head not seen before moved after the
+ * previous head was last seen: that lower bound keeps a review CodeRabbit
+ * posted before this poll counting, so a reviewed head is never queued.
+ */
+export function headMovedAt(state: QueueState | undefined, repo: string, pr: number, head: string | undefined, _now?: number): number {
   const seen = state?.heads?.[key(repo, pr)]
   if (!seen || !head) return 0
-  return seen.head === head ? seen.at : now
+  return seen.head === head ? seen.at : seen.seenAt ?? seen.at
 }
 
 export function observe(state: QueueState | undefined, repo: string, pr: PRSnapshot & { number: number }, config: Pick<ReviewConfig, "threads">, now: number): QueueObservation | undefined {
@@ -193,8 +205,9 @@ export function syncRepo(input: QueueState, repo: string, observed: QueueObserva
     const id = key(repo, o.pr)
     if (o.head) {
       const seen = state.heads[id]
-      if (!seen) state.heads[id] = { head: o.head, at: o.openedAt }
-      else if (seen.head !== o.head) state.heads[id] = { head: o.head, at: now }
+      if (!seen) state.heads[id] = { head: o.head, at: o.openedAt, seenAt: now }
+      else if (seen.head !== o.head) state.heads[id] = { head: o.head, at: seen.seenAt ?? seen.at, seenAt: now }
+      else seen.seenAt = now
     }
     if (o.limit) state.notBefore = Math.max(state.notBefore, o.limit.until)
     const entry = state.entries.find((e) => same(e, { repo, pr: o.pr }))
@@ -214,8 +227,9 @@ export function syncRepo(input: QueueState, repo: string, observed: QueueObserva
         continue
       }
     } else if (entry) {
-      // Reviewed while it waited (say, CodeRabbit's own review of a new push).
-      if (!o.limit && o.lastReview > entry.queuedAt) {
+      // Reviewed while it waited (say, CodeRabbit's own review of a new push),
+      // or answered an ask that timed out before this repo saw the answer.
+      if (!o.limit && o.lastReview > (entry.since ?? entry.queuedAt)) {
         leave(o.pr, "CodeRabbit reviewed it", o.labelled)
         continue
       }
@@ -225,12 +239,12 @@ export function syncRepo(input: QueueState, repo: string, observed: QueueObserva
         lines.push(`PR #${o.pr}: CodeRabbit reviewed it; ${QUEUED_LABEL} removed`)
       } else {
         // The file was lost: back in line by when the label went on.
-        enqueue(state, { repo, pr: o.pr, queuedAt: o.labelAt || now, request: o.request, ...(o.askTimeoutMinutes ? { askTimeoutMinutes: o.askTimeoutMinutes } : {}) })
+        enqueue(state, { repo, pr: o.pr, queuedAt: o.labelAt || now, since: o.labelAt || now, request: o.request, ...(o.askTimeoutMinutes ? { askTimeoutMinutes: o.askTimeoutMinutes } : {}) })
         lines.push(`PR #${o.pr}: back in the CodeRabbit queue from its label`)
       }
       continue
     } else if (o.owed) {
-      enqueue(state, { repo, pr: o.pr, queuedAt: now, request: o.request, ...(o.askTimeoutMinutes ? { askTimeoutMinutes: o.askTimeoutMinutes } : {}) })
+      enqueue(state, { repo, pr: o.pr, queuedAt: now, since: now, request: o.request, ...(o.askTimeoutMinutes ? { askTimeoutMinutes: o.askTimeoutMinutes } : {}) })
       labels.push({ pr: o.pr, add: [QUEUED_LABEL], remove: [] })
       lines.push(`PR #${o.pr}: joined the CodeRabbit queue (${o.owed === "limited" ? "rate-limited" : "no review arrived"})`)
       continue
@@ -254,7 +268,7 @@ export function syncRepo(input: QueueState, repo: string, observed: QueueObserva
  * One drain step. An ask with no answer within its timeout goes to the back
  * of the line, so one stuck PR cannot hold the rest. Then, with nothing in
  * flight and no limit in force, the oldest entry is asked: at most one ask.
- * The caller posts `ask` after this state is written (the claim).
+ * The caller posts `ask` while it still holds the queue's lock (the claim).
  */
 export function drainStep(input: QueueState, now: number): { state: QueueState; ask?: QueueEntry; lines: string[] } {
   const state = structuredClone(input)
@@ -293,10 +307,16 @@ export interface QueueDeps {
   repo: string
   read(): QueueState | undefined
   update(mutate: (current: QueueState) => QueueState): QueueState
-  /** post the ask on a PR of any repo; false when gh reported a failure */
+  /**
+   * Post the ask on a PR of any repo; false when gh reported a failure. It
+   * runs under the queue's lock, so no other drain can expire or replace the
+   * claim while it posts.
+   */
   post(repo: string, pr: number, body: string): boolean
   /** add and remove labels on one of this repo's PRs */
   label(pr: number, add: string[], remove: string[]): boolean
+  /** the clock for the drain (the time an ask is claimed); default Date.now */
+  now?(): number
 }
 
 /** What the gates read from the queue during one pass. */
@@ -342,30 +362,23 @@ export function queueSession(deps: QueueDeps, now: number): QueueSession {
     flush(open) {
       let labels: LabelChange[] = []
       let lines: string[] = []
-      let ask: QueueEntry | undefined
-      let claim: QueueAsk | null = null
       deps.update((current) => {
         const synced = syncRepo(current, deps.repo, [...observed.values()], open, now)
-        const drained = drainStep(synced.state, now)
         labels = synced.labels
-        lines = [...synced.lines, ...drained.lines]
-        ask = drained.ask
-        claim = drained.ask ? drained.state.inFlight : null
-        return drained.state
+        lines = synced.lines
+        // The ask's clock starts now, not when this pass began reading GitHub.
+        const drained = drainStep(synced.state, deps.now?.() ?? Date.now())
+        lines.push(...drained.lines)
+        if (!drained.ask) return drained.state
+        // Claim and post under the lock: nothing can expire or replace the
+        // claim meanwhile. Not posted: no claim, and the next tick asks again.
+        if (deps.post(drained.ask.repo, drained.ask.pr, drained.ask.request)) return drained.state
+        lines.pop()
+        lines.push(`${drained.ask.repo}#${drained.ask.pr}: the ask could not be posted; retried next tick`)
+        return { ...drained.state, inFlight: null }
       })
       for (const change of labels) {
         if (!deps.label(change.pr, change.add, change.remove)) lines.push(`PR #${change.pr}: ${QUEUED_LABEL} could not be ${change.add.length ? "added" : "removed"}; retried next tick`)
-      }
-      if (ask && claim) {
-        const posted = claim as QueueAsk
-        if (!deps.post(ask.repo, ask.pr, ask.request)) {
-          // Not posted: release the claim so the next tick asks again.
-          deps.update((current) => {
-            if (current.inFlight && same(current.inFlight, posted) && current.inFlight.askedAt === posted.askedAt) current.inFlight = null
-            return current
-          })
-          lines.push(`${ask.repo}#${ask.pr}: the ask could not be posted; retried next tick`)
-        }
       }
       return lines
     },

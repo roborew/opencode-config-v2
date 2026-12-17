@@ -257,8 +257,9 @@ only thing that posts `@coderabbitai review` (the repo's `request:` text).
   asks for the oldest entry, at most one ask per tick across all repos. A
   review ends the entry and takes the label off; a new notice sets
   `notBefore` and keeps the PR first in line; no answer within 15 minutes
-  (`queue_ask_timeout_minutes`) sends it to the back, and it is not asked
-  again for an hour.
+  (`queue_ask_timeout_minutes`, counted from the post) sends it to the back,
+  and it is not asked again for an hour. The ask is claimed and posted under
+  the queue's lock, so two asks never overlap.
 - A queued PR stays `status:in-review` and never reaches
   `status:claude-review` or `status:merge-gate` until CodeRabbit has reviewed
   it. There is no give-up. `/autopilot status` and the tick report show
@@ -268,15 +269,18 @@ only thing that posts `@coderabbitai review` (the repo's `request:` text).
   `OC_CODERABBIT_QUEUE` overrides it). `entries` are oldest first,
   `inFlight` is the ask waiting for an answer, `notBefore` is when CodeRabbit
   is free again. It is changed only under `coderabbit-queue.json.lock`.
-- **Clear a stuck entry:** remove `coderabbit:queued` from the PR and
-  delete its entry from `entries` (and `inFlight`, if it names that PR) while
-  no tick runs, for example `jq` into a temp file and move it over. To hand it
-  straight to the next step instead, post `@coderabbitai review` yourself or
-  add `claude:skip`; a review landing clears the entry on the next tick.
+- **A stuck entry** is released only by a CodeRabbit review: the hold stays
+  until one lands after the PR joined. To get it reviewed sooner, post
+  `@coderabbitai review` on the PR yourself; once CodeRabbit submits its
+  review, the next tick takes the entry and the label off. `claude:skip`
+  does not release it. Deleting the entry or the label only resets its
+  place: while the review is still owed (an unanswered notice, or nothing
+  from CodeRabbit), the next tick queues the PR again, at the back.
 - **Lost or corrupt file:** delete it (an unreadable one is moved aside to
-  `coderabbit-queue.json.unreadable-<time>`). Each repo's next tick puts its
-  open PRs carrying `coderabbit:queued` back in line, by when the label went
-  on.
+  `coderabbit-queue.json.unreadable-<time>`). This resets the queue, it
+  releases nothing: each repo's next tick puts its open PRs carrying
+  `coderabbit:queued` back in line, by when the label went on, and every
+  hold stays until CodeRabbit reviews.
 
 **Labels** are created on first use; no repo needs them added by hand. The
 Claude-side merge gate should skip `status:changes-requested` and

@@ -13,8 +13,9 @@ export type ThreadsReviewer = {
   authors: string[]
   /**
    * The text the shared CodeRabbit queue posts to ask for a review (ADR 0032).
-   * A reviewer with a request is waited for through the queue: its rate limits
-   * and missing reviews hold the PR until it has reviewed.
+   * The first reviewer with a request is waited for through the queue: its
+   * rate limits and missing reviews hold the PR until it has reviewed. Any
+   * later one's request is never posted.
    */
   request?: string
   timeoutHours: number

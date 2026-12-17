@@ -101,7 +101,15 @@ const acquireRecovery = (lock: string): boolean => {
 
 const withLock = <T>(canonical: string, issue: number, task: () => T): T => {
   ensureDir(canonical)
-  const lock = lockPath(canonical, issue)
+  return withFileLock(lockPath(canonical, issue), task)
+}
+
+/**
+ * Run `task` holding an exclusive lock file (the record locks' scheme: a
+ * pid in an O_EXCL file, a dead owner's lock reclaimed). Shared with stores
+ * outside a checkout, such as the CodeRabbit queue (ADR 0032).
+ */
+export function withFileLock<T>(lock: string, task: () => T): T {
   let fd: number | undefined
   for (let attempt = 0; attempt < 500; attempt++) {
     try {
@@ -143,7 +151,7 @@ const withLock = <T>(canonical: string, issue: number, task: () => T): T => {
     }
     break
   }
-  if (fd === undefined) throw new Error(`timed out waiting for the slice #${issue} record lock`)
+  if (fd === undefined) throw new Error(`timed out waiting for the lock ${lock}`)
   try {
     return task()
   } finally {

@@ -63,9 +63,13 @@ another bot (ask for its login).
 Only propose entries for reviewers the user confirms are installed. Show the
 `review.reviewers` block first and apply it only on approval. With none, write no `review:` block.
 
-- **CodeRabbit:** `kind: threads`, `authors: ["coderabbitai[bot]"]`. Ask whether
-  automatic reviews run when a PR opens; if they don't, set
-  `request: "@coderabbitai review"`.
+- **CodeRabbit:** `kind: threads`, `authors: ["coderabbitai[bot]"]`,
+  `request: "@coderabbitai review"`. CodeRabbit reviews on its own when a PR
+  opens or its head moves (the repo's `.coderabbit.yaml`); nobody asks then.
+  `request:` is the text the shared CodeRabbit queue posts, and only the queue
+  posts it, after a rate limit or a missing review (ADR 0032). Drop any
+  `request_after_minutes` an older block has. The queue's PRs carry the
+  `coderabbit:queued` label.
 - **Kilo:** `kind: threads`, `authors: ["kilo-code-bot[bot]"]`. Say that Kilo
   often posts only a summary comment, not a PR review, when it finds nothing;
   READY then waits for the timeout and says Kilo did not review.
@@ -76,7 +80,8 @@ Only propose entries for reviewers the user confirms are installed. Show the
   it needs the Claude scheduled task, which lives outside this repo, and that
   without it the stage just times out to READY.
 - With a reviewer chosen, propose creating the labels it needs
-  (`status:claude-review`, `claude:skip`, `claude:rereview` for Claude) with
+  (`status:claude-review`, `claude:skip`, `claude:rereview` for Claude,
+  `coderabbit:queued` for CodeRabbit) with
   `gh label create`, after approval, using the descriptions in oc-github's
   `labels.json`.
 

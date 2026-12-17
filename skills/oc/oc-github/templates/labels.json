@@ -13,6 +13,7 @@
   "status:claude-review": "Waiting for the Claude review or verification.",
   "status:changes-requested": "Stage 3: opencode is answering the Claude review.",
   "status:conflict": "Conflicts with main: main is being merged in.",
+  "coderabbit:queued": "Waiting in the shared CodeRabbit queue; the merge gate holds this PR until CodeRabbit has reviewed it.",
   "status:merge-gate": "Stage 4: Claude signed off this version; the merge gate (hourly at :34) merges it or hands it to the owner.",
   "claude:needs-human": "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage.",
   "owner:approved": "Owner answered the items raised on this PR; the merge gate treats them as settled.",

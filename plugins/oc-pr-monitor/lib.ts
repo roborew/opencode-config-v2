@@ -174,13 +174,22 @@ export type ThreadGate = {
   waiting: string[]
   /** reviewers that have submitted a PR review, now or earlier */
   reviewed: string[]
-  /** reviewers due a request comment; `key` names the request (once per key) */
-  requests: (ThreadsReviewer & { key: string })[]
+  /**
+   * Queue reviewers (those with a `request`) whose review the shared queue
+   * must fetch (ADR 0032): their notice is newer than their last review, or
+   * nothing at all arrived within `timeout_hours`. Never asked from here.
+   */
+  owed: { name: string; why: "limited" | "missing" }[]
+  /** queue reviewers held for the queue: owed, or the PR carries coderabbit:queued */
+  queued: string[]
   /** reviewers given up on */
   notes: string[]
   /** reviewers whose bot said it is rate-limited, and when it can review again */
   limited: { name: string; until: number }[]
 }
+
+/** The overlay a PR carries while it waits in the shared CodeRabbit queue (ADR 0032). */
+export const QUEUED_LABEL = "coderabbit:queued"
 
 const LIMIT_NOTICE = /review limit reached|rate limited by coderabbit|rate limit exceeded/i
 
@@ -191,12 +200,19 @@ export function limitMinutes(body: string): number | undefined {
   return Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)
 }
 
+/** When an allowed author last submitted a review (0 when never). */
+export function lastReviewAt(snapshot: PRSnapshot, authors: string[]): number {
+  const allowed = byAuthor(authors)
+  return Math.max(0, ...(snapshot.reviews ?? []).filter((r) => allowed(r.author) && r.state.toUpperCase() !== "PENDING").map((r) => time(r.submittedAt)))
+}
+
 /**
  * A reviewer's rate-limit notice that is newer than its last review: the
  * review it owes is held back, not refused (ADR 0023). Its time is the
- * notice's last edit, since CodeRabbit edits its summary comment in place.
+ * notice's last edit, since CodeRabbit edits its summary comment in place;
+ * `until` is when the notice says it can review again.
  */
-export function limitNotice(snapshot: PRSnapshot, reviewer: ThreadsReviewer): { at: number; until: number } | undefined {
+export function limitNotice(snapshot: PRSnapshot, reviewer: Pick<ThreadsReviewer, "authors">): { at: number; until: number } | undefined {
   const allowed = byAuthor(reviewer.authors)
   const notice = (snapshot.comments ?? [])
     .filter((c) => allowed(c.author) && LIMIT_NOTICE.test(c.body))
@@ -204,24 +220,41 @@ export function limitNotice(snapshot: PRSnapshot, reviewer: ThreadsReviewer): { 
     .sort((x, y) => x.at - y.at)
     .at(-1)
   if (!notice) return undefined
-  const lastReview = Math.max(0, ...(snapshot.reviews ?? []).filter((r) => allowed(r.author) && r.state.toUpperCase() !== "PENDING").map((r) => time(r.submittedAt)))
-  if (lastReview >= notice.at) return undefined
+  if (lastReviewAt(snapshot, reviewer.authors) >= notice.at) return undefined
   return { at: notice.at, until: notice.at + (limitMinutes(notice.body) ?? 60) * 60_000 }
 }
 
-/** Whether a request comment for this reviewer was posted after `since`. */
-function requestedSince(snapshot: PRSnapshot, reviewer: ThreadsReviewer, since: number): boolean {
-  const text = reviewer.request?.trim()
-  if (!text) return false
-  return (snapshot.comments ?? []).some((c) => c.body.trim().startsWith(text) && time(c.createdAt) > since)
+/** Whether the bot did anything after `since`: a review, or a comment it posted or edited. */
+function activeSince(snapshot: PRSnapshot, authors: string[], since: number): boolean {
+  const allowed = byAuthor(authors)
+  if (lastReviewAt(snapshot, authors) > since) return true
+  // A review with no time on it (an older read) counts as fresh.
+  if ((snapshot.reviews ?? []).some((r) => allowed(r.author) && r.state.toUpperCase() !== "PENDING" && !r.submittedAt)) return true
+  return (snapshot.comments ?? []).some((c) => allowed(c.author) && time(c.updatedAt ?? c.createdAt) > since)
+}
+
+/** When the queue label was last added, if the PR carries it; undefined otherwise. */
+export function queuedLabelAt(snapshot: PRSnapshot): number | undefined {
+  if (!(snapshot.labels ?? []).includes(QUEUED_LABEL)) return undefined
+  return Math.max(0, ...(snapshot.labelEvents ?? []).filter((e) => e.name === QUEUED_LABEL).map((e) => time(e.createdAt)))
 }
 
 /**
  * Reviewed means a submitted PR review by an allowed author, on any head,
- * unless the reviewer has since said it is rate-limited: then the review it
- * owes is waited for. A rate-limited reviewer is asked again once the time it
- * gave has passed (once per notice), and given up on `rateLimitMaxHours`
- * after the PR opened or its last review.
+ * unless the reviewer has since said it is rate-limited.
+ *
+ * A reviewer with a `request` is fetched through the shared CodeRabbit queue
+ * (ADR 0032), and nothing here asks it. It is waited for, never given up on,
+ * while its rate-limit notice is newer than its last review, while the PR
+ * carries `coderabbit:queued` and no review has landed since, and when
+ * nothing at all came from it within `timeout_hours` of `since` (the PR
+ * opening or its head last moving): those are `owed`, and the queue asks.
+ * If it posted something (say "Review skipped") but no review, it is given
+ * up on at the timeout as before.
+ *
+ * Only the first reviewer with a `request` is the queue's; every other
+ * reviewer keeps the plain wait: its timeout, or the time its notice gives
+ * plus its timeout.
  */
 export function threadGate(
   snapshot: PRSnapshot,
@@ -229,33 +262,54 @@ export function threadGate(
   now: number,
   openedAt: number,
   alreadyReviewed: string[] = [],
+  /** when the head last moved, when known (the queue file records it) */
+  headMovedAt = 0,
 ): ThreadGate {
-  const gate: ThreadGate = { waiting: [], reviewed: [], requests: [], notes: [], limited: [] }
-  const submitted = (snapshot.reviews ?? []).filter((r) => r.state.toUpperCase() !== "PENDING")
+  const gate: ThreadGate = { waiting: [], reviewed: [], owed: [], queued: [], notes: [], limited: [] }
+  const since = Math.max(openedAt, headMovedAt)
+  const labelAt = queuedLabelAt(snapshot)
+  // The queue asks for one reviewer, the first with a `request` (CodeRabbit);
+  // any other keeps the plain wait.
+  const queueReviewer = reviewers.find((r) => r.request)
   for (const reviewer of reviewers) {
-    const allowed = byAuthor(reviewer.authors)
     const limit = limitNotice(snapshot, reviewer)
-    if (limit) {
-      const lastReview = Math.max(openedAt, ...submitted.filter((r) => allowed(r.author)).map((r) => time(r.submittedAt)))
-      const asked = requestedSince(snapshot, reviewer, limit.at)
-      if (now - lastReview >= (reviewer.rateLimitMaxHours ?? 6) * HOUR) {
-        gate.notes.push(`${reviewer.name} stayed rate-limited for ${reviewer.rateLimitMaxHours ?? 6} h`)
-      } else if (now >= limit.until + reviewer.timeoutHours * HOUR) {
+    const last = lastReviewAt(snapshot, reviewer.authors)
+    const allowed = byAuthor(reviewer.authors)
+    const reviewed = alreadyReviewed.includes(reviewer.name) || (snapshot.reviews ?? []).some((r) => allowed(r.author) && r.state.toUpperCase() !== "PENDING")
+    const timedOut = now - since >= reviewer.timeoutHours * HOUR
+    if (reviewer === queueReviewer) {
+      if (limit) {
+        gate.waiting.push(reviewer.name)
+        gate.limited.push({ name: reviewer.name, until: limit.until })
+        gate.owed.push({ name: reviewer.name, why: "limited" })
+        gate.queued.push(reviewer.name)
+      } else if (labelAt !== undefined && last <= labelAt) {
+        gate.waiting.push(reviewer.name) // queued: held until a review lands
+        gate.queued.push(reviewer.name)
+      } else if (timedOut && !activeSince(snapshot, reviewer.authors, since) && !(alreadyReviewed.includes(reviewer.name) && since === openedAt)) {
+        gate.waiting.push(reviewer.name)
+        gate.owed.push({ name: reviewer.name, why: "missing" })
+        gate.queued.push(reviewer.name)
+      } else if (reviewed) {
+        gate.reviewed.push(reviewer.name)
+      } else if (timedOut) {
+        gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h`)
+      } else {
+        gate.waiting.push(reviewer.name)
+      }
+    } else if (limit) {
+      if (now >= limit.until + reviewer.timeoutHours * HOUR) {
         gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h of its rate limit lifting`)
       } else {
         gate.waiting.push(reviewer.name)
         gate.limited.push({ name: reviewer.name, until: limit.until })
-        if (reviewer.request && now >= limit.until && !asked) gate.requests.push({ ...reviewer, key: `${reviewer.name}@${limit.at}` })
       }
-    } else if (alreadyReviewed.includes(reviewer.name) || submitted.some((r) => allowed(r.author))) {
+    } else if (reviewed) {
       gate.reviewed.push(reviewer.name)
     } else if (now - openedAt >= reviewer.timeoutHours * HOUR) {
       gate.notes.push(`${reviewer.name} did not review within ${reviewer.timeoutHours} h`)
     } else {
       gate.waiting.push(reviewer.name)
-      if (reviewer.request && now - openedAt >= reviewer.requestAfterMinutes * 60_000 && !requestedSince(snapshot, reviewer, openedAt - 1)) {
-        gate.requests.push({ ...reviewer, key: reviewer.name })
-      }
     }
   }
   return gate

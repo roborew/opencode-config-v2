@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { listSlices, readSlice, removeSlice, tryTickLock, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
+import { readQueue, updateQueue } from "../../plugins/shared/coderabbit-queue"
 import { casClaudeMemory, holdsSlotFromRecord, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
 import { failedOnlyNotStarted, feedbackKey, holdsSlot, INFRA_RESUME_NOTE, jobNotStarted, LABELS, pickIssues, runStarted, runTick, TICK_DEFAULTS, type TickDeps, type WorkflowJob, type WorkflowRun } from "../../plugins/oc-worktree/tick"
 
@@ -1085,5 +1086,77 @@ describe("infrastructure blockers clear once CI runs again (blocshed #149, #152)
     expect(runStarted([started(T0), notStarted], T0)).toBe(false)
     expect(failedOnlyNotStarted({ id: 1, createdAt: T0, status: "completed", conclusion: "failure" }, [notStarted, started(T0)])).toBe(true)
     expect(failedOnlyNotStarted({ id: 1, createdAt: T0, status: "completed", conclusion: "failure" }, [notStarted, started(T0, "failure")])).toBe(false)
+  })
+})
+
+describe("the shared CodeRabbit queue is the only asker (ADR 0032)", () => {
+  const RABBIT = parseReviewConfig(
+    ["---", "review:", "  reviewers:", "    coderabbit:", "      kind: threads", '      authors: ["coderabbitai[bot]"]', '      request: "@coderabbitai review"', "    claude:", "      kind: claude-contract", "      authors: [roborew]", "---", ""].join("\n"),
+    REVIEW_DEFAULTS,
+  )
+  const limited = (editedAt: number) => ({
+    author: "coderabbitai[bot]",
+    createdAt: new Date(T0).toISOString(),
+    updatedAt: new Date(editedAt).toISOString(),
+    body: "> ## Review limit reached\n> **Next included review available in 20 minutes.**",
+  })
+
+  it("the tick (monitor down) and the label pass post nothing; the drain asks once, after notBefore", async () => {
+    const h = harness({ config: RABBIT })
+    const dir = mkdtempSync(join(tmpdir(), "queue-"))
+    tempDirs.push(dir)
+    const file = join(dir, "coderabbit-queue.json")
+    const asks: { repo: string; pr: number }[] = []
+    const pipelineComments: number[] = []
+    // The slice PR (#77) and a PR no record owns (#80), both bounced by CodeRabbit.
+    const slicePR = prView({ comments: [limited(T0)] })
+    const orphan = prView({ number: 80, headRefName: "feature/x", comments: [limited(T0)] })
+    h.world.prs.set(73, slicePR)
+    const prLabels = new Map<number, string[]>()
+    const deps = () => {
+      const d = h.deps()
+      d.pipeline = {
+        now: () => h.world.now,
+        records: () => listSlices<SliceRecord>(h.canonical),
+        openPRs: () => [slicePR, orphan].map((p) => ({ number: p.number, headRefName: p.headRefName, isDraft: false, labels: p.labels ?? [], author: "roborew", bot: false, body: "" })),
+        prView: async (n) => (n === 80 ? orphan : slicePR),
+        projectReviewConfig: () => RABBIT,
+        issue: () => undefined,
+        label: (_t, n, add, remove) => {
+          prLabels.set(n, [...(prLabels.get(n) ?? []).filter((l) => !remove.includes(l)), ...add])
+          return true
+        },
+        comment: (n) => {
+          pipelineComments.push(n)
+          return true
+        },
+        queue: {
+          repo: "RoborewDev/blocshed",
+          now: () => h.world.now,
+          read: () => readQueue(file),
+          update: (mutate) => updateQueue(file, mutate),
+          post: (repo, pr) => {
+            asks.push({ repo, pr })
+            return true
+          },
+          label: (n, add, remove) => {
+            const p = n === 80 ? orphan : slicePR
+            p.labels = [...(p.labels ?? []).filter((l) => !remove.includes(l)), ...add]
+            return true
+          },
+        },
+      }
+      return d
+    }
+    for (let i = 0; i < 6; i++) {
+      await runTick(deps())
+      h.world.now += 5 * MINUTE
+    }
+    expect(h.world.comments.filter((c) => c.body.includes("@coderabbitai"))).toEqual([])
+    expect(pipelineComments).toEqual([])
+    expect(asks).toEqual([{ repo: "RoborewDev/blocshed", pr: 77 }])
+    expect(h.record()!.state).toBe("in-review")
+    expect(h.record()!.waiting).toMatch(/coderabbit \(queued, asked at \d\d:\d\d UTC\)/)
+    expect(h.labelled(LABELS.claudeReview, "add")).toEqual([])
   })
 })

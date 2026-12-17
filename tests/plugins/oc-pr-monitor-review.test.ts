@@ -26,8 +26,7 @@ const fullConfig = `review:
     coderabbit:
       kind: threads                     # findings arrive as review threads
       authors: ["coderabbitai[bot]"]    # a PR review by one of these counts as "reviewed"
-      request: "@coderabbitai review"   # optional: posted once if no review yet
-      request_after_minutes: 15
+      request: "@coderabbitai review"   # optional: only the shared queue posts it
       timeout_hours: 1                  # carry on without it after this
     claude:
       kind: claude-contract             # findings arrive as a v1 contract comment
@@ -120,7 +119,7 @@ describe("review config", () => {
     const config = parseReviewConfig(frontMatter(fullConfig))
     expect(config.errors).toEqual([])
     expect(config.threads).toEqual([
-      { name: "coderabbit", kind: "threads", authors: ["coderabbitai[bot]"], request: "@coderabbitai review", requestAfterMinutes: 15, timeoutHours: 1, rateLimitMaxHours: 6 },
+      { name: "coderabbit", kind: "threads", authors: ["coderabbitai[bot]"], request: "@coderabbitai review", timeoutHours: 1, queueAskTimeoutMinutes: 15 },
     ])
     expect(config.claude).toEqual({ name: "claude", kind: "claude-contract", authors: ["owner-login"], timeoutHours: 3 })
   })
@@ -128,10 +127,10 @@ describe("review config", () => {
   it("applies plugin-option defaults and accepts flow and block-list forms", () => {
     const config = parseReviewConfig(
       frontMatter('review:\n  reviewers:\n    kilo: { kind: threads, authors: ["kilo-code[bot]"] }\n    claude:\n      kind: claude-contract\n      authors:\n        - owner-login\ntest_globs: ["tests/**"]'),
-      { requestAfterMinutes: 5, threadsTimeoutHours: 2, claudeTimeoutHours: 6 },
+      { threadsTimeoutHours: 2, claudeTimeoutHours: 6 },
     )
     expect(config.errors).toEqual([])
-    expect(config.threads[0]).toMatchObject({ requestAfterMinutes: 5, timeoutHours: 2 })
+    expect(config.threads[0]).toMatchObject({ timeoutHours: 2 })
     expect(config.claude).toMatchObject({ authors: ["owner-login"], timeoutHours: 6 })
   })
 
@@ -166,7 +165,7 @@ describe("review config", () => {
     ["missing authors", "    bot: { kind: threads }"],
     ["non-positive timeout", "    bot: { kind: threads, authors: [a], timeout_hours: 0 }"],
     ["non-numeric timeout", "    bot: { kind: claude-contract, authors: [a], timeout_hours: soon }"],
-    ["non-positive request delay", "    bot: { kind: threads, authors: [a], request_after_minutes: -1 }"],
+    ["non-positive queue ask timeout", "    bot: { kind: threads, authors: [a], queue_ask_timeout_minutes: -1 }"],
     ["two claude reviewers", "    a: { kind: claude-contract, authors: [a] }\n    b: { kind: claude-contract, authors: [b] }"],
     ["unsafe reviewer name", '    "bo$(t)": { kind: threads, authors: [a] }'],
   ])("treats %s as no gates and reports it", (_label, reviewers) => {
@@ -212,7 +211,7 @@ describe("thread-reviewer gate", () => {
     threadGate(snapshot, reviewers, T0 + minutes * 60_000, T0, reviewed)
 
   it("waits until a PR review from an allowed author exists", () => {
-    expect(run(snap(), 1)).toMatchObject({ waiting: ["coderabbit"], reviewed: [], requests: [] })
+    expect(run(snap(), 1)).toMatchObject({ waiting: ["coderabbit"], reviewed: [], owed: [] })
     expect(run(snap({ reviews: [{ author: "coderabbitai[bot]", state: "CHANGES_REQUESTED" }] }), 1)).toMatchObject({ waiting: [], reviewed: ["coderabbit"] })
     expect(run(snap({ reviews: [{ author: "someone", state: "APPROVED" }] }), 1).waiting).toEqual(["coderabbit"])
   })
@@ -226,16 +225,34 @@ describe("thread-reviewer gate", () => {
     expect(run(snapshot, 1).waiting).toEqual(["coderabbit"])
   })
 
-  it("asks for the request comment after the delay", () => {
-    expect(run(snap(), 14).requests).toEqual([])
-    expect(run(snap(), 15).requests.map((r) => r.request)).toEqual(["@coderabbitai review"])
+  it("never asks: nothing is owed to the queue before the timeout", () => {
+    expect(run(snap(), 15)).toMatchObject({ waiting: ["coderabbit"], owed: [] })
   })
 
-  it("stops waiting after the timeout", () => {
+  it("owes the queue a review when nothing at all arrived within the timeout, and holds the PR", () => {
     const gate = run(snap(), 61)
-    expect(gate.waiting).toEqual([])
-    expect(gate.requests).toEqual([])
-    expect(gate.notes).toEqual(["coderabbit did not review within 1 h"])
+    expect(gate).toMatchObject({ waiting: ["coderabbit"], owed: [{ name: "coderabbit", why: "missing" }], notes: [] })
+  })
+
+  it("gives up at the timeout when CodeRabbit posted something but no review", () => {
+    const gate = run(snap({ comments: [{ author: "coderabbitai[bot]", createdAt: at(0.1), body: "Review skipped" }] }), 61)
+    expect(gate).toMatchObject({ waiting: [], owed: [], notes: ["coderabbit did not review within 1 h"] })
+  })
+
+  it("times a missing review from the head's last move, after an earlier review", () => {
+    const reviews = [{ author: "coderabbitai[bot]", state: "COMMENTED", submittedAt: at(0.2) }]
+    const moved = T0 + 2 * HOUR
+    const gate = (minutes: number) => threadGate(snap({ reviews }), reviewers, T0 + minutes * 60_000, T0, [], moved)
+    expect(gate(150)).toMatchObject({ waiting: [], reviewed: ["coderabbit"] })
+    expect(gate(181)).toMatchObject({ waiting: ["coderabbit"], owed: [{ name: "coderabbit", why: "missing" }] })
+  })
+
+  it("holds a PR carrying coderabbit:queued until a review lands after the label", () => {
+    const labelled = { labels: ["coderabbit:queued"], labelEvents: [{ name: "coderabbit:queued", createdAt: at(1) }] }
+    const old = [{ author: "coderabbitai[bot]", state: "COMMENTED", submittedAt: at(0.2) }]
+    expect(run(snap({ ...labelled, reviews: old }), 70)).toMatchObject({ waiting: ["coderabbit"], queued: ["coderabbit"] })
+    const fresh = [...old, { author: "coderabbitai[bot]", state: "COMMENTED", submittedAt: at(1.5) }]
+    expect(run(snap({ ...labelled, reviews: fresh }), 100)).toMatchObject({ waiting: [], reviewed: ["coderabbit"] })
   })
 
   it("remembers a review that has dropped out of the fetched window", () => {
@@ -264,18 +281,10 @@ describe("a rate-limited thread reviewer (ADR 0023)", () => {
     expect(limitMinutes("no time given")).toBeUndefined()
   })
 
-  it("waits for the limit to lift instead of giving up at the usual timeout", () => {
+  it("holds the PR for the queue instead of giving up at the usual timeout", () => {
     const gate = run(snap({ comments: [asked(15), limited(16, "90 minutes")] }), 70)
-    expect(gate).toMatchObject({ waiting: ["coderabbit"], requests: [], notes: [] })
+    expect(gate).toMatchObject({ waiting: ["coderabbit"], owed: [{ name: "coderabbit", why: "limited" }], notes: [] })
     expect(gate.limited).toEqual([{ name: "coderabbit", until: T0 + 106 * 60_000 }])
-  })
-
-  it("asks again once the limit has lifted, once per notice", () => {
-    expect(run(snap({ comments: [asked(15), limited(16)] }), 36).requests.map((r) => r.key)).toEqual([`coderabbit@${T0 + 16 * 60_000}`])
-    expect(run(snap({ comments: [asked(15), limited(16), asked(37)] }), 40).requests).toEqual([])
-    // Still limited: CodeRabbit edits the notice again, and the next ask is due when that lifts.
-    const again = run(snap({ comments: [asked(15), asked(37), limited(38)] }), 58)
-    expect(again.requests.map((r) => r.key)).toEqual([`coderabbit@${T0 + 38 * 60_000}`])
   })
 
   it("a review after the notice ends the wait", () => {
@@ -288,9 +297,14 @@ describe("a rate-limited thread reviewer (ADR 0023)", () => {
     expect(run(snap({ comments: [limited(100)], reviews }), 105, ["coderabbit"])).toMatchObject({ waiting: ["coderabbit"], reviewed: [] })
   })
 
-  it("gives up after rate_limit_max_hours, or an hour after the limit lifted with no review", () => {
-    expect(run(snap({ comments: [limited(300, "90 minutes")] }), 361).notes).toEqual(["coderabbit stayed rate-limited for 6 h"])
-    expect(run(snap({ comments: [limited(16)], }), 97).notes).toEqual(["coderabbit did not review within 1 h of its rate limit lifting"])
+  it("never gives up on a queued reviewer (no rate_limit_max_hours, no lift timeout)", () => {
+    expect(run(snap({ comments: [limited(300, "90 minutes")] }), 2000)).toMatchObject({ waiting: ["coderabbit"], notes: [] })
+    expect(run(snap({ comments: [limited(16)] }), 97)).toMatchObject({ waiting: ["coderabbit"], notes: [] })
+  })
+
+  it("a reviewer outside the queue (no request) is still given up on after its limit lifts", () => {
+    const kilo = parseReviewConfig(frontMatter("review:\n  reviewers:\n    kilo: { kind: threads, authors: [\"coderabbitai[bot]\"] }")).threads
+    expect(threadGate(snap({ comments: [limited(16)] }), kilo, T0 + 97 * 60_000, T0).notes).toEqual(["kilo did not review within 1 h of its rate limit lifting"])
   })
 })
 

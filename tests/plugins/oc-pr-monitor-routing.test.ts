@@ -747,7 +747,6 @@ describe("PR monitor coordinator lifecycle", () => {
       "      kind: threads",
       '      authors: ["coderabbitai[bot]"]',
       '      request: "@coderabbitai review"',
-      "      request_after_minutes: 15",
       "      timeout_hours: 1",
       "    claude:",
       "      kind: claude-contract",
@@ -845,7 +844,7 @@ describe("PR monitor coordinator lifecycle", () => {
       expect(m.posted).toEqual([])
     })
 
-    it("runs the whole cycle: await reviewer, request once, review, response, verify, READY", async () => {
+    it("runs the whole cycle: await reviewer, never ask, review, response, verify, READY", async () => {
       const m = await start(reviewers)
       m.pr.comments = [{ createdAt: new Date().toISOString(), body: "Review skipped", author: { __typename: "Bot", login: "coderabbitai" } }]
       await m.tick()
@@ -855,7 +854,8 @@ describe("PR monitor coordinator lifecycle", () => {
       await m.tick(1)
       await m.watch()
       await m.tick()
-      expect(m.posted).toEqual([["pr", "comment", "12", "--body", "@coderabbitai review"]])
+      // Only the shared CodeRabbit queue asks (ADR 0032); the monitor waits.
+      expect(m.posted).toEqual([])
       expect(m.prompt).not.toHaveBeenCalled()
 
       m.pr.reviews = [botReview]
@@ -913,8 +913,18 @@ describe("PR monitor coordinator lifecycle", () => {
       expect(m.prompts("coordinator").at(-1)).toContain("claude:rereview")
     })
 
+    it("holds a PR CodeRabbit never answered for the queue, asking nothing itself", async () => {
+      const m = await start(reviewers)
+      await m.tick(61)
+      await m.tick(240)
+      expect(m.state()).toBe("in-review")
+      expect(m.posted).toEqual([])
+      expect(m.readyComments()).toEqual([])
+    })
+
     it("names a thread reviewer that timed out, and times out the Claude stage", async () => {
       const m = await start(reviewers)
+      m.pr.comments = [{ createdAt: new Date(Date.now() + MINUTE).toISOString(), body: "Review skipped", author: { __typename: "Bot", login: "coderabbitai" } }]
       await m.tick(61)
       expect(m.state()).toBe("claude-review")
       await m.tick(179)

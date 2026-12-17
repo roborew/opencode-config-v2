@@ -90,6 +90,9 @@ decision puts it on. `claude:rereview` still asks for a fresh full review.
 
 ## A rate-limited CodeRabbit is waited for, then asked again
 
+Superseded by [0032](0032-one-shared-coderabbit-queue.md): a shared queue is
+now the only thing that asks CodeRabbit, and a queued PR is never given up on.
+
 On 10 Dec 2026 CodeRabbit's free tier ran out several times an evening. Its
 answer, "Review limit reached… next review available in N minutes", is an
 edit to its summary comment, not a review, so the monitor ignored it: it asked

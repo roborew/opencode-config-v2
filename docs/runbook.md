@@ -88,9 +88,11 @@ Off by default. A repo opts in through `AGENTS.md` front matter (ask
 `repo-setup`, or copy the commented example in `templates/repo/AGENTS.md`):
 
 - `kind: threads` — READY waits until that reviewer has submitted a PR review
-  on any head (comments and check runs don't count). `request` is posted once
-  after `request_after_minutes`; after `timeout_hours` READY goes ahead and
-  says the reviewer did not review.
+  on any head (comments and check runs don't count). Without a `request`,
+  after `timeout_hours` READY goes ahead and says the reviewer did not review.
+  With one (CodeRabbit), nothing ever asks on a normal push: CodeRabbit
+  reviews on its own, and a rate limit or a missing review puts the PR in the
+  shared CodeRabbit queue (below).
   Kilo (`kilo-code-bot[bot]`) is set up the same way, with one limit: on a
   clean PR it often posts only a summary comment, so the gate waits out its
   timeout.
@@ -240,6 +242,45 @@ backlog (every `status:*` label plus `claude:rereview` and `claude:needs-human`
 come off; `priority:*`, `area:*`, `risk:*` and the other planning labels stay). Re-size the issues, mark them `status:ready`, then
 `/autopilot on`. Merged slices are skipped (they are finished, not
 abandoned).
+
+**The shared CodeRabbit queue** (ADR 0032). CodeRabbit's rate limit covers
+the whole account, so one queue, shared by every repo on the server, is the
+only thing that posts `@coderabbitai review` (the repo's `request:` text).
+
+- A PR joins it, and gets `coderabbit:queued`, when CodeRabbit's rate-limit
+  notice is newer than its last review on that PR, or when nothing at all
+  came from CodeRabbit within `timeout_hours` of the PR opening or its head
+  moving. It joins once: CodeRabbit editing the same notice again does not
+  re-queue it or move it, and it keeps its place across pushes.
+- Every tick syncs its own repo's PRs and then drains: with no ask in flight
+  and the newest notice's "available in N minutes" passed (`notBefore`), it
+  asks for the oldest entry, at most one ask per tick across all repos. A
+  review ends the entry and takes the label off; a new notice sets
+  `notBefore` and keeps the PR first in line; no answer within 15 minutes
+  (`queue_ask_timeout_minutes`, counted from the post) sends it to the back,
+  and it is not asked again for an hour. The ask is claimed and posted under
+  the queue's lock, so two asks never overlap.
+- A queued PR stays `status:in-review` and never reaches
+  `status:claude-review` or `status:merge-gate` until CodeRabbit has reviewed
+  it. There is no give-up. `/autopilot status` and the tick report show
+  "coderabbit (queued, position 3, next ask after 19:40 UTC)".
+- The queue lives in one file, `$XDG_DATA_HOME/opencode/coderabbit-queue.json`
+  (on the server `/var/opencode-xdg/opencode/coderabbit-queue.json`;
+  `OC_CODERABBIT_QUEUE` overrides it). `entries` are oldest first,
+  `inFlight` is the ask waiting for an answer, `notBefore` is when CodeRabbit
+  is free again. It is changed only under `coderabbit-queue.json.lock`.
+- **A stuck entry** is released only by a CodeRabbit review: the hold stays
+  until one lands after the PR joined. To get it reviewed sooner, post
+  `@coderabbitai review` on the PR yourself; once CodeRabbit submits its
+  review, the next tick takes the entry and the label off. `claude:skip`
+  does not release it. Deleting the entry or the label only resets its
+  place: while the review is still owed (an unanswered notice, or nothing
+  from CodeRabbit), the next tick queues the PR again, at the back.
+- **Lost or corrupt file:** delete it (an unreadable one is moved aside to
+  `coderabbit-queue.json.unreadable-<time>`). This resets the queue, it
+  releases nothing: each repo's next tick puts its open PRs carrying
+  `coderabbit:queued` back in line, by when the label went on, and every
+  hold stays until CodeRabbit reviews.
 
 **Labels** are created on first use; no repo needs them added by hand. The
 Claude-side merge gate should skip `status:changes-requested` and

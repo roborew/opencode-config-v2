@@ -43,7 +43,8 @@ import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionP
 import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { fetchPRView } from "../shared/pr-fetch"
-import { DEPENDENCY_LABEL, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
+import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
+import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
 import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
 import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
@@ -1978,7 +1979,7 @@ export default Plugin.define({
       now: () => Date.now(),
       records: () => listSlices<SliceRecord>(canonical),
       openPRs: () => {
-        const res = gh(canonical, "pr list --state open --limit 200 --json number,headRefName,isDraft,labels,author,body,title")
+        const res = gh(canonical, `pr list --state open --limit ${OPEN_PR_LIMIT} --json number,headRefName,isDraft,labels,author,body,title`)
         if (res.code !== 0) return "error"
         try {
           return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
@@ -2044,6 +2045,19 @@ export default Plugin.define({
         const flags = [...add.map((l) => `--add-label ${shellQuote(l)}`), ...remove.map((l) => `--remove-label ${shellQuote(l)}`)].join(" ")
         if (!flags) return true
         return gh(canonical, `${target} edit ${number} ${flags}`).code === 0
+      },
+      // The shared CodeRabbit queue (ADR 0032): one file for every repo on
+      // this machine; the ask may be for a PR of another repo, hence -R.
+      queue: {
+        repo: `${slug.owner}/${slug.name}`,
+        read: () => readQueue(queuePath()),
+        update: (mutate) => updateQueue(queuePath(), mutate),
+        post: (repo, number, body) => gh(canonical, `pr comment ${number} -R ${shellQuote(repo)} --body ${shellQuote(body)}`).code === 0,
+        label: (number, add, remove) => {
+          for (const label of add) ensureNewLabel(label)
+          const flags = [...add.map((l) => `--add-label ${shellQuote(l)}`), ...remove.map((l) => `--remove-label ${shellQuote(l)}`)].join(" ")
+          return !flags || gh(canonical, `pr edit ${number} ${flags}`).code === 0
+        },
       },
     })
 

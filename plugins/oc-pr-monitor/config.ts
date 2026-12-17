@@ -11,11 +11,16 @@ export type ThreadsReviewer = {
   name: string
   kind: "threads"
   authors: string[]
+  /**
+   * The text the shared CodeRabbit queue posts to ask for a review (ADR 0032).
+   * The first reviewer with a request is waited for through the queue: its
+   * rate limits and missing reviews hold the PR until it has reviewed. Any
+   * later one's request is never posted.
+   */
   request?: string
-  requestAfterMinutes: number
   timeoutHours: number
-  /** give up on a rate-limited reviewer this long after the PR opened or its last review */
-  rateLimitMaxHours?: number
+  /** how long the queue waits for an answer to its ask before it moves on (default 15) */
+  queueAskTimeoutMinutes?: number
 }
 
 export type ClaudeReviewer = {
@@ -32,13 +37,11 @@ export type ReviewConfig = {
 }
 
 export type ReviewDefaults = {
-  requestAfterMinutes: number
   threadsTimeoutHours: number
   claudeTimeoutHours: number
 }
 
 export const REVIEW_DEFAULTS: ReviewDefaults = {
-  requestAfterMinutes: 15,
   threadsTimeoutHours: 1,
   claudeTimeoutHours: 3,
 }
@@ -226,9 +229,8 @@ export function parseReviewConfig(frontMatter: string, defaults: ReviewDefaults 
         kind: "threads",
         authors,
         request: typeof entry.request === "string" && entry.request ? entry.request : undefined,
-        requestAfterMinutes: positive("request_after_minutes", defaults.requestAfterMinutes),
         timeoutHours: positive("timeout_hours", defaults.threadsTimeoutHours),
-        rateLimitMaxHours: positive("rate_limit_max_hours", 6),
+        queueAskTimeoutMinutes: positive("queue_ask_timeout_minutes", 15),
       })
     } else if (entry.kind === "claude-contract") {
       claude.push({ name, kind: "claude-contract", authors, timeoutHours: positive("timeout_hours", defaults.claudeTimeoutHours) })

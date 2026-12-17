@@ -86,6 +86,31 @@ One slice = one issue = one worktree off `origin/main` on branch
   `claude:no-automerge`) stay. It is not started again until it is marked
   `status:ready`. Merged slices are skipped.
 
+- `docpr_publish({ branch, message, files?, replace?, remove?, title?, body? })`
+  — from the main checkout. The only way a planning document (`docs/prd`,
+  `docs/spec`, `docs/roadmap`, `docs/decisions`) reaches GitHub: a worktree
+  under the slice worktree root off a fresh `origin/main` (or the existing PR
+  branch), commit, push, open the PR if the branch has none, then remove the
+  worktree and the local branch. A failed run removes its worktree too; only an
+  unpushed commit keeps its local branch. Returns the PR URL and full head SHA.
+
+## The main checkout stays on main
+
+- **Guard.** Every shell tool call is checked before it runs. In the main
+  checkout it refuses `git checkout`/`git switch` to anything but `main`,
+  `git branch <new>` (and rename/copy/force), `git commit`, `cherry-pick`,
+  `revert`, `am`, `rebase`, a `merge`/`pull` without `--ff-only`,
+  `gh pr checkout`, and any `>`/`>>`/`tee` that writes a file into the working
+  tree. The refusal says to use a worktree (`docpr_publish` or `slice_start`)
+  and a temp directory (`mktemp -d`). Slice and doc worktrees are not affected.
+- **Sync.** The first prompt of each session in the main checkout, and every
+  slice tick, checks it: off `main` with no uncommitted change to a tracked
+  file → switched back to `main` (the other branch is kept); behind
+  `origin/main` and clean → fast-forwarded. A dirty checkout, local commits on
+  `main`, untracked files and leftover `spec/*`, `docs/*`, `audit/*` or
+  `backup/*` branches are only reported, as an `[oc-worktree] main checkout:`
+  note. Nothing is stashed, reset or deleted.
+
 ## Rules
 
 - `slice_start`, `slice_status`, `slice_message`, `slice_sync`, `slice_finish`,

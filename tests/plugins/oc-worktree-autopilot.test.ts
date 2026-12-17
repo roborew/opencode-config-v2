@@ -72,8 +72,12 @@ describe("/autopilot on and off", () => {
     writeSlice(canonical, { issue: 5, title: "x", labels: [], branch: "slice/5-x", directory: "/nowhere", state: "building", createdAt: 1 } as any)
     const result = await tick("run")
     expect(result.content).toMatch(/^off \(never turned on in this project\): no slice work done/)
-    const commands = mocks.execSync.mock.calls.map((c) => String(c[0]))
-    expect(commands.every((c) => /^gh repo view /.test(c))).toBe(true)
+    // The main-checkout check runs on every tick, also with autopilot off;
+    // with no readable branch it stops at its one probe.
+    const all = mocks.execSync.mock.calls.map((c) => String(c[0]))
+    const probe = "git 'rev-parse' '--abbrev-ref' 'HEAD'"
+    expect(all.filter((c) => c === probe)).toHaveLength(1)
+    expect(all.filter((c) => c !== probe).every((c) => /^gh repo view /.test(c))).toBe(true)
   })
 
   it("with the autopilot off, still labels an orphaned PR, and wakes or starts nothing", async () => {

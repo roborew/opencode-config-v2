@@ -16,8 +16,9 @@ between worktrees.
    Plan first runs the quick read-only project health check on the repo's
    `AGENTS.md`, test contract, and lint/typecheck declarations, and records any
    gap as an explicit remediation item in the spec. Plan then writes
-   `docs/spec/<slug>.md` after the interview, commits it on `spec/<slug>`, opens
-   the spec PR as the review surface, posts the labelled approval request, and
+   `docs/spec/<slug>.md` after the interview, publishes it with `docpr_publish`
+   on `spec/<slug>` (its own worktree off a fresh `origin/main`; the main
+   checkout stays on `main`), opens the spec PR as the review surface, posts the labelled approval request, and
    starts the read-only watcher. The spec PR may be opened before approval; it is
    never merged by an agent.
 2. **Approve the spec** — reply **approve** in the Plan chat. The

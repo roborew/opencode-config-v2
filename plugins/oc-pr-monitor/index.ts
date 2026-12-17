@@ -18,7 +18,7 @@ import {
   type PRSnapshot,
   type WakeSummary,
 } from "./lib"
-import { casClaudeMemory, claimNotice, isClaimed, settleNotice, issueStatus, overlaysAfter, statusRemovalLabels, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
+import { claimNotice, shareClaudeWrite, isClaimed, settleNotice, issueStatus, overlaysAfter, statusRemovalLabels, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { STATUS_ONLY } from "../oc-worktree/owner-decision"
@@ -299,12 +299,22 @@ export default Plugin.define({
     }
 
     /** Write this watch's Claude memory to the slice record the tick reads. */
-    const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"]) =>
+    // handoffClearedAt is the tick's (pipeline staleHandoff): carried over, or
+    // set here when a late Claude comment reopens a timed-out stage.
+    // Returns the memory written when the compare-and-set held, or undefined
+    // when another writer (the tick) changed it first: the caller's decision is
+    // then stale and must not be carried further this poll.
+    const shareClaude = (watch: WatchRecord, observed: SliceRecord["claude"], handoffClearedAt?: number): { written: SliceRecord["claude"] } | undefined => {
+      let written: { written: SliceRecord["claude"] } | undefined
       updateSlice<SliceRecord>(canonical, watch.slice, (current) => {
         if (!current) return current
         const next = { since: watch.claudeSince, phase: watch.claudePhase, closedAt: watch.claudeClosedAt, closedHead: watch.claudeClosedHead, note: watch.claudeNote, wokenFor: watch.claudeWokenFor }
-        return { ...current, claude: casClaudeMemory(current.claude, observed, next) }
+        const result = shareClaudeWrite(current.claude, observed, next, handoffClearedAt)
+        if (result.written) written = { written: result.written }
+        return { ...current, claude: result.claude }
       })
+      return written
+    }
 
     // The label stays: the slice tick swaps it for the next stage label in
     // one edit (ADR 0023), so the PR is never left without one.
@@ -718,7 +728,14 @@ export default Plugin.define({
         })
         if (claude.reopened) {
           watch.claudeClosedAt = watch.claudeClosedHead = watch.claudeNote = watch.claudeSince = watch.claudeWokenFor = undefined
-          shareClaude(watch, sharedClaude)
+          const shared = shareClaude(watch, sharedClaude, claude.late ? now : undefined)
+          if (!shared) {
+            // The tick moved the shared memory first: this decision was made on
+            // an old reading. Drop it and decide again on the next poll.
+            await save(watch)
+            return
+          }
+          sharedClaude = shared.written
         }
       }
       watch.gateStatus = reviewers.waiting.length
@@ -740,7 +757,8 @@ export default Plugin.define({
         if (watch.claudeSince === undefined || watch.claudePhase !== claude.phase) {
           watch.claudeSince = now
           watch.claudePhase = claude.phase
-          shareClaude(watch, sharedClaude)
+          const shared = shareClaude(watch, sharedClaude)
+          if (shared) sharedClaude = shared.written
         }
         setPRLabel(watch, true)
         resetReady(watch, observed)

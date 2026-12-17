@@ -318,7 +318,9 @@ export function decide(input: {
   const notes = [...reviewers.notes]
   if (config.claude) {
     const gate = claudeGate({ snapshot: pr, reviewer: config.claude, pr: pr.number, now, memory })
-    if (gate.reopened) memory = {}
+    // A late Claude comment replaced a timeout hand-off: remember when, so the
+    // claude:needs-human that hand-off put on comes off (pipeline staleHandoff).
+    if (gate.reopened) memory = gate.late ? { handoffClearedAt: now } : {}
     if (gate.action === "wait") {
       if (memory.since === undefined || memory.phase !== gate.phase) memory = { ...memory, since: now, phase: gate.phase }
       // applyOverlays checks the PR and the issue separately.

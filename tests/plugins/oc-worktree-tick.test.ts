@@ -6,7 +6,7 @@ import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { listSlices, readSlice, removeSlice, tryTickLock, updateSlice, writeSlice } from "../../plugins/shared/slice-store"
 import { readQueue, updateQueue } from "../../plugins/shared/coderabbit-queue"
-import { casClaudeMemory, holdsSlotFromRecord, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
+import { casClaudeMemory, holdsSlotFromRecord, shareClaudeWrite, type IssueInfo, type SliceRecord } from "../../plugins/oc-worktree/lib"
 import { failedOnlyNotStarted, feedbackKey, holdsSlot, INFRA_RESUME_NOTE, jobNotStarted, LABELS, pickIssues, runStarted, runTick, TICK_DEFAULTS, type TickDeps, type WorkflowJob, type WorkflowRun } from "../../plugins/oc-worktree/tick"
 
 const HEAD = "4d8edcc4b27be11e85d077fc61f232046babf1db"
@@ -250,6 +250,24 @@ describe("reconciler: the Claude stage", () => {
     await h.tick()
     expect(h.record()!.state).toBe("ready")
     expect(h.world.comments.find((c) => c.body.startsWith("READY"))!.body).toContain("Claude review not received within 3 h")
+  })
+
+  it("acts on a Claude review that lands after the timeout (blocshed #161)", async () => {
+    const h = harness()
+    await h.tick()
+    h.world.now += 3 * HOUR + MINUTE
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    h.world.now += HOUR
+    h.world.prs.set(73, prView({ comments: [review(h.world.now - MINUTE)], labels: ["claude:needs-human"] }))
+    await h.tick()
+    expect(h.to("worker-73").some((p) => p.text.includes("C1"))).toBe(true)
+    expect(h.record()!.claude?.handoffClearedAt).toBe(h.world.now)
+    expect(h.record()!.claude?.closedAt).toBeUndefined()
+    // It is sent once, not on every tick.
+    const sent = h.to("worker-73").length
+    await h.tick()
+    expect(h.to("worker-73").length).toBe(sent)
   })
 
   it("starts a new session on the same worktree when the worker session is gone", async () => {
@@ -744,6 +762,23 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(casClaudeMemory(closedByTick, decidedFrom, monitorWants)).toEqual(closedByTick)
     // Nothing changed meanwhile: the monitor's update lands.
     expect(casClaudeMemory(decidedFrom, { phase: "verify", since: T0 }, { ...monitorWants, closedAt: T0 + 2 * HOUR })).toMatchObject({ closedAt: T0 + 2 * HOUR })
+  })
+
+  it("the monitor's late reopen only advances its reading when its write held (CodeRabbit, PR 54)", () => {
+    const timedOut = { closedAt: T0 + 3 * HOUR, closedHead: "abc1234", note: "Claude review not received within 3 h" }
+    const reopen = {}
+    // Nothing changed meanwhile: the reopen lands, with when the hand-off cleared.
+    const held = shareClaudeWrite(timedOut, timedOut, reopen, T0 + 4 * HOUR)
+    expect(held.written).toEqual({ handoffClearedAt: T0 + 4 * HOUR })
+    expect(held.claude).toEqual(held.written)
+    // The tick reopened it first: the record keeps the tick's memory and the
+    // monitor gets nothing to carry forward, so its next write can't overwrite it.
+    const byTick = { handoffClearedAt: T0 + 3.5 * HOUR, wokenFor: "review k" }
+    const lost = shareClaudeWrite(byTick, timedOut, reopen, T0 + 4 * HOUR)
+    expect(lost.written).toBeUndefined()
+    expect(lost.claude).toEqual(byTick)
+    // A later write keeps a handoffClearedAt it does not set itself.
+    expect(shareClaudeWrite(byTick, byTick, { since: T0 + 5 * HOUR, phase: "verify" }).written).toMatchObject({ handoffClearedAt: T0 + 3.5 * HOUR })
   })
 
   it("drops its Claude decision when the monitor closed the stage during the pass", async () => {

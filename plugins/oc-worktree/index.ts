@@ -1795,10 +1795,15 @@ export default Plugin.define({
           const res = gh(canonical, `issue create --title ${shellQuote(decisionTitle(record, request.question))} --body ${shellQuote(decisionBody(record, request, key))} --label ${QUESTION_LABEL}`)
           number = res.code === 0 ? Number(res.out.trim().match(/\/issues\/(\d+)\s*$/)?.[1] ?? 0) : 0
           if (!number) return undefined
-          // Without it the board still shows the question, and the decision recorder adds the options.
-          const guide = decisionGuide(number, request)
-          if (guide) gh(canonical, `issue comment ${number} --body ${shellQuote(guide)}`)
           gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`Waiting for the owner's decision on #${number}.`)}`)
+        }
+        // The board reads the options from the guide: until it is posted the
+        // decision is not saved, so the next tick finds the issue and retries.
+        const guide = decisionGuide(number, request)
+        if (guide) {
+          const seen = gh(canonical, `issue view ${number} --json comments --jq ${shellQuote('[.comments[].body | select(contains("<!-- decision-guide v1 -->"))] | length')}`)
+          if (seen.code !== 0) return undefined
+          if (!Number(seen.out.trim()) && gh(canonical, `issue comment ${number} --body ${shellQuote(guide)}`).code !== 0) return undefined
         }
         updateSlice<SliceRecord>(canonical, record.issue, (r) => (r ? { ...r, decision: { number, key } } : r))
         return number

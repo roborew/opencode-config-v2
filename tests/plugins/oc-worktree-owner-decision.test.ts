@@ -12,7 +12,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 import worktreePlugin from "../../plugins/oc-worktree/index"
 import { ownerDecisionGate, planSliceCreate, type SliceRecord } from "../../plugins/oc-worktree/lib"
-import { blockKey, choosesReplan, decisionBody, decisionGuide, decisionMarker, HOLD_LABEL, OWNER_GRACE_MS, ownerAnswer, ownerDecisionPass, requestFromBlock, validateRequest, type DecisionComment, type DecisionRequest } from "../../plugins/oc-worktree/owner-decision"
+import { blockKey, choosesReplan, decisionBody, reviewSummary, decisionGuide, decisionMarker, HOLD_LABEL, OWNER_GRACE_MS, ownerAnswer, ownerDecisionPass, requestFromBlock, validateRequest, type DecisionComment, type DecisionRequest } from "../../plugins/oc-worktree/owner-decision"
 import type { TickDeps, TickReport } from "../../plugins/oc-worktree/tick"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { readSlice, writeSlice } from "../../plugins/shared/slice-store"
@@ -230,6 +230,21 @@ describe("what the owner reads", () => {
     expect(choosesReplan("B", [])).toBe(false)
     expect(choosesReplan("But wait", guide)).toBe(false)
     expect(choosesReplan("B. Split the test out", [{ body: decisionGuide(90, request)!, mine: true }])).toBe(false)
+  })
+
+  it("says when the review it summarises is verified or of an older commit", () => {
+    const review = { kind: "review" as const, key: "k", createdAt: "2026-12-17T21:03:37Z", reviewSha: "efce52073cefbf28f19f777fe23fd563b9aa1ec2", verdict: "changes-needed" as const, items: [{ id: "C1", severity: "required" as const, title: "fix it" }] }
+    const verify = (result: "all-verified" | "open-items", openItems = 0) => ({ kind: "verify" as const, key: "v", createdAt: "2026-12-17T22:00:00Z", reviewSha: review.reviewSha, result, openItems, verifiedSha: "1234567890abcdef" })
+    expect(reviewSummary(review, { verify: verify("all-verified") })).toContain("verified as all done at 1234567")
+    expect(reviewSummary(review, { verify: verify("open-items", 1) })).toContain("1 of them still open")
+    expect(reviewSummary(review, { head: "fedcba9876543210" })).toContain("older commit than the PR head (fedcba9)")
+    expect(reviewSummary(review, { head: review.reviewSha })).not.toContain("older commit")
+  })
+
+  it("lists the lettered options in the issue body", () => {
+    const body = decisionBody(blocked(), requestFromBlock(blocked()), "rev-1")
+    expect(body).toContain("## Options")
+    expect(body).toMatch(/^B\. Stop and re-plan — /m)
   })
 
   it("puts the question, background, recommendation and PR in the issue", () => {

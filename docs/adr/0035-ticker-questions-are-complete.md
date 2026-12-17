@@ -28,11 +28,17 @@ Most of those five rounds were CI jobs that never started (the runner outage on
    the guide) does not resume the worker: the coordinator is told to run
    `slice_abandon` from the main checkout, which closes the PR and puts the
    issue back in the backlog.
+
+   The review summary says how current it is: a verification that closed the
+   review, items a later check found still open, or a review of an older
+   commit than the head. The options are also listed in the issue body, and
+   the tick saves the decision only once the board's guide comment is posted.
 2. CI feedback where every failed run on the head failed only because its jobs
    never started (no runner, billing, spending limit), with no open review
    threads, still wakes the worker but is not counted as a review round, in the
    tick and in the PR monitor. Anything that can't be read counts as a round,
-   and so does a head with more runs than one pass inspects. A free wake that
+   and so does a head with more runs than one pass inspects, or a failing
+   check (or commit status) that is not one of the jobs that never started. A free wake that
    fails to send is classified again on retry, so a real failure since then is
    charged.
 

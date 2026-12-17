@@ -14,7 +14,7 @@
 import type { SliceRecord } from "./lib"
 import type { TickDeps, TickReport } from "./tick"
 import type { PRView } from "../shared/pr-fetch"
-import { currentClaudeRound, parseClaudeComment, rereviewTime, type ClaudeComment, type ClaudeReview } from "../oc-pr-monitor/lib"
+import { currentClaudeRound, parseClaudeComment, rereviewTime, sameSha, type ClaudeComment, type ClaudeReview, type ClaudeVerify } from "../oc-pr-monitor/lib"
 
 export const QUESTION_LABEL = "question"
 /** The merge gate skips a PR with this label, so a held PR cannot merge under a pending decision. */
@@ -57,17 +57,32 @@ export function validateRequest(request: DecisionRequest): string | undefined {
   return undefined
 }
 
-/** What the newest Claude review on the PR still asks for, in one line per item (fyi left out). */
-export function reviewSummary(review: ClaudeReview | undefined): string | undefined {
+/** What the PR shows besides the review: its verification and current head. */
+export type ReviewState = { verify?: ClaudeVerify; head?: string }
+
+/**
+ * What the newest Claude review on the PR asked for, in one line per item (fyi
+ * left out), and how current that is: a verification that closed it, or a
+ * review of an older commit than the head, is said so.
+ */
+export function reviewSummary(review: ClaudeReview | undefined, state: ReviewState = {}): string | undefined {
   if (!review) return undefined
+  const sha = review.reviewSha.slice(0, 7)
+  const { verify, head } = state
+  if (verify?.result === "all-verified") return `Claude's latest review (${sha}) was verified as all done${verify.verifiedSha ? ` at ${verify.verifiedSha.slice(0, 7)}` : ""}; nothing from it is open.`
   const items = review.items.filter((i) => i.severity !== "fyi")
-  if (!items.length) return `Claude's latest review (${review.reviewSha.slice(0, 7)}) found nothing to fix.`
+  if (!items.length) return `Claude's latest review (${sha}) found nothing to fix.`
   // Every question for the owner is shown; the limit applies to the rest.
   let others = 0
   const kept = items.filter((i) => i.severity === "human" || ++others <= 8)
   const shown = kept.map((i) => `${i.id} (${i.severity === "human" ? "for the owner" : i.severity}): ${oneLine(i.title)}`)
   const more = items.length > shown.length ? `; and ${items.length - shown.length} more` : ""
-  return `Claude's latest review (${review.reviewSha.slice(0, 7)}) asks for: ${shown.join("; ")}${more}.`
+  const status = verify?.result === "open-items"
+    ? ` A later check found ${verify.openItems} of them still open.`
+    : head && !sameSha(review.reviewSha, head)
+      ? ` That review is of an older commit than the PR head (${head.slice(0, 7)}), so some may already be fixed; the PR shows the current state.`
+      : ""
+  return `Claude's latest review (${sha}) asked for: ${shown.join("; ")}${more}.${status}`
 }
 
 const ROUND_CAP = /did not converge within \d+ review rounds/i
@@ -78,10 +93,10 @@ const ROUND_CAP = /did not converge within \d+ review rounds/i
  * review. It always carries options and a recommendation, so the owner never
  * gets a bare "How should this slice continue?" (blocshed #169, 17 Dec 2026).
  */
-export function requestFromBlock(record: SliceRecord, review?: ClaudeReview, earlierReview = false): DecisionRequest {
+export function requestFromBlock(record: SliceRecord, review?: ClaudeReview, earlierReview = false, state: ReviewState = {}): DecisionRequest {
   const reason = oneLine(record.blockedReason ?? "")
   const pr = record.prURL ? `PR ${record.prURL.replace(/^.*\/pull\//, "#")}` : "the slice"
-  const summary = reviewSummary(review)
+  const summary = reviewSummary(review, state)
   const forOwner = (review?.items ?? []).filter((i) => i.severity === "human").map((i) => i.id)
   const stopped = `Slice #${record.issue} (${oneLine(record.title)}) was stopped automatically`
   const replan: DecisionOption = {
@@ -130,6 +145,8 @@ export function decisionBody(record: SliceRecord, request: DecisionRequest, key:
     `## Question\n\n${request.question.trim()}`,
     `## What this is about\n\nSlice #${record.issue} — ${oneLine(record.title)}${record.epic ? ` (epic #${record.epic})` : ""}${record.prURL ? `\nPR: ${record.prURL}` : "\nNo PR yet."}`,
     `## What happened\n\n${request.context.trim()}`,
+    // The options in the body too, so the guide can be rebuilt if posting it failed.
+    ...((request.options ?? []).length ? [`## Options\n\n${request.options!.map((o, i) => `${String.fromCharCode(65 + i)}. ${oneLine(o.label)} — ${oneLine(o.consequence)}`).join("\n")}`] : []),
     ...(request.why ? [`## Recommendation\n\n${request.options![request.recommended! - 1]!.label.trim()}: ${request.why.trim()}`] : []),
     "## What happens next\n\nWork on this slice is stopped. Answer on the live board, or comment here starting `Decision:`. The decision recorder closes this issue once it has recorded the answer, and the next slice tick passes the answer to the worker. Any PR then goes through Claude review and the merge gate as usual.",
     decisionMarker(record.issue, key),
@@ -257,7 +274,8 @@ async function reconcile(deps: TickDeps, api: DecisionApi, record: SliceRecord, 
   if (deps.now() - (record.blockedAt ?? 0) < OWNER_GRACE_MS) return
   const pr = view && view !== "error" ? view : undefined
   const authors = deps.reviewConfig?.(record)?.claude?.authors ?? []
-  const opened = api.open(record, requestFromBlock(record, pr ? newestReview(pr, authors) : undefined, pr ? anyReview(pr, authors) : false))
+  const round = pr ? claudeRound(pr, authors) : {}
+  const opened = api.open(record, requestFromBlock(record, round.review, pr ? anyReview(pr, authors) : false, { verify: round.verify, head: pr?.head }))
   report.lines.push(opened ? `#${record.issue}: asked the owner on #${opened}` : `#${record.issue}: the decision issue could not be opened; retried next tick`)
 }
 
@@ -287,8 +305,8 @@ export function choosesReplan(answer: string, comments: DecisionComment[]): bool
   return Boolean(guide && new RegExp(`\\*\\*${letter}\\. Stop and re-plan\\*\\*`).test(guide.body))
 }
 
-/** The newest Claude review on a PR (since any claude:rereview), when it can be read. */
-export function newestReview(pr: PRView, authors: string[]): ClaudeReview | undefined {
+/** The newest Claude review on a PR (since any claude:rereview) and its verification, when they can be read. */
+export function claudeRound(pr: PRView, authors: string[]): { review?: ClaudeReview; verify?: ClaudeVerify } {
   const parsed = (pr.comments ?? []).map((c) => parseClaudeComment(c, authors, pr.number)).filter((c): c is ClaudeComment => c !== undefined)
-  return currentClaudeRound(parsed, rereviewTime(pr)).review
+  return currentClaudeRound(parsed, rereviewTime(pr))
 }

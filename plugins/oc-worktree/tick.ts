@@ -140,6 +140,8 @@ export type WorkflowJob = {
   runner: boolean
   /** steps the job ran */
   steps: number
+  /** the job's name, which is the name of its check on the PR */
+  name?: string
 }
 
 /** A merge summary that could not be posted yet; kept outside the slice record, which teardown removes. */
@@ -796,6 +798,7 @@ export function parseRunJobs(out: string): WorkflowJob[] | "error" {
       startedAt: Date.parse(j.started_at) || 0,
       runner: Boolean(j.runner_id) || Boolean(j.runner_name),
       steps: Array.isArray(j.steps) ? j.steps.length : 0,
+      ...(j.name ? { name: String(j.name) } : {}),
     }))
   } catch {
     return "error"
@@ -810,7 +813,7 @@ export function parseRunJobs(out: string): WorkflowJob[] | "error" {
  * pushed it to the cap). Anything unreadable counts as a real round.
  */
 export function outageOnly(
-  pr: Pick<PRView, "head" | "threads">,
+  pr: Pick<PRView, "head" | "threads"> & { checks?: { name: string; state: string }[] },
   read: { workflowRuns?: TickDeps["workflowRuns"]; runJobs?: TickDeps["runJobs"] },
 ): boolean {
   if (!pr.head || !read.workflowRuns || !read.runJobs) return false
@@ -821,10 +824,15 @@ export function outageOnly(
   if (runs.length > INFRA_RUNS) return false
   const failedRuns = runs.filter((r) => r.status.toLowerCase() === "completed" && !["success", "skipped", "neutral"].includes(String(r.conclusion ?? "").toLowerCase()))
   if (!failedRuns.length) return false
-  return failedRuns.every((run) => {
+  const notStarted = new Set<string>()
+  for (const run of failedRuns) {
     const jobs = read.runJobs!(run.id)
-    return jobs !== "error" && failedOnlyNotStarted(run, jobs)
-  })
+    if (jobs === "error" || !failedOnlyNotStarted(run, jobs)) return false
+    for (const job of jobs) if (job.name && jobNotStarted(job)) notStarted.add(job.name)
+  }
+  // Every failing check in the feedback must be one of those jobs: a failing
+  // commit status, or a check outside the runs read, is real feedback.
+  return (pr.checks ?? []).filter((c) => c.state === "fail").every((c) => notStarted.has(c.name))
 }
 
 /**

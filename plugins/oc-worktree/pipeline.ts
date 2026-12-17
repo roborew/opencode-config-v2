@@ -235,10 +235,12 @@ function staleHandoff(pr: PRView, config: ReviewConfig, memory: ClaudeMemory = {
   // (ADR 0034): the label put on before the late comment was the timeout's.
   // One the owner adds afterwards is his hold again.
   const parsed = claudeComments(pr, config)
-  if (lateClaudeComment(parsed, memory, rereviewTime(pr))) return true
+  if (lateClaudeComment(parsed, memory, rereviewTime(pr), pr.head)) return true
   if (memory.handoffClearedAt !== undefined) {
-    const labelledAt = Math.max(0, ...(pr.labelEvents ?? []).filter((e) => e.name === PIPELINE.needsHuman).map((e) => Date.parse(e.createdAt) || 0))
-    if (labelledAt <= memory.handoffClearedAt) return true
+    // Only a label added at a known time before the reopen is the timeout's;
+    // with no event to read (history is the last 50), it is kept as a hold.
+    const times = (pr.labelEvents ?? []).filter((e) => e.name === PIPELINE.needsHuman).map((e) => Date.parse(e.createdAt) || 0).filter((t) => t > 0)
+    if (times.length && Math.max(...times) <= memory.handoffClearedAt) return true
   }
   if (!pr.head) return false
   const handoffs: { sha: string; at: number }[] = []

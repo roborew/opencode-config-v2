@@ -199,6 +199,8 @@ export type SliceRecord = {
   blockedAt?: number
   /** the blockedRevision whose not-started CI the tick already re-ran, so it re-runs once per block */
   infraRerun?: string
+  /** the owner-decision issue open for the current block (ADR 0030) */
+  decision?: { number: number; key: string; heldPR?: number; settled?: boolean }
   syncPending?: boolean
   syncClaim?: string
   syncClaimPID?: number
@@ -538,6 +540,16 @@ export function planUnblocks(input: {
 }
 
 /**
+ * A "Blocked by" gate that is really an undecided owner question (ADR 0030).
+ * The spec form the decision recorder handles ("PRD Open question 3") and
+ * explicit external gates stay as they are.
+ */
+export function ownerDecisionGate(gate: string): boolean {
+  if (/^external\b/i.test(gate) || /\b(?:PRD|spec)\s+open questions?\s+\d/i.test(gate)) return false
+  return /\b(?:open|owner'?s?)\s+(?:owner\s+)?questions?\b|\b(?:decisions?|decides?|choice|choose|answers?)\b/i.test(gate)
+}
+
+/**
  * Plan the labels for a new slice issue. The status label is decided here, in
  * code, from the body's "Blocked by" section, so a slice can never leave
  * planning with no status (the slice tick only sees `slice` + `status:blocked`
@@ -554,6 +566,10 @@ export function planSliceCreate(input: {
   const section = parseBlockedBySection(input.body ?? "")
   if (!section.found) {
     return { ok: false, error: 'the body has no "Blocked by" section; add one (write `none` when nothing blocks the slice) so the status label can be decided' }
+  }
+  const undecided = section.gates.find(ownerDecisionGate)
+  if (undecided) {
+    return { ok: false, error: `"${undecided.slice(0, 100)}" is a decision the owner still has to make, and neither his board nor the slice tick can read it there. Open an issue labelled \`question\` for it (question, background, 2 to 4 options with consequences, recommendation) and list it as "- #N" (ADR 0030)` }
   }
   const labels = [...new Set(["slice", ...(input.labels ?? []).map((l) => l.trim()).filter((l) => l && !l.startsWith("status:"))])]
   const waiting: string[] = section.gates.map((g) => `gate: ${g.slice(0, 80)}`)

@@ -44,12 +44,13 @@ import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { fetchPRView } from "../shared/pr-fetch"
 import { DEPENDENCY_LABEL, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
+import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
 import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
 import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
 
 /**
  * oc-worktree — namespace "slice": slice_start, slice_status, slice_message,
- * slice_block, slice_sync, slice_finish (blueprint §7.1) and slice_cleanup (/cleanup), plus the custom worktree strategy that gives
+ * slice_block, slice_ask_owner, slice_sync, slice_finish (blueprint §7.1) and slice_cleanup (/cleanup), plus the custom worktree strategy that gives
  * slice worktrees their branch: `git worktree add -b slice/<N>-<slug> <dir>
  * origin/main` (checked out, not detached — the built-in strategy detaches,
  * ADR 0009).
@@ -251,7 +252,7 @@ export default Plugin.define({
 
     const notifyCoordinator = async (record: SliceRecord, text: string) => {
       if (!record.coordinatorSessionID) return false
-      await ctx.session.prompt({ sessionID: record.coordinatorSessionID, text, delivery: "queue" })
+      await ctx.session.prompt({ sessionID: record.coordinatorSessionID, text: `${text}\n\n${STATUS_ONLY}`, delivery: "queue" })
       return true
     }
 
@@ -1280,8 +1281,8 @@ export default Plugin.define({
           const comment = gh(canonical, `issue comment ${input.issue} --body ${shellQuote(commentBody)}`)
           const commentNote = comment.code === 0 ? "commented on its issue" : `issue comment failed (${comment.out.trim().slice(0, 200)}); the reason is retained in the slice record`
           const text = question
-            ? `Slice #${input.issue} asks the central Build coordinator: ${question}\nContext: ${reason}${record.prURL ? `\nPR: ${record.prURL}` : ""}\nAnswer it with slice_resume({ issue: ${input.issue}, answer }) — a replan can be phrased as the answer. The worker stays idle in its existing session until then.`
-            : `Slice #${input.issue} is BLOCKED: ${reason}${record.prURL ? `\nPR: ${record.prURL}` : ""}\nThe user should take this back to plan if it is a spec gap, or resolve it and resume the slice.`
+            ? `Slice #${input.issue} asks the central Build coordinator: ${question}\nContext: ${reason}${record.prURL ? `\nPR: ${record.prURL}` : ""}\nAnswer it with slice_resume({ issue: ${input.issue}, answer }) — a replan can be phrased as the answer. The worker stays idle in its existing session until then. Answer it yourself only when the spec, the issue or the code settles it; otherwise call slice_ask_owner so it reaches the owner's board.`
+            : `Slice #${input.issue} is BLOCKED: ${reason}${record.prURL ? `\nPR: ${record.prURL}` : ""}\nIf it needs the owner, call slice_ask_owner with the context and options.`
           if (!record.coordinatorSessionID) {
             return { content: `slice #${input.issue} marked BLOCKED and ${commentNote}, but no coordinator session is recorded. Run slice_status from the central build session to backfill it; the durable slice record retains the blocker.` }
           }
@@ -1296,6 +1297,43 @@ export default Plugin.define({
               ? `slice #${input.issue} is BLOCKED pending the coordinator's answer; the question was recorded, ${commentNote}, and reported to the central build session. Go idle — the answer arrives through slice_resume in this same session.`
               : `slice #${input.issue} marked BLOCKED, ${commentNote}, and reported to the central build session; go idle`
           }
+        },
+      )
+
+      tool(
+        "ask_owner",
+        "Ask the owner to decide something only he can decide about a BLOCKED slice. Opens a `question` issue that his live board lists under Decisions waiting on you; his answer wakes the worker. Main checkout only. Never use a question form for this. Write for someone who has not read the PR: plain words, no gate or finding numbers without saying what they mean. Not for approving or merging a PR: the merge gate hands those over itself.",
+        {
+          issue: { type: "number", description: "the blocked slice's issue number" },
+          context: { type: "string", description: "what is being built and why, what happened, what was tried, and what is at stake" },
+          question: { type: "string", description: "the one decision needed, in a sentence" },
+          options: {
+            type: "array",
+            description: "2 to 4 real options",
+            items: {
+              type: "object",
+              properties: {
+                label: { type: "string", description: "the choice, in a few words" },
+                consequence: { type: "string", description: "what happens if he picks it, including the main risk or cost" },
+              },
+              required: ["label", "consequence"],
+            },
+          },
+          recommended: { type: "number", description: "number of the option you would pick, counting from 1" },
+          why: { type: "string", description: "why you would pick it" },
+        },
+        async (input: { issue: number; context: string; question: string; options: DecisionOption[]; recommended: number; why: string }, context) => {
+          const dir = await sessionDir(context.sessionID)
+          if (dir !== canonical) return { content: `BLOCKED: ask the owner from the main checkout (${canonical}); a worker calls slice_block` }
+          const record = readSlice<SliceRecord>(canonical, input.issue)
+          if (!record) return { content: `BLOCKED: no active slice record for #${input.issue}` }
+          if (record.state !== "blocked") return { content: `slice #${input.issue} is ${record.state}, not BLOCKED; there is nothing for the owner to unblock` }
+          if (record.decision?.key === blockKey(record)) return { content: `already asked on #${record.decision.number}; wait for the answer` }
+          const problem = validateRequest(input)
+          if (problem) return { content: `BLOCKED: ${problem}` }
+          const number = decisions.open(record, input)
+          if (!number) return { content: `BLOCKED: the decision issue for slice #${input.issue} could not be opened; retry, or leave it to the slice tick` }
+          return { content: `asked the owner on #${number}. Go idle: the slice tick wakes the worker with his answer (autopilot must be on)` }
         },
       )
 
@@ -1396,6 +1434,7 @@ export default Plugin.define({
               return { content: `slice #${input.issue} cleanup not finished: ${remote.note}; the slice record is kept so slice_finish (or the slice tick) retries` }
             }
             const retired = await removeWorker(record, context.sessionID)
+            dropDecision(input.issue)
             try {
               removeSlice(canonical, input.issue)
               return { content: `slice #${input.issue} record cleanup completed; ${remote.note}; worktree was already removed, the sandbox is gone, ${retired}` }
@@ -1492,6 +1531,7 @@ export default Plugin.define({
           }
           const remoteNote = remote.note
           const retired = await removeWorker(readSlice<SliceRecord>(canonical, input.issue) ?? record, context.sessionID)
+          dropDecision(input.issue)
           try {
             removeSlice(canonical, input.issue)
           } catch (error: any) {
@@ -1592,6 +1632,7 @@ export default Plugin.define({
               notes.push("issue labels could NOT be read; check its status:* labels by hand")
             }
             gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`Slice abandoned${loses ? ` (discarded ${loses})` : ""}: worker stopped, sandbox, worktree, branch${pr.number ? ` and PR #${pr.number}` : ""} removed. It is back in the backlog: re-size it, then mark it status:ready to start again.`)}`)
+            dropDecision(record.issue)
             try {
               removeSlice(canonical, record.issue)
               out.push(`${tag}: abandoned; ${notes.join(", ")}`)
@@ -1671,6 +1712,58 @@ export default Plugin.define({
       return gitIn(existsSync(record.directory) ? record.directory : canonical, `merge-base --is-ancestor ${passed} ${head}`).code === 0
     }
 
+    /** Decision issues (ADR 0030), through gh. */
+    const decisions: DecisionApi = {
+      open: (record, request) => {
+        const key = blockKey(record)
+        const marker = decisionMarker(record.issue, key)
+        // Found first: a crash between creating the issue and saving it must not ask twice.
+        const listed = gh(canonical, `issue list --state open --label ${QUESTION_LABEL} --limit 200 --json number,body`)
+        if (listed.code !== 0) return undefined
+        let number = 0
+        try {
+          number = Number((JSON.parse(listed.out || "[]") as { number: number; body?: string }[]).find((i) => i.body?.includes(marker))?.number ?? 0)
+        } catch {
+          return undefined
+        }
+        if (!number) {
+          ensureNewLabel(QUESTION_LABEL)
+          const res = gh(canonical, `issue create --title ${shellQuote(decisionTitle(record, request.question))} --body ${shellQuote(decisionBody(record, request, key))} --label ${QUESTION_LABEL}`)
+          number = res.code === 0 ? Number(res.out.trim().match(/\/issues\/(\d+)\s*$/)?.[1] ?? 0) : 0
+          if (!number) return undefined
+          // Without it the board still shows the question, and the decision recorder adds the options.
+          const guide = decisionGuide(number, request)
+          if (guide) gh(canonical, `issue comment ${number} --body ${shellQuote(guide)}`)
+          gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`Waiting for the owner's decision on #${number}.`)}`)
+        }
+        updateSlice<SliceRecord>(canonical, record.issue, (r) => (r ? { ...r, decision: { number, key } } : r))
+        return number
+      },
+      read: (number) => {
+        const res = gh(canonical, `issue view ${number} --json state,comments`)
+        if (res.code !== 0) return "error"
+        try {
+          const raw = JSON.parse(res.out)
+          return {
+            open: String(raw.state).toUpperCase() === "OPEN",
+            comments: ((raw.comments ?? []) as any[]).map((c) => ({ body: String(c.body ?? ""), mine: c.viewerDidAuthor === true })),
+          }
+        } catch {
+          return "error"
+        }
+      },
+      close: (number, why) => {
+        const state = decisions.read(number)
+        if (state === "error") return false
+        return !state.open || gh(canonical, `issue close ${number} --reason "not planned" --comment ${shellQuote(why)}`).code === 0
+      },
+    }
+    /** A slice that is going away takes its open question off the owner's board. */
+    const dropDecision = (issue: number) => {
+      const decision = readSlice<SliceRecord>(canonical, issue)?.decision
+      if (decision && !decision.settled) decisions.close(decision.number, `No longer needed: slice #${issue} was finished or abandoned.`)
+    }
+
     const tickDeps = (slug: { owner: string; name: string }): TickDeps => ({
       now: () => Date.now(),
       options: tickOptions,
@@ -1734,7 +1827,7 @@ export default Plugin.define({
         const sessionID = readAutopilot(canonical).coordinatorSessionID
         if (!sessionID) return false
         try {
-          await ctx.session.prompt({ sessionID: sessionID as any, text, delivery: "queue" } as any)
+          await ctx.session.prompt({ sessionID: sessionID as any, text: `${text}\n\n${STATUS_ONLY}`, delivery: "queue" } as any)
           return true
         } catch (error: any) {
           console.error(`[oc-worktree] tick: coordinator notify failed: ${error?.message ?? error}`)
@@ -1752,7 +1845,7 @@ export default Plugin.define({
         gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`BLOCKED: ${reason}`)}`)
         const sessionID = readAutopilot(canonical).coordinatorSessionID ?? record.coordinatorSessionID
         if (sessionID) {
-          await ctx.session.prompt({ sessionID: sessionID as any, text: `Slice #${record.issue} is BLOCKED: ${reason}.${record.prURL ? ` PR: ${record.prURL}` : ""} Its slot is free.`, delivery: "queue" } as any).catch(() => undefined)
+          await ctx.session.prompt({ sessionID: sessionID as any, text: `Slice #${record.issue} is BLOCKED: ${reason}.${record.prURL ? ` PR: ${record.prURL}` : ""} Its slot is free.\n\n${STATUS_ONLY}`, delivery: "queue" } as any).catch(() => undefined)
         }
       },
       delivered: (record) => {
@@ -1817,6 +1910,7 @@ export default Plugin.define({
       },
       rerunFailed: (runID) => gh(canonical, `run rerun ${runID} --failed`).code === 0,
       resume: (record, state, note) => resumeBlocked(record, note, state),
+      decisions,
       unblock: (issue) => {
         ensureLabel(canonical, "status:ready")
         return gh(canonical, `issue edit ${issue} --remove-label status:blocked --add-label status:ready`).code === 0

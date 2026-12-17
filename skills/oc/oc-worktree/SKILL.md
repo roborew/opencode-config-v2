@@ -40,6 +40,13 @@ One slice = one issue = one worktree off `origin/main` on branch
   attempts an issue comment and notifies the central build session. Pass
   `question` when the slice needs a decision or missing information; the
   coordinator answers through `slice_resume`.
+- `slice_ask_owner({ issue, context, question, options, recommended, why })` —
+  from the central build session, for a BLOCKED slice only the owner can
+  unblock. Opens a `question` issue with 2 to 4 options, their consequences and
+  a recommendation, which his live board lists under "Decisions waiting on
+  you". Refuses thin context. The tick holds the PR with `claude:no-automerge`
+  meanwhile, and wakes the worker with the answer once the issue is closed
+  (ADR 0030). Never for approving or merging a PR.
 - `slice_sync()` — after any merge to `main`, and on every `/build` run: merges
   `origin/main` into building and in-review slices, retrying any `syncPending`
   work. READY and BLOCKED slices are excluded. Conflicts come back as BLOCKED
@@ -82,7 +89,7 @@ One slice = one issue = one worktree off `origin/main` on branch
 ## Rules
 
 - `slice_start`, `slice_status`, `slice_message`, `slice_sync`, `slice_finish`,
-  `slice_cleanup` and `slice_abandon` run from the main checkout only. `slice_block` is the exception: a worker calls
+  `slice_cleanup`, `slice_abandon` and `slice_ask_owner` run from the main checkout only. `slice_block` is the exception: a worker calls
   it only for its own slice. Never create worktrees by hand (`git worktree` is
   denied), and never start a slice from inside another slice worktree.
 - A slice worktree never waits on the human. The user-facing `question` tool is

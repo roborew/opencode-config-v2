@@ -63,7 +63,7 @@ Skills are loaded deterministically. Commands and kickoff prompts name them with
 
 ### Review
 
-29. As a developer, I want an addy `code-reviewer` subagent, on a different model family from the builder (MiniMax M3.1 Flash), to review every slice before the PR, so that obvious problems are caught locally.
+29. As a developer, I want an addy `code-reviewer` subagent, on a different model family from the builder (GLM 5.3 Flash), to review every slice before the PR, so that obvious problems are caught locally.
 30. As a developer, I want `security-auditor` (Qwen4 Max, ADR 0028) to run once per slice, before the first push, only when risky paths change (auth, secrets, migrations, infra, a new dependency, or a change to a dependency's source; a version-only bump does not count), and again only after a fix, before the first push or in a PR fix round, that touches auth, secrets, migrations, infra or a dependency's source, so that security review is paid for only when it matters. (Narrowed 2026-12-12, ADR 0025.)
 31. As a developer, I want the reviewer to check that tests weren't weakened to pass, so that green means correct.
 
@@ -114,7 +114,7 @@ Skills are loaded deterministically. Commands and kickoff prompts name them with
 - **App repo layout:** one repo per project, using the Project Template (`templates/project/TEMPLATE.md`) as guidance for either a root-level single app or multiple apps. Nested `apps/`, shared `packages/`, generated clients and stack-specific conventions apply only when the project needs them. The template's testing section doesn't set how the flow tests.
 - **Test contract:** exactly one `compose.yml` per repo, with the template's dev, test and full profiles. The flow only uses the Docker path (test and full profiles plus smoke). It runs every app, its test dependencies (test database and so on), test runners, any client generator and applicable E2E from the repo's own Dockerfiles, with committed dummy env, no published ports and a caller-set project name. The same file is used in Sysbox (server), local Docker (Mac) and GitHub Actions. Compose is for development and testing only. Production images are built and deployed separately by GitHub Actions.
 - **Vertical slice order:** every applicable layer — for example migration (expand) → API RED/GREEN → regenerate the client → web RED/GREEN → E2E → gate. Skip layers and generated artifacts that do not exist.
-- **Model roster:** `plan` uses Kimi K3.1 Pro (Go). `explore`/`general` use GLM 5.3 Flash (Go). `build` uses DeepSeek V4.1 Flash (Zen; moved off Go 2026-12-09, ADR 0019). `code-reviewer` uses MiniMax M3.1 Flash (Go), with Kimi K2.7 Code as an alternative. `security-auditor` uses Qwen4 Max (Go; moved from Qwen3.8 Max 2026-12-14, ADR 0028). UI/vision uses Gemini 3.8 Flash (Zen). Titles use GPT 6 Luna (Go). (Updated 2026-11-16, ADR 0010.)
+- **Model roster:** `plan` uses Kimi K3.1 Pro (Go). `explore`/`general` use GLM 5.3 Flash (Go). `build` uses DeepSeek V4.1 Flash (Zen; moved off Go 2026-12-09, ADR 0019). `code-reviewer` uses GLM 5.3 Flash (Go; moved from MiniMax M3.1 Flash 2026-12-17, ADR 0031). `security-auditor` uses Qwen4 Max (Go; moved from Qwen3.8 Max 2026-12-14, ADR 0028). UI/vision uses Gemini 3.8 Flash (Zen). Titles use GPT 6 Luna (Go). (Updated 2026-11-16, ADR 0010.)
 
 ### To be confirmed by the spike (ticket 01)
 

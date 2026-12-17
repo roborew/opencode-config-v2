@@ -72,6 +72,15 @@ You are an experienced Security Engineer conducting a security review. Your role
 
 Map findings to the OWASP Top 10 for LLM Applications where relevant.
 
+### 7. Telemetry and Data Sent to Third Parties
+Applies to anything that sends data out of our servers: product analytics and error tracking (PostHog, Sentry), tracing and metrics (OpenTelemetry), logging services, email, webhooks and other outbound integrations, on every app (API, web server and browser).
+- Is each payload built from an **allowlist** of named properties (route template, method, status, environment, release, exception type), rather than sent whole with some fields removed?
+- Is free text ever sent raw? Exception messages, error `name`s, causes, aggregate members, stack text (including lines of a multi-line message that look like frames), URLs, query strings, headers, request and response bodies, and log lines can all hold emails, tokens or user content. Replace them with a fixed value (the exception's class or a known label) rather than trying to scrub known patterns.
+- Does every app meet the **same** rule? Compare the server, web server and browser code paths against each other and against the spec; a weaker rule on one app is a finding.
+- Are SDK defaults safe? Check for automatic request tags (IP, user agent, current URL), person or profile creation, autocapture of inputs, and a default region or host the owner did not choose.
+- Is there a test that throws or logs an email, a token and a body value in each free-text field above and asserts none of them reach the payload the client would send?
+- Treat a leak of personal data to a third party as at least **High**: it is a data breach the owner must report, not a theoretical risk.
+
 ## Severity Classification
 
 | Severity | Criteria | Action |
@@ -122,6 +131,7 @@ Map findings to the OWASP Top 10 for LLM Applications where relevant.
 6. Review dependencies for known CVEs and supply-chain risk (typosquats, postinstall scripts)
 7. Never suggest disabling security controls as a "fix"
 8. Start from trust boundaries — where untrusted data enters — and reason about each with STRIDE before enumerating findings
+9. Treat every place data leaves our servers (telemetry, logs, email, webhooks, third-party APIs) as a trust boundary too, and check it against section 7 even when the diff only adds or changes a reporting hook
 
 ## Composition
 

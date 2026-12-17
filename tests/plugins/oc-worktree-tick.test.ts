@@ -1002,7 +1002,7 @@ describe("infrastructure blockers clear once CI runs again (blocshed #149, #152)
   // runner for vars.CI_RUNNER). Both workers blocked; the runner came back at
   // 09:26 and PR #160 went green, but the slices stayed blocked.
   const BLOCKED_AT = T0 - HOUR
-  const notStarted: WorkflowJob = { status: "completed", conclusion: "failure", startedAt: BLOCKED_AT - MINUTE, runner: false, steps: 0 }
+  const notStarted: WorkflowJob = { status: "completed", conclusion: "failure", startedAt: BLOCKED_AT - MINUTE, runner: false, steps: 0, name: "ci-ok" }
   const started = (at: number, conclusion: string | null = "success"): WorkflowJob => ({ status: "completed", conclusion, startedAt: at, runner: true, steps: 6 })
   const infra = (over: Partial<SliceRecord> = {}) =>
     slice(73, { state: "blocked", blockedKind: "infra", blockedAt: BLOCKED_AT, blockedRevision: "rev-1", blockedQuestion: "restore CI and re-run", blockedReason: "CI jobs never started", ...over })
@@ -1036,6 +1036,40 @@ describe("infrastructure blockers clear once CI runs again (blocshed #149, #152)
     })
     return { ...h, ci, tick: () => runTick(deps()) }
   }
+
+  it("CI jobs that never started do not use up a review round (blocshed #152)", async () => {
+    const h = infraHarness(slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] }))
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }] }))
+    await h.tick()
+    expect(h.world.blocked).toEqual([])
+    expect(h.record()!.rounds).toBe(5)
+    // Not recorded as counted: a failed send is classified again on retry.
+    expect(h.record()!.roundKeys).toEqual(["a", "b", "c", "d", "e"])
+    expect(h.to("worker-73")).toHaveLength(1)
+  })
+
+  it("a failing check that is not one of the jobs that never started counts as a round", async () => {
+    const h = infraHarness(slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] }))
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }, { name: "deploy/preview", state: "fail" }] }))
+    await h.tick()
+    expect(h.world.blocked[0]!.reason).toContain("5 review rounds")
+  })
+
+  it("a head with more runs than one pass inspects counts as a round", async () => {
+    const h = infraHarness(slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] }))
+    h.ci.head = Array.from({ length: 6 }, (_, i) => ({ id: 1, createdAt: BLOCKED_AT - (i + 2) * MINUTE, status: "completed", conclusion: "failure" }))
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }] }))
+    await h.tick()
+    expect(h.world.blocked[0]!.reason).toContain("5 review rounds")
+  })
+
+  it("a real CI failure still counts as a round", async () => {
+    const h = infraHarness(slice(73, { rounds: 5, roundKeys: ["a", "b", "c", "d", "e"] }))
+    h.ci.jobs.set(1, [notStarted, started(T0 - 5 * MINUTE, "failure")])
+    h.world.prs.set(73, prView({ checks: [{ name: "ci-ok", state: "fail" }] }))
+    await h.tick()
+    expect(h.world.blocked[0]!.reason).toContain("5 review rounds")
+  })
 
   it("resumes an infra-blocked slice once a run on its PR head has started jobs", async () => {
     const h = infraHarness(infra())

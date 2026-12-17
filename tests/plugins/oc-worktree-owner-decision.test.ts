@@ -12,7 +12,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 import worktreePlugin from "../../plugins/oc-worktree/index"
 import { ownerDecisionGate, planSliceCreate, type SliceRecord } from "../../plugins/oc-worktree/lib"
-import { blockKey, decisionBody, decisionGuide, decisionMarker, HOLD_LABEL, OWNER_GRACE_MS, ownerAnswer, ownerDecisionPass, requestFromBlock, validateRequest, type DecisionComment, type DecisionRequest } from "../../plugins/oc-worktree/owner-decision"
+import { blockKey, choosesReplan, decisionBody, reviewSummary, decisionGuide, decisionMarker, HOLD_LABEL, OWNER_GRACE_MS, ownerAnswer, ownerDecisionPass, requestFromBlock, validateRequest, type DecisionComment, type DecisionRequest } from "../../plugins/oc-worktree/owner-decision"
 import type { TickDeps, TickReport } from "../../plugins/oc-worktree/tick"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 import { readSlice, writeSlice } from "../../plugins/shared/slice-store"
@@ -133,6 +133,18 @@ describe("the tick and owner decisions", () => {
     expect(h.w.notes).toHaveLength(1)
   })
 
+  it("sends a stop-and-re-plan answer to the coordinator, not the worker", async () => {
+    for (const body of ["Decision: B", "Decision: Stop and re-plan"]) {
+      const h = world(blocked({ decision: { number: 90, key: "rev-1" } }))
+      const guide = decisionGuide(90, requestFromBlock(blocked()))!
+      h.w.issue = { open: false, comments: [{ body: guide, mine: true }, ...answered(body).comments] }
+      await h.pass()
+      expect(h.w.notes).toHaveLength(0)
+      expect(h.w.notices).toHaveLength(1)
+      expect(h.w.notices[0]).toContain("slice_abandon")
+    }
+  })
+
   it("tells the coordinator, once, when no worker can act or nobody answered", async () => {
     for (const set of [(h: ReturnType<typeof world>) => { h.w.ahead = true; h.w.issue = answered() }, (h: ReturnType<typeof world>) => { h.w.issue = { open: false, comments: [] } }]) {
       const h = world(blocked({ decision: { number: 90, key: "rev-1" } }))
@@ -165,7 +177,74 @@ describe("what the owner reads", () => {
     expect(guide).toMatch(/<!--\s*decision-guide v1\s*-->/)
     const options = guide.split("\n").map((l) => /^- \*\*([A-Z])\.\s+(.+?)\*\*(\s+_\(recommended\)_)?\s*(?:—|-)\s*(.*)$/.exec(l.trim())).filter(Boolean)
     expect(options.map((m) => [m![1], m![2], Boolean(m![3])])).toEqual([["A", "Keep fixing", false], ["B", "Split the test out", true]])
-    expect(decisionGuide(90, requestFromBlock(blocked()))).toBeUndefined()
+  })
+
+  it("a question the tick opens itself always has options and a recommendation (blocshed #169)", () => {
+    for (const reason of ["The PR did not converge within 5 review rounds: each fix led to more feedback.", "needs a schema decision", ""]) {
+      const request = requestFromBlock(blocked({ blockedReason: reason }))
+      expect(request.question).not.toBe("How should this slice continue?")
+      expect(request.options!.length).toBeGreaterThanOrEqual(2)
+      expect(request.recommended).toBe(1)
+      expect(request.why).toBeTruthy()
+      expect(decisionGuide(90, request)).toMatch(/_\(recommended\)_/)
+    }
+  })
+
+  it("a round-cap question names the PR and summarises the newest Claude review", () => {
+    const review = {
+      kind: "review" as const, key: "k", createdAt: "2026-12-17T21:03:37Z", reviewSha: "efce52073cefbf28f19f777fe23fd563b9aa1ec2", verdict: "changes-needed" as const,
+      items: [
+        { id: "C1", severity: "required" as const, title: "No test shows a production 500 reaching PostHog" },
+        { id: "C2", severity: "recommended" as const, title: "Real job errors carry no user id" },
+        { id: "C3", severity: "human" as const, title: "Staging evidence after merge" },
+        { id: "C4", severity: "fyi" as const, title: "Noted" },
+      ],
+    }
+    const request = requestFromBlock(blocked({ blockedReason: "The PR did not converge within 5 review rounds: each fix led to more feedback." }), review)
+    expect(request.question).toContain("#12 hit the review-round limit")
+    expect(request.context).toContain("efce520")
+    expect(request.context).toContain("C1 (required): No test shows a production 500 reaching PostHog")
+    expect(request.context).toContain("C3 (for the owner)")
+    expect(request.context).toContain("C3 is a question for you")
+    expect(request.context).not.toContain("C4")
+    expect(request.options!.map((o) => o.label)).toEqual(["Carry on", "Stop and re-plan"])
+  })
+
+  it("lists every owner item, says when a review was set aside, and reads the re-plan letter from the guide", () => {
+    const items = [
+      ...Array.from({ length: 9 }, (_, i) => ({ id: `C${i + 1}`, severity: "required" as const, title: `fix ${i + 1}` })),
+      { id: "C10", severity: "human" as const, title: "Which plan tier?" },
+    ]
+    const review = { kind: "review" as const, key: "k", createdAt: "2026-12-17T21:03:37Z", reviewSha: "efce52073cefbf28f19f777fe23fd563b9aa1ec2", verdict: "changes-needed" as const, items }
+    const cap = blocked({ blockedReason: "The PR did not converge within 5 review rounds." })
+    const context = requestFromBlock(cap, review).context
+    expect(context).toContain("C10 (for the owner): Which plan tier?")
+    expect(context).not.toContain("C9 (required)")
+    expect(context).toContain("and 1 more")
+    expect(requestFromBlock(cap, undefined, true).context).toContain("set aside by claude:rereview")
+    expect(requestFromBlock(cap).context).toContain("no Claude review on the PR yet")
+    const guide = [{ body: decisionGuide(90, requestFromBlock(cap))!, mine: true }]
+    expect(choosesReplan("B", guide)).toBe(true)
+    expect(choosesReplan("**B.** please", guide)).toBe(true)
+    expect(choosesReplan("A", guide)).toBe(false)
+    expect(choosesReplan("B", [])).toBe(false)
+    expect(choosesReplan("But wait", guide)).toBe(false)
+    expect(choosesReplan("B. Split the test out", [{ body: decisionGuide(90, request)!, mine: true }])).toBe(false)
+  })
+
+  it("says when the review it summarises is verified or of an older commit", () => {
+    const review = { kind: "review" as const, key: "k", createdAt: "2026-12-17T21:03:37Z", reviewSha: "efce52073cefbf28f19f777fe23fd563b9aa1ec2", verdict: "changes-needed" as const, items: [{ id: "C1", severity: "required" as const, title: "fix it" }] }
+    const verify = (result: "all-verified" | "open-items", openItems = 0) => ({ kind: "verify" as const, key: "v", createdAt: "2026-12-17T22:00:00Z", reviewSha: review.reviewSha, result, openItems, verifiedSha: "1234567890abcdef" })
+    expect(reviewSummary(review, { verify: verify("all-verified") })).toContain("verified as all done at 1234567")
+    expect(reviewSummary(review, { verify: verify("open-items", 1) })).toContain("1 of them still open")
+    expect(reviewSummary(review, { head: "fedcba9876543210" })).toContain("older commit than the PR head (fedcba9)")
+    expect(reviewSummary(review, { head: review.reviewSha })).not.toContain("older commit")
+  })
+
+  it("lists the lettered options in the issue body", () => {
+    const body = decisionBody(blocked(), requestFromBlock(blocked()), "rev-1")
+    expect(body).toContain("## Options")
+    expect(body).toMatch(/^B\. Stop and re-plan — /m)
   })
 
   it("puts the question, background, recommendation and PR in the issue", () => {

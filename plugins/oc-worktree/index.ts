@@ -46,7 +46,7 @@ import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
-import { LABEL_SPECS, TICK_DEFAULTS, runTick, type TickDeps, type TickOptions } from "./tick"
+import { LABEL_SPECS, TICK_DEFAULTS, parseRunJobs, parseWorkflowRuns, runTick, type TickDeps, type TickOptions } from "./tick"
 import { publishDocPR, type DocPRInput } from "./doc-pr"
 import { guardMessage, inMainCheckout, mainCheckoutViolation } from "./main-guard"
 import { mainSyncNote, syncMainCheckout } from "./main-sync"
@@ -1795,10 +1795,15 @@ export default Plugin.define({
           const res = gh(canonical, `issue create --title ${shellQuote(decisionTitle(record, request.question))} --body ${shellQuote(decisionBody(record, request, key))} --label ${QUESTION_LABEL}`)
           number = res.code === 0 ? Number(res.out.trim().match(/\/issues\/(\d+)\s*$/)?.[1] ?? 0) : 0
           if (!number) return undefined
-          // Without it the board still shows the question, and the decision recorder adds the options.
-          const guide = decisionGuide(number, request)
-          if (guide) gh(canonical, `issue comment ${number} --body ${shellQuote(guide)}`)
           gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`Waiting for the owner's decision on #${number}.`)}`)
+        }
+        // The board reads the options from the guide: until it is posted the
+        // decision is not saved, so the next tick finds the issue and retries.
+        const guide = decisionGuide(number, request)
+        if (guide) {
+          const seen = gh(canonical, `issue view ${number} --json comments --jq ${shellQuote('[.comments[].body | select(contains("<!-- decision-guide v1 -->"))] | length')}`)
+          if (seen.code !== 0) return undefined
+          if (!Number(seen.out.trim()) && gh(canonical, `issue comment ${number} --body ${shellQuote(guide)}`).code !== 0) return undefined
         }
         updateSlice<SliceRecord>(canonical, record.issue, (r) => (r ? { ...r, decision: { number, key } } : r))
         return number
@@ -1944,33 +1949,11 @@ export default Plugin.define({
       workflowRuns: (query) => {
         const filter = "head" in query ? `head_sha=${query.head}&` : ""
         const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs?${filter}per_page=10'`)
-        if (res.code !== 0) return "error"
-        try {
-          return ((JSON.parse(res.out || "{}").workflow_runs ?? []) as any[])
-            .map((r) => ({ id: Number(r.id), createdAt: Date.parse(r.created_at) || 0, status: String(r.status ?? ""), conclusion: r.conclusion ?? null }))
-            .sort((a, b) => b.createdAt - a.createdAt)
-        } catch {
-          return "error"
-        }
+        return res.code !== 0 ? "error" : parseWorkflowRuns(res.out)
       },
       runJobs: (runID) => {
         const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs/${runID}/jobs?filter=latest&per_page=100'`)
-        if (res.code !== 0) return "error"
-        try {
-          const page = JSON.parse(res.out || "{}")
-          const jobs = (page.jobs ?? []) as any[]
-          // A partial list could hide a job that never started: unknown, not started.
-          if (Number(page.total_count ?? jobs.length) > jobs.length) return "error"
-          return jobs.map((j) => ({
-            status: String(j.status ?? ""),
-            conclusion: j.conclusion ?? null,
-            startedAt: Date.parse(j.started_at) || 0,
-            runner: Boolean(j.runner_id) || Boolean(j.runner_name),
-            steps: Array.isArray(j.steps) ? j.steps.length : 0,
-          }))
-        } catch {
-          return "error"
-        }
+        return res.code !== 0 ? "error" : parseRunJobs(res.out)
       },
       rerunFailed: (runID) => gh(canonical, `run rerun ${runID} --failed`).code === 0,
       resume: (record, state, note) => resumeBlocked(record, note, state),

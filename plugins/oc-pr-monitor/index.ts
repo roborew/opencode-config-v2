@@ -22,7 +22,7 @@ import { claimNotice, shareClaudeWrite, isClaimed, settleNotice, issueStatus, ov
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { STATUS_ONLY } from "../oc-worktree/owner-decision"
-import { feedbackKey } from "../oc-worktree/tick"
+import { feedbackKey, outageOnly, parseRunJobs, parseWorkflowRuns } from "../oc-worktree/tick"
 import { readSlice, tryTickLock, updateSlice } from "../shared/slice-store"
 
 /**
@@ -77,6 +77,8 @@ type WatchRecord = {
   roundReview?: string
   lastSnapshot?: PRSnapshot
   pendingWake?: WakeSummary
+  /** false when the pending wake was an outage and used no round; a retry then classifies it again */
+  pendingCharged?: boolean
   prURL?: string
   readyWorkerNotified?: boolean
   readyCommentPosted?: boolean
@@ -909,7 +911,21 @@ export default Plugin.define({
         await save(watch)
         return
       }
-      if (!retrying) {
+      // CI that never started (an outage) is woken on but is not a round (ADR 0035).
+      // A retry of a wake that used a round is not charged again; a retry of an
+      // outage wake is classified again, so a real failure since then counts.
+      const charged = retrying && watch.pendingCharged !== false
+      const outage = !charged && diff.newUnresolvedThreads.length === 0 && outageOnly(snapshot, {
+        workflowRuns: (query) => {
+          const res = gh(`api 'repos/{owner}/{repo}/actions/runs?${"head" in query ? `head_sha=${query.head}&` : ""}per_page=10'`, watch.repoDir)
+          return res.code !== 0 ? "error" : parseWorkflowRuns(res.out)
+        },
+        runJobs: (runID) => {
+          const res = gh(`api 'repos/{owner}/{repo}/actions/runs/${runID}/jobs?filter=latest&per_page=100'`, watch.repoDir)
+          return res.code !== 0 ? "error" : parseRunJobs(res.out)
+        },
+      })
+      if (!charged && !outage) {
         watch.round += 1
         // Rounds are counted in the slice record too, shared with the slice tick.
         if (key) {
@@ -933,10 +949,12 @@ export default Plugin.define({
             current ? { ...current, monitorSent: [...(current.monitorSent ?? []).filter((k) => k !== key), key].slice(-20) } : current)
         }
         watch.pendingWake = undefined
+        watch.pendingCharged = undefined
         watch.lastSnapshot = seen
         console.log(`[oc-pr-monitor] woke slice #${watch.slice} (round ${watch.round})`)
       } catch (e: any) {
         watch.pendingWake = diff
+        watch.pendingCharged = charged || !outage
         console.error("[oc-pr-monitor] wake failed:", e?.message ?? e)
       }
       await save(watch)

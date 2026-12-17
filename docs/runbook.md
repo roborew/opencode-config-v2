@@ -211,6 +211,18 @@ states, PRs closed unmerged, and issues with no recorded blocker stay blocked;
 the tick report lists them as "still blocked". So a planned chain runs to the
 end unattended; replanning the next epic stays with you in Plan.
 
+**Decisions only you can make** (ADR 0030) never arrive as a pop-up in Build.
+A blocked slice that needs you gets its own issue labelled `question`: what is
+being built, what happened, the options with their consequences, and a
+recommendation. Your live board lists it under "Decisions waiting on you".
+Build opens it with `slice_ask_owner`; if nobody has after 30 minutes, the tick
+opens one from the recorded reason. The PR carries `claude:no-automerge` while
+you decide, so it cannot merge. Answer on the board, or comment `Decision: …`
+on the issue. The decision recorder closes it, and the next tick wakes the
+worker with your answer and gives it a fresh review-round budget. Both the tick
+and that wake-up need autopilot on. CI that never started (`infra`) is not
+asked about: it clears on its own.
+
 **Delivered elsewhere:** a slice whose issue is closed and whose branch has
 no commits that are not on main (another PR delivered it) is torn down like a
 merged one, with no question: by `slice_finish` from Build, and by the tick
@@ -303,7 +315,7 @@ Claude-side merge gate should skip `status:changes-requested` and
 Recorded from the live end-to-end runs (ticket 12, pending): model spend per
 slice by agent, wall-clock per round-trip, and tokens per wake-up. The roster
 (ADR 0010): plan = Kimi K3.1 Pro (Go), explore/general = GLM 5.3 Flash (Go), build =
-DeepSeek V4.1 Flash (Zen, ADR 0019), personas = MiniMax M3.1 Flash / Qwen4 Max (Go, ADR 0028),
+DeepSeek V4.1 Flash (Zen, ADR 0019), personas = GLM 5.3 Flash (Go, ADR 0031) / Qwen4 Max (Go, ADR 0028),
 titles = GPT 6 Luna (Go); waiting on the PR monitor costs nothing.
 
 ## Dependencies and supply chain

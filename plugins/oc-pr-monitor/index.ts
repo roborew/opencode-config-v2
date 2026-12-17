@@ -21,6 +21,7 @@ import {
 import { casClaudeMemory, claimNotice, isClaimed, settleNotice, issueStatus, overlaysAfter, statusRemovalLabels, statusRemovals, type ReadyAnnouncement, type SliceRecord } from "../oc-worktree/lib"
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
+import { STATUS_ONLY } from "../oc-worktree/owner-decision"
 import { feedbackKey } from "../oc-worktree/tick"
 import { readSlice, tryTickLock, updateSlice } from "../shared/slice-store"
 
@@ -429,7 +430,7 @@ export default Plugin.define({
       )
     }
 
-    const setSliceState = (watch: WatchRecord, state: SliceRecord["state"], resume = false): Promise<boolean> => {
+    const setSliceState = (watch: WatchRecord, state: SliceRecord["state"], resume = false, reason?: string): Promise<boolean> => {
       const previous = stateQueues.get(watch.slice) ?? Promise.resolve()
       const queued = previous.catch(() => undefined).then(async () => {
         if (!resume && !isCurrent(watch)) return false
@@ -443,6 +444,10 @@ export default Plugin.define({
           const presents = state === "ready" || state === "claude-review"
           if (presents && (current.state === "building" || current.syncClaim || current.pushPending)) return current
           if (state === "claude-review") current.claudeStage = true
+          if (state === "blocked" && current.state !== "blocked") {
+            // What the owner's question is built from (ADR 0030).
+            Object.assign(current, { blockedReason: reason, blockedQuestion: undefined, blockedKind: undefined, blockedRevision: randomUUID(), blockedAt: Date.now() })
+          }
           current.state = state
           current.prURL = watch.prURL ?? current.prURL
           current.pendingLabel = issueStatus(state)
@@ -484,7 +489,7 @@ export default Plugin.define({
         return "unconfigured"
       }
       try {
-        await ctx.session.prompt({ sessionID: record.coordinatorSessionID, text, delivery: "queue" })
+        await ctx.session.prompt({ sessionID: record.coordinatorSessionID, text: `${text}\n\n${STATUS_ONLY}`, delivery: "queue" })
         return "delivered"
       } catch (e: any) {
         console.error("[oc-pr-monitor] coordinator notify failed:", e?.message ?? e)
@@ -574,7 +579,7 @@ export default Plugin.define({
         `issue comment ${watch.slice} --body "BLOCKED: the PR did not converge within ${maxRounds} review rounds. Latest open threads: ${snapshot.threads.filter((t) => !t.resolved).length}. Needs human attention."`,
         watch.repoDir,
       )
-      if (!await setSliceState(watch, "blocked") || !isCurrent(watch)) return
+      if (!await setSliceState(watch, "blocked", false, `The PR did not converge within ${maxRounds} review rounds: each fix led to more feedback. Open review threads at the last check: ${snapshot.threads.filter((t) => !t.resolved).length}.`) || !isCurrent(watch)) return
       leaveClaudeWait(watch)
       watch.retryTerminalNotification = "blocked"
       // Persist the notification intent before awaiting the worker handover so a
@@ -640,7 +645,7 @@ export default Plugin.define({
         return
       }
       if (snapshot.state === "CLOSED") {
-        if (!await setSliceState(watch, "blocked") || !isCurrent(watch)) return
+        if (!await setSliceState(watch, "blocked", false, `PR #${watch.pr} was closed without merging: reopen it, or drop the slice.`) || !isCurrent(watch)) return
         watch.retryTerminalNotification = "closed"
         await save(watch)
         const delivery = await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} was CLOSED without merging. The user needs to decide whether to reopen it or close the slice.`)

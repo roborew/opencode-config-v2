@@ -1,3 +1,4 @@
+import { ownerDecisionPass, type DecisionApi } from "./owner-decision"
 import { createHash } from "node:crypto"
 import type { ReviewConfig } from "../oc-pr-monitor/config"
 import {
@@ -123,6 +124,8 @@ export interface TickDeps {
   rerunFailed?(runID: number): boolean
   /** resume a BLOCKED slice the way slice_resume does, with `note` as the answer, and move it to `state` */
   resume?(record: SliceRecord, state: SliceRecord["state"], note: string): Promise<{ ok: true } | { ok: false; why: string }>
+  /** decision issues for slices only the owner can unblock (ADR 0030) */
+  decisions?: DecisionApi
 }
 
 export type WorkflowRun = { id: number; createdAt: number; status: string; conclusion?: string | null }
@@ -513,6 +516,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       deps.log(`tick failed for slice #${record.issue}: ${error?.message ?? error}`)
     }
   }
+
+  // After the slices, so a block made in this pass is seen too.
+  await ownerDecisionPass(deps, views, report)
 
   if (deps.paused()) {
     report.paused = true

@@ -12,7 +12,8 @@ import {
   type ClaudeReview,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
-import { STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
+import { OVERLAY_LABEL_SPECS, STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
+import { queueSession, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
 import { claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
@@ -42,6 +43,7 @@ export const LABELS = {
 
 export const LABEL_SPECS: Record<string, { color: string; description: string }> = {
   ...STAGE_LABEL_SPECS,
+  ...OVERLAY_LABEL_SPECS,
   [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review." },
 }
 
@@ -240,8 +242,6 @@ export type Decision =
   | { kind: "ready"; notes: string[] }
   | { kind: "labels"; add: string[]; remove: string[]; state?: SliceRecord["state"]; /** the PR's stage label only: not mirrored on the issue */ prOnly?: boolean }
   | { kind: "wait"; why: string }
-  /** ask a thread reviewer for its review (the monitor is down, or its rate limit has lifted) */
-  | { kind: "request"; key: string; body: string }
 
 /**
  * What one open slice PR needs, from GitHub alone. The Claude stage uses the
@@ -253,6 +253,8 @@ export function decide(input: {
   config: ReviewConfig
   now: number
   monitorAlive: boolean
+  /** the shared CodeRabbit queue (ADR 0032): head times and places in line */
+  queue?: QueueView
 }): { decisions: Decision[]; claude?: SliceRecord["claude"] } {
   const { record, pr, config, now } = input
   if (pr.state === "MERGED" || pr.state === "CLOSED") return { decisions: [{ kind: "terminal", state: pr.state }] }
@@ -262,7 +264,7 @@ export function decide(input: {
   const has = (label: string) => overlays.has(label) || prLabels.has(label)
   // The PR's stage label (ADR 0023), from the same reading as the steps
   // below: every open PR carries exactly one, whatever else is decided.
-  const stage = planPipeline(pr, input.config, now, record.claude ?? {})
+  const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue)
   if (pr.complete && (stage.add.length || stage.remove.length)) decisions.push({ kind: "labels", add: stage.add, remove: stage.remove, prOnly: true })
 
   // 1. Conflicts with main. UNKNOWN means GitHub is still computing: wait.
@@ -303,13 +305,12 @@ export function decide(input: {
   }
 
   // 3. The human hand-off: threads, ci-ok, thread reviewers, then Claude.
-  const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || record.createdAt)
-  // A reviewer due a request (its rate limit has lifted) is asked here when no
-  // live monitor will ask; the request is read back from the comments, so it
-  // is posted once.
-  if (!input.monitorAlive) for (const r of reviewers.requests) if (r.request) decisions.push({ kind: "request", key: r.key, body: r.request })
+  // Nothing here asks a reviewer: the shared CodeRabbit queue does (ADR 0032),
+  // and a PR waiting in it stays here, at status:in-review.
+  const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || record.createdAt, [], input.queue?.headMovedAt(pr.number, pr.head) ?? 0)
   if (!isReady(pr) || reviewers.waiting.length) {
-    const why = reviewers.waiting.length ? `a review from ${waitingText(reviewers)}` : "CI and review threads"
+    const queue = input.queue
+    const why = reviewers.waiting.length ? `a review from ${waitingText(reviewers, queue && { place: (n) => queue.place(n), pr: pr.number, now })}` : "CI and review threads"
     decisions.push({ kind: "wait", why })
     return { decisions }
   }
@@ -395,6 +396,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   const now = deps.now()
   const { maxParallel, maxRounds, stuckHours, monitorStaleMinutes } = deps.options
   const views = new Map<number, PRView | undefined | "error">()
+  // One read of the shared CodeRabbit queue for the whole pass; the slice PRs
+  // are observed here, the rest in the label pass, which then flushes it.
+  const queue: QueueSession | undefined = deps.pipeline?.queue ? queueSession(deps.pipeline.queue, now) : undefined
   await payOwed(deps, report)
 
   for (let record of deps.records()) {
@@ -459,7 +463,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       const monitorAlive = record.monitorAt !== undefined && now - record.monitorAt < monitorStaleMinutes * 60_000 &&
         Boolean(record.sessionID) && (record.monitorSession === undefined || record.monitorSession === record.sessionID) &&
         await deps.sessionAlive(record.sessionID!)
-      const { decisions, claude } = decide({ record, pr, config: deps.reviewConfig(record), now, monitorAlive })
+      const config = deps.reviewConfig(record)
+      if (pr.state === "OPEN" && pr.complete) queue?.observe(pr, config)
+      const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue })
       // Decided from the Claude memory read above; if the monitor changed it
       // during the awaits (say, it closed the stage), this decision is stale:
       // drop it and decide again next tick.
@@ -497,8 +503,6 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
           await dispatch(deps, current, pr, decision, maxRounds, report)
         } else if (decision.kind === "ready") {
           await announceReady(deps, current, pr, decision.notes, report)
-        } else if (decision.kind === "request") {
-          if (deps.comment("pr", pr.number, decision.body)) report.lines.push(`#${current.issue}: asked for a review again (${decision.key})`)
         } else if (decision.kind === "wait") {
           why = decision.why
         }
@@ -527,7 +531,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   }
 
   // Open PRs no slice record owns still need a review-stage label (ADR 0022).
-  if (deps.pipeline) report.lines.push(...(await pipelinePass(deps.pipeline)))
+  if (deps.pipeline) report.lines.push(...(await pipelinePass(deps.pipeline, { queue })))
 
   // Starts that stopped half-way (the worker session or its /build never got
   // going) are retried here: they already hold their slot and their worktree.

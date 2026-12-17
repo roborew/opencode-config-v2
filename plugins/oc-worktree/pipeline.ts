@@ -13,6 +13,7 @@ import {
   type ThreadGate,
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
+import { QUEUED_LABEL, placeText, queueSession, type QueueDeps, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
 import type { SliceRecord } from "./lib"
 
 /**
@@ -29,7 +30,9 @@ import type { SliceRecord } from "./lib"
  * Slice PRs with a record are labelled by `decide` in tick.ts while the
  * autopilot is on (same `planPipeline`, with the slice's Claude memory). This
  * pass labels the rest, and every PR when the autopilot is off. It reads only
- * GitHub, writes only labels, wakes no worker and posts no comment.
+ * GitHub, writes only labels, wakes no worker and posts no review request:
+ * at its end the shared CodeRabbit queue (ADR 0032) syncs this repo's PRs
+ * and drains, and that queue is the only thing that asks CodeRabbit.
  */
 
 export const PIPELINE = {
@@ -61,6 +64,11 @@ export const STAGE_LABEL_SPECS: Record<string, { color: string; description: str
   [PIPELINE.needsHuman]: { color: "fbca04", description: "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage." },
 }
 
+/** Overlays beside the stage label (like status:conflict on an issue): never a stage of their own. */
+export const OVERLAY_LABEL_SPECS: Record<string, { color: string; description: string }> = {
+  [QUEUED_LABEL]: { color: "bfd4f2", description: "Waiting in the shared CodeRabbit queue; the merge gate holds this PR until CodeRabbit has reviewed it." },
+}
+
 /** One open PR as `gh pr list` gives it. */
 export type OpenPR = {
   number: number
@@ -85,8 +93,10 @@ export interface PipelineDeps {
   projectReviewConfig(): ReviewConfig
   issue(number: number): IssueState | undefined
   label(target: "issue" | "pr", number: number, add: string[], remove: string[]): boolean
-  /** post a PR comment (a review request); absent: the pass asks no reviewer */
+  /** post a PR comment (the take-over note on a dependency PR) */
   comment?(number: number, body: string): boolean
+  /** the shared CodeRabbit queue (ADR 0032); absent: no queue */
+  queue?: QueueDeps
   /**
    * The issues that took over a dependency-bot PR, keyed by the PR (their
    * `oc-adopt` marker, ADR 0024), or "error". Absent: no take-overs.
@@ -112,14 +122,18 @@ export type PipelinePlan = {
   add: string[]
   remove: string[]
   why: string
-  /** thread reviewers due a request (first ask, or their rate limit has lifted) */
-  requests?: { key: string; body: string }[]
 }
 
-/** "CodeRabbit (rate-limited until 23:09 UTC)" for the reviewers still awaited. */
-export function waitingText(gate: ThreadGate): string {
+/**
+ * The reviewers still awaited: "coderabbit (queued, position 3, next ask
+ * after 19:40 UTC)" for one in the shared queue (ADR 0032), "kilo
+ * (rate-limited until 23:09 UTC)" for a limited one outside it.
+ */
+export function waitingText(gate: ThreadGate, queue?: { place: QueueView["place"]; pr: number; now: number }): string {
   return gate.waiting
     .map((name) => {
+      const place = queue && gate.queued.includes(name) ? queue.place(queue.pr) : undefined
+      if (place && queue) return placeText(name, place, queue.now)
       const limited = gate.limited.find((l) => l.name === name)
       return limited ? `${name} (rate-limited until ${new Date(limited.until).toISOString().slice(11, 16)} UTC)` : name
     })
@@ -141,7 +155,7 @@ export function closedIssues(pr: Pick<OpenPR, "body" | "headRefName">): number[]
  * `memory` is the slice's shared Claude memory when there is one (timeouts,
  * a closed stage); an orphaned PR has none, so it never times out.
  */
-export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}): PipelinePlan {
+export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}, queue?: QueueView): PipelinePlan {
   const labels = new Set(pr.labels ?? [])
   const target = (stage: PipelineStage, label: string, why: string): PipelinePlan => {
     const hold = labels.has(PIPELINE.needsHuman) && label !== PIPELINE.needsHuman && !staleHandoff(pr, config, memory)
@@ -150,11 +164,10 @@ export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memo
   }
   if (pr.mergeable === "CONFLICTING") return target("conflict", PIPELINE.conflict, "conflicts with main")
   if (pr.mergeable !== "MERGEABLE") return { stage: "unknown", add: [], remove: [], why: "GitHub is still computing mergeability" }
-  const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || now)
+  const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || now, [], queue?.headMovedAt(pr.number, pr.head) ?? 0)
   if (!isReady(pr) || reviewers.waiting.length) {
-    const plan = target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${waitingText(reviewers)}` : "waiting for CI and review threads")
-    const requests = reviewers.requests.filter((r) => r.request).map((r) => ({ key: r.key, body: r.request! }))
-    return requests.length ? { ...plan, requests } : plan
+    const text = waitingText(reviewers, queue && { place: (n) => queue.place(n), pr: pr.number, now })
+    return target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${text}` : "waiting for CI and review threads")
   }
   if (!config.claude) return target("owner", PIPELINE.needsHuman, "this repo has no Claude stage, so the owner merges")
   if (labels.has("claude:skip")) return target("owner", PIPELINE.needsHuman, "claude:skip: no Claude sign-off, so the owner merges")
@@ -348,14 +361,19 @@ function adoptedPlan(pr: PRView, issue: number): PipelinePlan {
  * `decide` does not run) slice PRs are labelled here too, from their slice's
  * Claude memory. Returns report lines.
  */
-export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?: boolean } = {}): Promise<string[]> {
+export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?: boolean; queue?: QueueSession } = {}): Promise<string[]> {
   const lines: string[] = []
+  const now = deps.now()
+  // The tick's session when it already observed the slice PRs; otherwise one of its own.
+  const queue = options.queue ?? (deps.queue ? queueSession(deps.queue, now) : undefined)
   const prs = deps.openPRs()
-  if (prs === "error") return ["pipeline labels skipped: open PRs could not be read"]
+  if (prs === "error") {
+    if (queue) lines.push(...queue.flush(undefined))
+    return ["pipeline labels skipped: open PRs could not be read", ...lines]
+  }
   const records = new Map(deps.records().map((r) => [r.branch, r]))
   const recordIssues = new Set([...records.values()].map((r) => r.issue))
   const config = deps.projectReviewConfig()
-  const now = deps.now()
   let adoptions: Map<number, number> | "error" | undefined
   for (const listed of prs) {
     if (listed.isDraft) continue
@@ -376,7 +394,8 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
       if (!pr || !pr.complete) lines.push(`PR #${listed.number}: could not be read in full; labels left as they are`)
       continue
     }
-    let plan = planPipeline(pr, config, now, record?.claude ?? {})
+    queue?.observe(pr, config)
+    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue)
     // claude:skip keeps a dependency PR with the owner: it is never taken over.
     if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {
       adoptions ??= deps.adoptions()
@@ -408,19 +427,20 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
         }
       }
     }
-    // Slice PRs are asked by their monitor or the tick; a PR no record owns
-    // is asked here, once per request (read back from its comments).
-    if (!record && deps.comment) {
-      for (const request of plan.requests ?? []) {
-        if (deps.comment(pr.number, request.body)) lines.push(`PR #${pr.number}: asked for a review (${request.key})`)
-      }
-    }
     if (!plan.add.length && !plan.remove.length) continue
     if (deps.label("pr", pr.number, plan.add, plan.remove)) {
       const change = [...plan.add.map((l) => `+${l}`), ...plan.remove.map((l) => `-${l}`)].join(" ")
       lines.push(`PR #${pr.number}${record ? "" : " (no slice record)"}: ${change} — ${plan.why}`)
     } else {
       lines.push(`PR #${pr.number}: label update failed; retried next tick`)
+    }
+  }
+  // The shared CodeRabbit queue: sync this repo's PRs, then at most one ask.
+  if (queue) {
+    try {
+      lines.push(...queue.flush(prs.map((p) => p.number)))
+    } catch (error: any) {
+      lines.push(`CodeRabbit queue: ${error?.message ?? error}`)
     }
   }
   return lines

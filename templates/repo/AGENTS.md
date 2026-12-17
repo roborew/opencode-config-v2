@@ -22,9 +22,8 @@ test_globs: ["tests/**", "e2e/**", "src/**/*.test.*"]
 #     coderabbit:
 #       kind: threads                     # findings arrive as review threads
 #       authors: ["coderabbitai[bot]"]    # a PR review by one of these counts as "reviewed"
-#       request: "@coderabbitai review"   # optional: posted once if no review yet
-#       request_after_minutes: 15
-#       timeout_hours: 1                  # carry on without it after this
+#       request: "@coderabbitai review"   # only the shared CodeRabbit queue posts it, after a rate limit or a missing review
+#       timeout_hours: 1                  # no review or notice by then: the PR joins the queue
 #     kilo:
 #       kind: threads
 #       authors: ["kilo-code-bot[bot]"]

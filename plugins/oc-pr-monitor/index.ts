@@ -3,7 +3,7 @@ import { execFile, execSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
-import { REVIEW_DEFAULTS, parseReviewConfig, type ThreadsReviewer } from "./config"
+import { REVIEW_DEFAULTS, parseReviewConfig } from "./config"
 import {
   claudeGate,
   diffSnapshot,
@@ -87,7 +87,6 @@ type WatchRecord = {
   active: boolean
   // Optional review gates; carried over when the same PR is watched again.
   startedAt?: number
-  requested?: string[]
   reviewedBy?: string[]
   claudeSince?: number
   claudePhase?: "review" | "verify"
@@ -146,7 +145,6 @@ export default Plugin.define({
     }
     // Defaults only: which gates apply is decided by each repo's front matter.
     const reviewDefaults = {
-      requestAfterMinutes: option("reviewRequestAfterMinutes", REVIEW_DEFAULTS.requestAfterMinutes),
       threadsTimeoutHours: option("reviewThreadsTimeoutHours", REVIEW_DEFAULTS.threadsTimeoutHours),
       claudeTimeoutHours: option("reviewClaudeTimeoutHours", REVIEW_DEFAULTS.claudeTimeoutHours),
     }
@@ -312,23 +310,6 @@ export default Plugin.define({
     // one edit (ADR 0023), so the PR is never left without one.
     const leaveClaudeWait = (watch: WatchRecord) => {
       watch.claudeSince = undefined
-    }
-
-    /** Post a reviewer's request comment, once per PR. */
-    /** Once per key: the reviewer's name for the first ask, name@notice after a rate limit. */
-    const postRequest = async (watch: WatchRecord, reviewer: ThreadsReviewer & { key: string }) => {
-      if (watch.requested?.includes(reviewer.key)) return
-      // Recorded first, so a restart mid-post cannot repeat it.
-      watch.requested = [...(watch.requested ?? []), reviewer.key]
-      await save(watch)
-      try {
-        // An argument vector: the text comes from the repo and must not reach a shell.
-        await execFileAsync("gh", ["pr", "comment", String(watch.pr), "--body", reviewer.request!], { cwd: watch.repoDir, timeout: 60_000 })
-      } catch (e: any) {
-        console.error(`[oc-pr-monitor] could not request a ${reviewer.name} review on PR #${watch.pr}: ${e?.message ?? e}`)
-        // Retry only when gh itself reported failure; a timeout may have posted.
-        if (typeof e?.code === "number") watch.requested = watch.requested.filter((n) => n !== reviewer.key)
-      }
     }
 
     type Channel = "worker" | "comment" | "coordinator"
@@ -704,12 +685,8 @@ export default Plugin.define({
       const now = Date.now()
       const openedAt = Date.parse(snapshot.createdAt ?? "") || (watch.startedAt ??= now)
       const reviewers = threadGate(snapshot, config.threads, now, openedAt, watch.reviewedBy)
+      // Waiting only: the shared CodeRabbit queue (ADR 0032) is the one asker.
       watch.reviewedBy = reviewers.reviewed
-      for (const reviewer of reviewers.requests) {
-        await postRequest(watch, reviewer)
-        if (!isCurrent(watch)) return
-      }
-      if (ledgerState(watch) !== observed) return
       const baseReady = isReady(snapshot) && reviewers.waiting.length === 0
 
       let claude: ClaudeDecision | undefined
@@ -1075,8 +1052,8 @@ export default Plugin.define({
           const previous = liveWatches.get(input.slice)
           const stored = (await ctx.storage.get(watchKey(input.slice))) as WatchRecord | undefined
           if (stored?.pr === input.pr) {
-            const { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled } = stored
-            Object.assign(watch, { startedAt, requested, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled })
+            const { startedAt, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled } = stored
+            Object.assign(watch, { startedAt, reviewedBy, claudeSince, claudePhase, claudeClosedAt, claudeClosedHead, claudeNote, claudeWokenFor, prLabelled })
             const { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead } = stored
             Object.assign(watch, { readyWorkerNotified, readyCommentPosted, readyNotified, readyHead })
           }

@@ -307,20 +307,19 @@ describe("READY is announced once per head", () => {
     expect(m.state()).toBe("ready")
   })
 
-  it("ignores a not-ready result that was overtaken while requesting a review", async () => {
+  it("waits for a reviewer with a request without posting it, then goes READY once (ADR 0032)", async () => {
     const m = await harness()
     writeFileSync(
       join(m.canonical, "AGENTS.md"),
-      '---\nreview:\n  reviewers:\n    bot: { kind: threads, authors: [bot], request: "review please", request_after_minutes: 0.001 }\n---\n',
+      '---\nreview:\n  reviewers:\n    bot: { kind: threads, authors: [bot], request: "review please" }\n---\n',
     )
     await (await m.load()).watch()
     await m.tick()
-    m.hold("pr")
-    await m.tick() // still waiting for the reviewer; posting the request hangs
-    await m.load()
+    await m.tick()
+    expect(m.counts()).toEqual({ comment: 0, worker: 0, coordinator: 0 })
+    expect(mocks.execFile.mock.calls.some(([, args]) => (args as string[]).includes("review please"))).toBe(false)
     m.pr.reviews = [{ state: "COMMENTED", author: { __typename: "User", login: "bot" } }]
     await m.tick()
-    await m.answerHeld()
     await m.tick(3000)
     expect(m.counts()).toEqual(once)
   })

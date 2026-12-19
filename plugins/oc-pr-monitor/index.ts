@@ -22,6 +22,7 @@ import { claimNotice, shareClaudeWrite, isClaimed, settleNotice, issueStatus, ov
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { STATUS_ONLY } from "../oc-worktree/owner-decision"
+import { ownerLogins, pendingOwnerFeedback } from "../oc-worktree/owner-feedback"
 import { feedbackKey, outageOnly, parseRunJobs, parseWorkflowRuns } from "../oc-worktree/tick"
 import { readSlice, tryTickLock, updateSlice } from "../shared/slice-store"
 
@@ -233,7 +234,9 @@ export default Plugin.define({
       // The Claude stage must see its whole exchange, however long the PR's
       // conversation grows.
       let comments = first.comments ?? []
-      let before = reviewConfig(watch).claude ? first.commentCursor : undefined
+      // Owner feedback (ADR 0036) is read from the whole conversation too.
+      const config = reviewConfig(watch)
+      let before = config.claude || ownerLogins(config).length ? first.commentCursor : undefined
       for (let older = 0; before; older++) {
         const next: PRSnapshot | undefined = older < 50 ? await fetchPage(watch, undefined, COMMENTS_QUERY, before) : undefined
         if (!next) {
@@ -796,7 +799,11 @@ export default Plugin.define({
         return
       }
 
-      if (baseReady && (!claude || claude.action === "ready")) {
+      // Owner feedback the worker has not answered holds READY; the slice tick
+      // sends it (ADR 0036). Only from a complete comment read.
+      const ownerWaiting = fresh.ownerFeedbackSince !== undefined && fetched.complete &&
+        pendingOwnerFeedback(snapshot, ownerLogins(config), fresh.ownerFeedbackSince).length > 0
+      if (baseReady && !ownerWaiting && (!claude || claude.action === "ready")) {
         if (claude?.action === "ready") {
           watch.claudeClosedAt ??= now
           watch.claudeClosedHead = snapshot.head ?? watch.claudeClosedHead

@@ -1229,3 +1229,59 @@ describe("the shared CodeRabbit queue is the only asker (ADR 0032)", () => {
     expect(h.labelled(LABELS.claudeReview, "add")).toEqual([])
   })
 })
+
+describe("owner feedback on the PR (ADR 0036)", () => {
+  const owner = (body: string, at: number) => ({ author: "roborew", createdAt: new Date(at).toISOString(), body })
+  const verified = [review(T0), response(T0 + MINUTE), verify(T0 + 2 * MINUTE)]
+
+  it("starts counting from the first tick, so older owner comments are not replayed", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, owner("Owner decision on C1: rework it", T0 - HOUR)] }))
+    await h.tick()
+    expect(h.record()!.ownerFeedbackSince).toBe(T0)
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(0)
+    expect(h.record()!.state).toBe("ready")
+  })
+
+  it("sends an owner decision to the worker once, holds READY until it is answered, and spends no round", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0, rounds: 2 })] })
+    const c13 = owner("Owner decision (Robin, 18 Dec 2026) on C13: A, and show the label \"Surprise me\".", T0 + 10 * MINUTE)
+    h.world.now = T0 + 20 * MINUTE
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, c13] }))
+    await h.tick()
+    await h.tick()
+    const sent = h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.text).toContain("Surprise me")
+    expect(sent[0]!.text).toContain(`<!-- oc-owner-feedback v1 answered=${c13.createdAt} -->`)
+    expect(h.record()!.rounds).toBe(2)
+    expect(h.record()!.state).not.toBe("ready")
+    expect(h.record()!.waiting).toBe("the worker's answer to the owner's feedback")
+    expect(h.world.comments.filter((c) => c.body.startsWith("READY"))).toHaveLength(0)
+    expect(h.world.labels.some((l) => l.target === "pr" && l.add.includes(LABELS.changesRequested))).toBe(true)
+
+    // The worker answers without needing a change: READY at last.
+    h.world.now += 10 * MINUTE
+    const answer = { author: "roborew", createdAt: new Date(h.world.now).toISOString(), body: `C13: done.\n\n<!-- oc-owner-feedback v1 answered=${c13.createdAt} -->` }
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, c13, answer] }))
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(1)
+  })
+
+  it("reaches a new session when the worker's session is gone", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0, sessionID: "gone" })] })
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, owner("Owner feedback: rename Anything to Surprise me", T0 + MINUTE)] }))
+    await h.tick()
+    expect(h.world.newSessions).toHaveLength(1)
+    expect(h.world.newSessions[0]!.seed).toContain("rename Anything to Surprise me")
+  })
+
+  it("leaves owner sign-offs and the automation's own comments alone", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0 })] })
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, owner("Owner sign-off (Robin, 18 Dec 2026): approved to merge.", T0 + MINUTE), owner("@coderabbitai review", T0 + MINUTE)] }))
+    await h.tick()
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(0)
+    expect(h.record()!.state).toBe("ready")
+  })
+})

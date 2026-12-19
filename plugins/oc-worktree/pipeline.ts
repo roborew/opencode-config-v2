@@ -60,7 +60,7 @@ export const STAGE_LABEL_SPECS: Record<string, { color: string; description: str
   [PIPELINE.inReview]: { color: "c5def5", description: "Stage 1: CI, bot reviews and review threads are running or being fixed." },
   [PIPELINE.conflict]: { color: "b60205", description: "Conflicts with main: main is being merged in." },
   [PIPELINE.claudeReview]: { color: "5319e7", description: "Stage 2: waiting for the Claude review, or Claude's check of new commits." },
-  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review, or fixing a dependency update in a slice." },
+  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback, or fixing a dependency update in a slice." },
   [PIPELINE.mergeGate]: { color: "0e8a16", description: "Stage 4: Claude signed off this version; the merge gate (hourly at :34) merges it or hands it to the owner." },
   [PIPELINE.needsHuman]: { color: "fbca04", description: "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage." },
 }
@@ -159,7 +159,7 @@ export function closedIssues(pr: Pick<OpenPR, "body" | "headRefName">): number[]
  * `memory` is the slice's shared Claude memory when there is one (timeouts,
  * a closed stage); an orphaned PR has none, so it never times out.
  */
-export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}, queue?: QueueView): PipelinePlan {
+export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}, queue?: QueueView, ownerPending = false): PipelinePlan {
   const labels = new Set(pr.labels ?? [])
   const target = (stage: PipelineStage, label: string, why: string): PipelinePlan => {
     const hold = labels.has(PIPELINE.needsHuman) && label !== PIPELINE.needsHuman && !staleHandoff(pr, config, memory)
@@ -173,6 +173,9 @@ export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memo
     const text = waitingText(reviewers, queue && { place: (n) => queue.place(n), pr: pr.number, now })
     return target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${text}` : "waiting for CI and review threads")
   }
+  // The owner's feedback is with the worker (ADR 0036): nothing goes to the
+  // merge gate or back to the owner until it is answered.
+  if (ownerPending) return target("changes", PIPELINE.changesRequested, "opencode is answering the owner's feedback")
   if (!config.claude) return target("owner", PIPELINE.needsHuman, "this repo has no Claude stage, so the owner merges")
   if (labels.has("claude:skip")) return target("owner", PIPELINE.needsHuman, "claude:skip: no Claude sign-off, so the owner merges")
   const gate = claudeGate({ snapshot: pr, reviewer: config.claude, pr: pr.number, now, memory })

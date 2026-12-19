@@ -44,7 +44,9 @@ also uses at the start of Define:
    (only `threads` and `claude-contract`), empty `authors`, a non-positive
    timeout or request delay, more than one `claude-contract` reviewer, a name
    with characters other than letters, digits, `-` and `_`, or any key under
-   `review:` other than `review.reviewers`. Any of these means the PR monitor
+   `review:` other than `review.reviewers` and `review.owners` (a non-empty
+   list of logins whose `Owner decision` / `Owner feedback` PR comments go to
+   the worker, ADR 0036). Any of these means the PR monitor
    applies no gates at all. For a valid block, also report: a missing label
    (`gh label list`; the Claude stage needs `status:claude-review`,
    `claude:skip`, `claude:rereview`); a `claude-contract` reviewer whose

@@ -253,11 +253,17 @@ export type SliceRecord = {
   mergedHead?: string
   /** a READY slice's issue was moved from status:ready to status:in-review (ADR 0022) */
   readyLabelFixed?: boolean
+  /**
+   * Owner feedback on the PR counts from this time on (ADR 0036): set by the
+   * first slice tick that sees the record, so comments from before the
+   * feature existed are never replayed.
+   */
+  ownerFeedbackSince?: number
 }
 
 /** One dispatch of follow-up work to a slice's worker. */
 export type FollowUp = {
-  kind: "claude" | "feedback" | "conflict"
+  kind: "claude" | "feedback" | "conflict" | "owner"
   key: string
   sessionID?: string
   claimedAt: number

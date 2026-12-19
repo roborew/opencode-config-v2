@@ -1,4 +1,5 @@
 import { ownerDecisionPass, type DecisionApi } from "./owner-decision"
+import { ownerFeedbackKey, ownerFeedbackText, ownerLogins, pendingOwnerFeedback } from "./owner-feedback"
 import { createHash } from "node:crypto"
 import type { ReviewConfig } from "../oc-pr-monitor/config"
 import {
@@ -44,7 +45,7 @@ export const LABELS = {
 export const LABEL_SPECS: Record<string, { color: string; description: string }> = {
   ...STAGE_LABEL_SPECS,
   ...OVERLAY_LABEL_SPECS,
-  [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review." },
+  [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback." },
 }
 
 export type TickOptions = {
@@ -266,7 +267,12 @@ export function decide(input: {
   const has = (label: string) => overlays.has(label) || prLabels.has(label)
   // The PR's stage label (ADR 0023), from the same reading as the steps
   // below: every open PR carries exactly one, whatever else is decided.
-  const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue)
+  // The owner's PR comments the worker has not answered (ADR 0036). Only from
+  // a complete read: a missing page could hide the answer.
+  const owner = pr.complete && record.ownerFeedbackSince !== undefined
+    ? pendingOwnerFeedback(pr, ownerLogins(config), record.ownerFeedbackSince)
+    : []
+  const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue, owner.length > 0)
   if (pr.complete && (stage.add.length || stage.remove.length)) decisions.push({ kind: "labels", add: stage.add, remove: stage.remove, prOnly: true })
 
   // 1. Conflicts with main. UNKNOWN means GitHub is still computing: wait.
@@ -294,6 +300,19 @@ export function decide(input: {
     decisions.push({
       kind: "dispatch",
       followUp: { kind: "feedback", key: feedback },
+      text,
+      seed: text,
+      overlays: { add: [], remove: [] },
+    })
+  }
+
+  // 2b. The owner's feedback on the PR, whatever stage it is at: owner work is
+  // never dropped, and it is not a review round (see dispatch).
+  if (owner.length) {
+    const text = ownerFeedbackText(record.issue, pr.number, owner)
+    decisions.push({
+      kind: "dispatch",
+      followUp: { kind: "owner", key: ownerFeedbackKey(owner) },
       text,
       seed: text,
       overlays: { add: [], remove: [] },
@@ -348,6 +367,10 @@ export function decide(input: {
     }
     memory = { ...memory, since: undefined, closedAt: memory.closedAt ?? now, closedHead: pr.head ?? memory.closedHead, note: gate.note ?? memory.note }
     if (gate.note) notes.push(gate.note)
+  }
+  if (owner.length) {
+    decisions.push({ kind: "wait", why: "the worker's answer to the owner's feedback" })
+    return { decisions, claude: memory }
   }
   const remove = [LABELS.claudeReview, LABELS.changesRequested].filter(has)
   if (remove.length) decisions.push({ kind: "labels", add: [], remove })
@@ -467,6 +490,12 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       const monitorAlive = record.monitorAt !== undefined && now - record.monitorAt < monitorStaleMinutes * 60_000 &&
         Boolean(record.sessionID) && (record.monitorSession === undefined || record.monitorSession === record.sessionID) &&
         await deps.sessionAlive(record.sessionID!)
+      // Owner feedback counts from the first tick that sees the slice (ADR 0036).
+      if (record.ownerFeedbackSince === undefined) {
+        deps.update(record.issue, (r) => (r && r.ownerFeedbackSince === undefined ? { ...r, ownerFeedbackSince: now } : r))
+        // Only this field: the rest stays as read, so the stale check below still works.
+        record = { ...record, ownerFeedbackSince: now }
+      }
       const config = deps.reviewConfig(record)
       if (pr.state === "OPEN" && pr.complete) queue?.observe(pr, config)
       const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue })
@@ -652,7 +681,8 @@ async function dispatch(
   // CI that never started (an outage) is not a round either (ADR 0035).
   let rounds = record.rounds ?? 0
   const newReview = kind === "claude" && !key.endsWith(" correction")
-  const free = kind === "conflict" || (kind === "feedback" && !(record.roundKeys ?? []).includes(key) && outageOnly(pr, deps))
+  // The owner's own feedback is not churn either (ADR 0036).
+  const free = kind === "conflict" || kind === "owner" || (kind === "feedback" && !(record.roundKeys ?? []).includes(key) && outageOnly(pr, deps))
   deps.update(record.issue, (r) => {
     if (!r) return r
     // A free key is not recorded as counted: if its send fails, the retry

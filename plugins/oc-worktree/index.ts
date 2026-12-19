@@ -2003,6 +2003,10 @@ export default Plugin.define({
       setOwed: (list) => {
         updateAutopilot(canonical, (state) => ({ ...state, owed: list.length ? list : undefined }))
       },
+      gateNotices: () => readAutopilot(canonical).gateNotices ?? {},
+      setGateNotices: (notices) => {
+        updateAutopilot(canonical, (state) => ({ ...state, gateNotices: Object.keys(notices).length ? notices : undefined }))
+      },
       paused: () => {
         try {
           return autopilotOff(readAutopilot(canonical), serverStart()) !== undefined

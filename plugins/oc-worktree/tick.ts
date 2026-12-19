@@ -129,6 +129,9 @@ export interface TickDeps {
   resume?(record: SliceRecord, state: SliceRecord["state"], note: string): Promise<{ ok: true } | { ok: false; why: string }>
   /** decision issues for slices only the owner can unblock (ADR 0030) */
   decisions?: DecisionApi
+  /** issue → the gate line already explained on it, so each is explained once (ADR 0037) */
+  gateNotices?(): Record<string, string>
+  setGateNotices?(notices: Record<string, string>): void
 }
 
 export type WorkflowRun = { id: number; createdAt: number; status: string; conclusion?: string | null }
@@ -599,6 +602,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
     } else {
       const { start, skipped } = pickIssues({ issues, records, prBranches: branches, free, itemState: (n) => deps.itemState(n), native: deps.nativeBlockers ? (n) => deps.nativeBlockers!(n) : undefined })
       for (const s of skipped) report.lines.push(`#${s.issue} waits: ${s.why}`)
+      explainGates(deps, skipped)
       for (const issue of start) {
         if (deps.paused()) {
           report.lines.push("paused during the pass: no more starts")
@@ -959,10 +963,48 @@ async function unblockPass(deps: TickDeps, report: TickReport) {
     // that failed is owed and retried, never the label change.
     if (!deps.comment("issue", issue, body)) deps.setOwed([...deps.owed(), { issue, comment: body }])
   }
+  explainGates(deps, keep)
   if (keep.length) {
     const shown = keep.slice(0, 10).map((k) => `#${k.issue} (${k.why})`).join(", ")
     report.lines.push(`still blocked: ${shown}${keep.length > 10 ? ` and ${keep.length - 10} more` : ""}`)
   }
+}
+
+const GATE_WHY = /^gate not checkable: /
+
+/** The comment that tells the owner which "Blocked by" line holds a slice, and how to release it. */
+export function gateNoticeText(gate: string): string {
+  return [
+    `This slice is held by a line under **Blocked by** that is not an issue reference:`,
+    "",
+    `> ${gate.replace(/\s+/g, " ").trim()}`,
+    "",
+    "The slice tick releases a slice only when every `#N` there is closed or merged; anything else is a gate it cannot check, so it waits for you.",
+    "- If it is a note, move it under another heading (a `## Notes` section); the tick then goes by the issue references alone.",
+    "- If it is a real gate, delete the line once it is met.",
+    "",
+    "(automated, slice tick; said once per line)",
+  ].join("\n")
+}
+
+/**
+ * Comment once on each issue a free-text "Blocked by" line holds, naming the
+ * line (ADR 0037). Without this the only trace was "gate not checkable" in
+ * the tick's report, which nobody reads.
+ */
+function explainGates(deps: TickDeps, held: { issue: number; why: string }[]) {
+  if (!deps.gateNotices || !deps.setGateNotices) return
+  const known = { ...deps.gateNotices() }
+  let changed = false
+  for (const { issue, why } of held) {
+    if (!GATE_WHY.test(why)) continue
+    const gate = why.replace(GATE_WHY, "")
+    if (known[String(issue)] === gate) continue
+    if (!deps.comment("issue", issue, gateNoticeText(gate))) continue
+    known[String(issue)] = gate
+    changed = true
+  }
+  if (changed) deps.setGateNotices(known)
 }
 
 /**
@@ -1085,11 +1127,56 @@ async function heartbeat(
   if (/Claude|review from/.test(waiting) && !/answer/.test(waiting)) return
   if (now - progress.at < stuckHours * HOUR || progress.stuckNoted === sig) return
   const hours = Math.floor((now - progress.at) / HOUR)
-  const body = `No progress on this slice for ${hours} h. It is waiting for ${waiting}.${record.sessionID ? ` Worker session: ${record.sessionID}.` : ""} The slice tick will keep checking; run slice_status for details.`
-  if (deps.comment("issue", record.issue, body)) {
+  // A worker that went quiet is resumed, up to MAX_NUDGES times between
+  // pushes; then the slice is BLOCKED with the reason, which goes to the
+  // owner's board (ADR 0030). Nobody resumes slices by hand (ADR 0037).
+  const mark = `${pr?.head ?? ""}|${record.state}`
+  const nudges = record.stall?.mark === mark ? record.stall.nudges : 0
+  if (nudges >= MAX_NUDGES) {
+    const reason = `the worker stopped ${nudges + 1} times without pushing (no progress for ${hours} h, waiting for ${waiting}), even after being told to carry on; read its last message (slice_status) to see why`
+    await deps.block(record, reason)
     deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: sig } } : r))
-    await deps.notify(`Slice #${record.issue} looks stuck: no progress for ${hours} h, waiting for ${waiting}.`)
-    report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting})`)
+    report.lines.push(`#${record.issue}: BLOCKED, ${reason}`)
+    return
+  }
+  const body = `No progress on this slice for ${hours} h. It is waiting for ${waiting}.${record.sessionID ? ` Worker session: ${record.sessionID}.` : ""} The slice tick told the worker to carry on (${nudges + 1} of ${MAX_NUDGES}); if it stops again, the slice is blocked with the reason.`
+  if (!deps.comment("issue", record.issue, body)) return
+  deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: sig }, stall: { mark, nudges: nudges + 1 } } : r))
+  const { ok, text: resumed } = await nudgeWorker(deps, record, pr, nudgeText(record, hours, waiting))
+  // Not woken: forget this spell, so the next tick tries again.
+  if (!ok) deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: undefined }, stall: { mark, nudges } } : r))
+  await deps.notify(`Slice #${record.issue} looks stuck: no progress for ${hours} h, waiting for ${waiting}. ${resumed}`)
+  report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting}); ${resumed}`)
+}
+
+/** How many times a quiet worker is told to carry on between pushes before the slice is blocked. */
+export const MAX_NUDGES = 2
+
+export function nudgeText(record: SliceRecord, hours: number, waiting: string): string {
+  return [
+    `Slice #${record.issue} has made no progress for ${hours} h (waiting for ${waiting}).`,
+    "If you paused or were interrupted, carry on now from where the worktree is: you do not need anyone's go-ahead to continue the slice through RED, GREEN, sandbox_gate, push and the PR. Never stop to wait for a resume.",
+    "If a CI run or review is what you are waiting for, check it now and act on what it says.",
+    "If something really stops you (a failing sandbox, missing disk space, a requirement you cannot settle), call slice_block with the exact error or question instead of going idle.",
+  ].join("\n")
+}
+
+/** Wake the slice's worker, on a new session over its worktree if the old one is gone. */
+async function nudgeWorker(deps: TickDeps, record: SliceRecord, pr: PRView | undefined, text: string): Promise<{ ok: boolean; text: string }> {
+  try {
+    if (record.sessionID && await deps.sessionAlive(record.sessionID)) {
+      await deps.prompt(record.sessionID, text)
+      return { ok: true, text: "The worker was told to carry on." }
+    }
+    if (!deps.worktreeExists(record)) {
+      await deps.block(record, `its worker session and worktree ${record.directory} are gone, so it cannot be resumed`)
+      return { ok: true, text: "Its worktree is gone, so it was blocked." }
+    }
+    const sessionID = await deps.newSession(record, seedText(record, pr, text))
+    deps.update(record.issue, (r) => (r ? { ...r, sessionID, extraSessions: keep(r.extraSessions, sessionID) } : r))
+    return { ok: true, text: "Its session was gone, so a new worker took over." }
+  } catch (error: any) {
+    return { ok: false, text: `The worker could not be woken (${error?.message ?? error}); retried next tick.` }
   }
 }
 

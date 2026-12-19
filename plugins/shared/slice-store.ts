@@ -244,6 +244,8 @@ export interface AutopilotState {
   lastTick?: { at: number; outcome: string }
   /** merge summaries still owed for slices whose record teardown removed */
   owed?: { issue: number; comment?: string; notice?: string }[]
+  /** issue → the "Blocked by" gate line the tick last explained on it (ADR 0037) */
+  gateNotices?: Record<string, string>
 }
 
 /**

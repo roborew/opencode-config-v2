@@ -1130,6 +1130,8 @@ async function heartbeat(
   // A worker that went quiet is resumed, up to MAX_NUDGES times between
   // pushes; then the slice is BLOCKED with the reason, which goes to the
   // owner's board (ADR 0030). Nobody resumes slices by hand (ADR 0037).
+  // A pause is the owner's: never nudged through (ADR 0037).
+  if (deps.paused()) return
   const mark = `${pr?.head ?? ""}|${record.state}`
   const nudges = record.stall?.mark === mark ? record.stall.nudges : 0
   if (nudges >= MAX_NUDGES) {
@@ -1147,6 +1149,21 @@ async function heartbeat(
   if (!ok) deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: undefined }, stall: { mark, nudges } } : r))
   await deps.notify(`Slice #${record.issue} looks stuck: no progress for ${hours} h, waiting for ${waiting}. ${resumed}`)
   report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting}); ${resumed}`)
+}
+
+/**
+ * The message `/autopilot pause` and `/autopilot on` send to each running
+ * worker (ADR 0037). Pausing is a project state, never a free-text message:
+ * on 17 Dec a "PAUSE … stay idle until the coordinator resumes you" written
+ * by the coordinator landed 8 minutes after the resume (blocshed #87, #113),
+ * and nothing knew they were still waiting. Each message carries its time so
+ * the worker can tell which one is newer.
+ */
+export function workerPauseText(action: "pause" | "resume", at: number): string {
+  const stamp = new Date(at).toISOString()
+  return action === "pause"
+    ? `PAUSE (autopilot off at ${stamp}): finish the tool call you are in, commit nothing half-done, and go idle. If a RESUME with a later time has already reached you, ignore this pause.`
+    : `RESUME (autopilot on at ${stamp}): the pause is over; carry on with your slice from where the worktree is. Any PAUSE with an earlier time is void. If you were not paused, ignore this.`
 }
 
 /** How many times a quiet worker is told to carry on between pushes before the slice is blocked. */

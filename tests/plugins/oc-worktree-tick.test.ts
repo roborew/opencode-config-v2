@@ -1342,3 +1342,21 @@ describe("Blocked by notes and gates (ADR 0037)", () => {
     expect(h.world.started).toEqual([81])
   })
 })
+
+describe("pausing workers (ADR 0037)", () => {
+  it("time-stamps PAUSE and RESUME so a late pause cannot outlive the resume", async () => {
+    const { workerPauseText } = await import("../../plugins/oc-worktree/tick")
+    expect(workerPauseText("pause", T0)).toMatch(/^PAUSE \(autopilot off at 2026-12-10T01:00:00.000Z\).*later time.*ignore this pause/)
+    expect(workerPauseText("resume", T0)).toMatch(/^RESUME \(autopilot on at 2026-12-10T01:00:00.000Z\).*earlier time is void/)
+  })
+
+  it("never nudges a quiet worker while the autopilot is paused", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    h.world.now += 4 * HOUR
+    h.world.paused = true
+    await h.tick()
+    expect(h.to("worker-73")).toEqual([])
+  })
+})

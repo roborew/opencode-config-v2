@@ -15,9 +15,13 @@ Hand-written notes ("Docs approved by Robin on 2026-12-13 (PR #147) …", added
 
 **Quiet workers waited for a resume.** Blocshed #87 and #113 stopped on 17
 Dec, after their RED test-only commit, with the note "no further runs until
-resumed". Nothing resumes a worker unless it called `slice_block`. The
-heartbeat only commented "No progress for 3 h", so the slices waited until
-the owner went into each one.
+resumed". The owner had asked to pause all running work, and the coordinator
+sent each worker a free-text "PAUSE … stay idle until the coordinator resumes
+you" at 16:27. It resumed them at 19:41, and another PAUSE landed at 19:49.
+Nothing recorded the pause or which message came last, and nothing resumes a
+worker unless it called `slice_block`. The heartbeat only commented "No
+progress for 3 h", so both slices waited two days until the owner went into
+each one.
 
 ## Decision
 
@@ -37,7 +41,13 @@ the owner went into each one.
    carry on. If the session is gone, a new session on the same worktree does
    it. After two such nudges with no push in between, the slice is BLOCKED
    with the reason, which reaches the owner's board as a decision (ADR 0030).
-4. The build gateway tells workers never to stop and wait for a resume, and to
+4. Pausing is a project state, not a message. `/autopilot pause` tells every
+   running worker to pause after its current step, and `/autopilot on` tells
+   them to carry on. Each message carries its time, so the worker can tell
+   which one is newer. While the autopilot is off the tick does not run, so a
+   pause is never nudged away. The build gateway must not send a free-text
+   PAUSE through `slice_message`.
+5. The build gateway tells workers never to stop and wait for a resume, and to
    call `slice_block` with the exact error when a tool or the sandbox fails.
 
 ## Consequences

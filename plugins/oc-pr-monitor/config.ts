@@ -33,6 +33,12 @@ export type ClaudeReviewer = {
 export type ReviewConfig = {
   threads: ThreadsReviewer[]
   claude: ClaudeReviewer | undefined
+  /**
+   * GitHub logins whose `Owner decision` / `Owner feedback` PR comments are
+   * work for the slice's worker (ADR 0036). `review.owners`; when unset, the
+   * Claude reviewer's authors.
+   */
+  owners?: string[]
   errors: string[]
 }
 
@@ -196,9 +202,15 @@ export function parseReviewConfig(frontMatter: string, defaults: ReviewDefaults 
     errors.push("review: must be a map with a reviewers: key")
     return none()
   }
-  const unknown = Object.keys(review).filter((key) => key !== "reviewers")
+  const unknown = Object.keys(review).filter((key) => key !== "reviewers" && key !== "owners")
   if (unknown.length) errors.push(`review: unknown key(s) ${unknown.join(", ")} — declare reviewers under review.reviewers`)
-  if (isEmpty(review.reviewers)) return none()
+  let owners: string[] | undefined
+  if (review.owners !== undefined) {
+    const listed = Array.isArray(review.owners) ? review.owners : []
+    owners = listed.filter((a): a is string => typeof a === "string" && a.trim() !== "")
+    if (owners.length === 0 || owners.length !== listed.length) errors.push("review.owners: must be a non-empty list of logins")
+  }
+  if (isEmpty(review.reviewers)) return errors.length ? none() : { threads: [], claude: undefined, ...(owners ? { owners } : {}), errors }
   if (!isMap(review.reviewers)) {
     errors.push("review.reviewers: must be a map of reviewer name to settings")
     return none()
@@ -240,5 +252,5 @@ export function parseReviewConfig(frontMatter: string, defaults: ReviewDefaults 
   }
   if (claude.length > 1) errors.push("review.reviewers: only one claude-contract reviewer is supported")
 
-  return errors.length ? none() : { threads, claude: claude[0], errors }
+  return errors.length ? none() : { threads, claude: claude[0], ...(owners ? { owners } : {}), errors }
 }

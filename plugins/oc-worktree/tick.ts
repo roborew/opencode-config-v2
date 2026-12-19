@@ -1,4 +1,5 @@
 import { ownerDecisionPass, type DecisionApi } from "./owner-decision"
+import { ownerFeedbackKey, ownerFeedbackText, ownerLogins, pendingOwnerFeedback } from "./owner-feedback"
 import { createHash } from "node:crypto"
 import type { ReviewConfig } from "../oc-pr-monitor/config"
 import {
@@ -44,7 +45,7 @@ export const LABELS = {
 export const LABEL_SPECS: Record<string, { color: string; description: string }> = {
   ...STAGE_LABEL_SPECS,
   ...OVERLAY_LABEL_SPECS,
-  [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review." },
+  [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback." },
 }
 
 export type TickOptions = {
@@ -70,6 +71,8 @@ export interface TickDeps {
   sessionAlive(sessionID: string): Promise<boolean>
   /** when the session last changed (a message or a tool call); undefined when unknown */
   sessionUpdated(sessionID: string): Promise<number | undefined>
+  /** owner logins from the main checkout's AGENTS.md, never the slice's own (ADR 0036) */
+  ownerLogins?(): string[]
   /** queue a prompt to a session; throws when it was not accepted */
   prompt(sessionID: string, text: string): Promise<void>
   /** a new worker session on the slice's own worktree, seeded with `seed`; throws on failure */
@@ -128,6 +131,9 @@ export interface TickDeps {
   resume?(record: SliceRecord, state: SliceRecord["state"], note: string): Promise<{ ok: true } | { ok: false; why: string }>
   /** decision issues for slices only the owner can unblock (ADR 0030) */
   decisions?: DecisionApi
+  /** issue → the gate line already explained on it, so each is explained once (ADR 0037) */
+  gateNotices?(): Record<string, string>
+  setGateNotices?(notices: Record<string, string>): void
 }
 
 export type WorkflowRun = { id: number; createdAt: number; status: string; conclusion?: string | null }
@@ -257,6 +263,8 @@ export function decide(input: {
   monitorAlive: boolean
   /** the shared CodeRabbit queue (ADR 0032): head times and places in line */
   queue?: QueueView
+  /** whose PR comments are owner feedback; default: from `config` */
+  owners?: string[]
 }): { decisions: Decision[]; claude?: SliceRecord["claude"] } {
   const { record, pr, config, now } = input
   if (pr.state === "MERGED" || pr.state === "CLOSED") return { decisions: [{ kind: "terminal", state: pr.state }] }
@@ -266,7 +274,12 @@ export function decide(input: {
   const has = (label: string) => overlays.has(label) || prLabels.has(label)
   // The PR's stage label (ADR 0023), from the same reading as the steps
   // below: every open PR carries exactly one, whatever else is decided.
-  const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue)
+  // The owner's PR comments the worker has not answered (ADR 0036). Only from
+  // a complete read: a missing page could hide the answer.
+  const owner = pr.complete && record.ownerFeedbackSince !== undefined
+    ? pendingOwnerFeedback(pr, input.owners ?? ownerLogins(config), record.ownerFeedbackSince)
+    : []
+  const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue, owner.length > 0)
   if (pr.complete && (stage.add.length || stage.remove.length)) decisions.push({ kind: "labels", add: stage.add, remove: stage.remove, prOnly: true })
 
   // 1. Conflicts with main. UNKNOWN means GitHub is still computing: wait.
@@ -278,7 +291,8 @@ export function decide(input: {
       followUp: { kind: "conflict", key: `conflict ${pr.head ?? ""} ${pr.baseRefOid ?? ""}`.trim() },
       text: conflictText(record, pr),
       seed: conflictText(record, pr),
-      overlays: { add: [LABELS.conflict], remove: [] },
+      // Pending owner feedback keeps its stage label on the PR (ADR 0036).
+      overlays: { add: owner.length ? [] : [LABELS.conflict], remove: [] },
     })
   } else if (pr.mergeable === "MERGEABLE" && has(LABELS.conflict)) {
     decisions.push({ kind: "labels", add: [], remove: [LABELS.conflict] })
@@ -294,6 +308,19 @@ export function decide(input: {
     decisions.push({
       kind: "dispatch",
       followUp: { kind: "feedback", key: feedback },
+      text,
+      seed: text,
+      overlays: { add: [], remove: [] },
+    })
+  }
+
+  // 2b. The owner's feedback on the PR, whatever stage it is at: owner work is
+  // never dropped, and it is not a review round (see dispatch).
+  if (owner.length) {
+    const text = ownerFeedbackText(record.issue, pr.number, owner)
+    decisions.push({
+      kind: "dispatch",
+      followUp: { kind: "owner", key: ownerFeedbackKey(owner) },
       text,
       seed: text,
       overlays: { add: [], remove: [] },
@@ -325,8 +352,9 @@ export function decide(input: {
     if (gate.reopened) memory = gate.late ? { handoffClearedAt: now } : {}
     if (gate.action === "wait") {
       if (memory.since === undefined || memory.phase !== gate.phase) memory = { ...memory, since: now, phase: gate.phase }
-      // applyOverlays checks the PR and the issue separately.
-      decisions.push({ kind: "labels", add: [LABELS.claudeReview], remove: [LABELS.changesRequested], state: "claude-review" })
+      // applyOverlays checks the PR and the issue separately. Pending owner
+      // feedback keeps the changes label (ADR 0036).
+      if (!owner.length) decisions.push({ kind: "labels", add: [LABELS.claudeReview], remove: [LABELS.changesRequested], state: "claude-review" })
       decisions.push({ kind: "wait", why: gate.phase === "review" ? "the Claude review" : "the Claude verification" })
       return { decisions, claude: memory }
     }
@@ -348,6 +376,10 @@ export function decide(input: {
     }
     memory = { ...memory, since: undefined, closedAt: memory.closedAt ?? now, closedHead: pr.head ?? memory.closedHead, note: gate.note ?? memory.note }
     if (gate.note) notes.push(gate.note)
+  }
+  if (owner.length) {
+    decisions.push({ kind: "wait", why: "the worker's answer to the owner's feedback" })
+    return { decisions, claude: memory }
   }
   const remove = [LABELS.claudeReview, LABELS.changesRequested].filter(has)
   if (remove.length) decisions.push({ kind: "labels", add: [], remove })
@@ -411,6 +443,13 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       report.lines.push("paused during the pass: stopped before the remaining slices")
       return report
     }
+    // Owner feedback counts from the first tick that sees the slice, PR or
+    // not (ADR 0036). Only this field: the rest stays as read, so the stale
+    // check below still works.
+    if (record.ownerFeedbackSince === undefined) {
+      deps.update(record.issue, (r) => (r && r.ownerFeedbackSince === undefined ? { ...r, ownerFeedbackSince: now } : r))
+      record = { ...record, ownerFeedbackSince: now }
+    }
     const pr = await deps.pr(record)
     views.set(record.issue, pr)
     if (pr === "error") {
@@ -469,7 +508,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         await deps.sessionAlive(record.sessionID!)
       const config = deps.reviewConfig(record)
       if (pr.state === "OPEN" && pr.complete) queue?.observe(pr, config)
-      const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue })
+      const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue, owners: deps.ownerLogins?.() })
       // Decided from the Claude memory read above; if the monitor changed it
       // during the awaits (say, it closed the stage), this decision is stale:
       // drop it and decide again next tick.
@@ -570,6 +609,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
     } else {
       const { start, skipped } = pickIssues({ issues, records, prBranches: branches, free, itemState: (n) => deps.itemState(n), native: deps.nativeBlockers ? (n) => deps.nativeBlockers!(n) : undefined })
       for (const s of skipped) report.lines.push(`#${s.issue} waits: ${s.why}`)
+      explainGates(deps, skipped)
       for (const issue of start) {
         if (deps.paused()) {
           report.lines.push("paused during the pass: no more starts")
@@ -652,7 +692,8 @@ async function dispatch(
   // CI that never started (an outage) is not a round either (ADR 0035).
   let rounds = record.rounds ?? 0
   const newReview = kind === "claude" && !key.endsWith(" correction")
-  const free = kind === "conflict" || (kind === "feedback" && !(record.roundKeys ?? []).includes(key) && outageOnly(pr, deps))
+  // The owner's own feedback is not churn either (ADR 0036).
+  const free = kind === "conflict" || kind === "owner" || (kind === "feedback" && !(record.roundKeys ?? []).includes(key) && outageOnly(pr, deps))
   deps.update(record.issue, (r) => {
     if (!r) return r
     // A free key is not recorded as counted: if its send fails, the retry
@@ -929,10 +970,48 @@ async function unblockPass(deps: TickDeps, report: TickReport) {
     // that failed is owed and retried, never the label change.
     if (!deps.comment("issue", issue, body)) deps.setOwed([...deps.owed(), { issue, comment: body }])
   }
+  explainGates(deps, keep)
   if (keep.length) {
     const shown = keep.slice(0, 10).map((k) => `#${k.issue} (${k.why})`).join(", ")
     report.lines.push(`still blocked: ${shown}${keep.length > 10 ? ` and ${keep.length - 10} more` : ""}`)
   }
+}
+
+const GATE_WHY = /^gate not checkable: /
+
+/** The comment that tells the owner which "Blocked by" line holds a slice, and how to release it. */
+export function gateNoticeText(gate: string): string {
+  return [
+    `This slice is held by a line under **Blocked by** that is not an issue reference:`,
+    "",
+    `> ${gate.replace(/\s+/g, " ").trim()}`,
+    "",
+    "The slice tick releases a slice only when every `#N` there is closed or merged; anything else is a gate it cannot check, so it waits for you.",
+    "- If it is a note, move it under another heading (a `## Notes` section); the tick then goes by the issue references alone.",
+    "- If it is a real gate, delete the line once it is met.",
+    "",
+    "(automated, slice tick; said once per line)",
+  ].join("\n")
+}
+
+/**
+ * Comment once on each issue a free-text "Blocked by" line holds, naming the
+ * line (ADR 0037). Without this the only trace was "gate not checkable" in
+ * the tick's report, which nobody reads.
+ */
+function explainGates(deps: TickDeps, held: { issue: number; why: string }[]) {
+  if (!deps.gateNotices || !deps.setGateNotices) return
+  const known = { ...deps.gateNotices() }
+  let changed = false
+  for (const { issue, why } of held) {
+    if (!GATE_WHY.test(why)) continue
+    const gate = why.replace(GATE_WHY, "")
+    if (known[String(issue)] === gate) continue
+    if (!deps.comment("issue", issue, gateNoticeText(gate))) continue
+    known[String(issue)] = gate
+    changed = true
+  }
+  if (changed) deps.setGateNotices(known)
 }
 
 /**
@@ -1053,13 +1132,81 @@ async function heartbeat(
   }
   // Waiting on an outside reviewer is not stuck: its own timeout applies.
   if (/Claude|review from/.test(waiting) && !/answer/.test(waiting)) return
-  if (now - progress.at < stuckHours * HOUR || progress.stuckNoted === sig) return
+  if (now - progress.at < stuckHours * HOUR) return
+  // A pause is the owner's: never nudged through (ADR 0037).
+  if (deps.paused()) return
   const hours = Math.floor((now - progress.at) / HOUR)
-  const body = `No progress on this slice for ${hours} h. It is waiting for ${waiting}.${record.sessionID ? ` Worker session: ${record.sessionID}.` : ""} The slice tick will keep checking; run slice_status for details.`
-  if (deps.comment("issue", record.issue, body)) {
-    deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: sig } } : r))
-    await deps.notify(`Slice #${record.issue} looks stuck: no progress for ${hours} h, waiting for ${waiting}.`)
-    report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting})`)
+  // A worker that went quiet is resumed, up to MAX_NUDGES times between
+  // pushes; then the slice is BLOCKED with the reason, which goes to the
+  // owner's board (ADR 0030). Nobody resumes slices by hand (ADR 0037).
+  // Recovery has its own schedule: a report-only notice from before (an old
+  // stuckNoted) never counts as an attempt, and each attempt is due
+  // stuckHours after the last one, worker progress or not.
+  const mark = `${pr?.head ?? ""}|${record.state}`
+  const stall = record.stall?.mark === mark ? record.stall : undefined
+  if (stall?.at !== undefined && now - stall.at < stuckHours * HOUR) return
+  const nudges = stall?.nudges ?? 0
+  if (nudges >= MAX_NUDGES) {
+    const reason = `the worker stopped ${nudges + 1} times without pushing (no progress for ${hours} h, waiting for ${waiting}), even after being told to carry on; read its last message (slice_status) to see why`
+    await deps.block(record, reason)
+    report.lines.push(`#${record.issue}: BLOCKED, ${reason}`)
+    return
+  }
+  const { ok, text: resumed } = await nudgeWorker(deps, record, pr, nudgeText(record, hours, waiting))
+  // Not woken: no attempt is recorded, so the next tick tries again.
+  if (!ok) {
+    report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting}); ${resumed}`)
+    return
+  }
+  deps.update(record.issue, (r) => (r ? { ...r, progress: r.progress && { ...r.progress, stuckNoted: sig }, stall: { mark, nudges: nudges + 1, at: now } } : r))
+  deps.comment("issue", record.issue, `No progress on this slice for ${hours} h. It was waiting for ${waiting}.${record.sessionID ? ` Worker session: ${record.sessionID}.` : ""} ${resumed} (${nudges + 1} of ${MAX_NUDGES}; if it stops again, the slice is blocked with the reason.)`)
+  await deps.notify(`Slice #${record.issue} looks stuck: no progress for ${hours} h, waiting for ${waiting}. ${resumed}`)
+  report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting}); ${resumed}`)
+}
+
+/**
+ * The message `/autopilot pause` and `/autopilot on` send to each running
+ * worker (ADR 0037). Pausing is a project state, never a free-text message:
+ * on 17 Dec a "PAUSE … stay idle until the coordinator resumes you" written
+ * by the coordinator landed 8 minutes after the resume (blocshed #87, #113),
+ * and nothing knew they were still waiting. Each message carries its time so
+ * the worker can tell which one is newer.
+ */
+export function workerPauseText(action: "pause" | "resume", at: number): string {
+  const stamp = new Date(at).toISOString()
+  return action === "pause"
+    ? `PAUSE (autopilot off at ${stamp}): finish the tool call you are in, commit nothing half-done, and go idle. If a RESUME with a later time has already reached you, ignore this pause.`
+    : `RESUME (autopilot on at ${stamp}): the pause is over; carry on with your slice from where the worktree is. Any PAUSE with an earlier time is void. If you were not paused, ignore this.`
+}
+
+/** How many times a quiet worker is told to carry on between pushes before the slice is blocked. */
+export const MAX_NUDGES = 2
+
+export function nudgeText(record: SliceRecord, hours: number, waiting: string): string {
+  return [
+    `Slice #${record.issue} has made no progress for ${hours} h (waiting for ${waiting}).`,
+    "If you paused or were interrupted, carry on now from where the worktree is: you do not need anyone's go-ahead to continue the slice through RED, GREEN, sandbox_gate, push and the PR. Never stop to wait for a resume.",
+    "If a CI run or review is what you are waiting for, check it now and act on what it says.",
+    "If something really stops you (a failing sandbox, missing disk space, a requirement you cannot settle), call slice_block with the exact error or question instead of going idle.",
+  ].join("\n")
+}
+
+/** Wake the slice's worker, on a new session over its worktree if the old one is gone. */
+async function nudgeWorker(deps: TickDeps, record: SliceRecord, pr: PRView | undefined, text: string): Promise<{ ok: boolean; text: string }> {
+  try {
+    if (record.sessionID && await deps.sessionAlive(record.sessionID)) {
+      await deps.prompt(record.sessionID, text)
+      return { ok: true, text: "The worker was told to carry on." }
+    }
+    if (!deps.worktreeExists(record)) {
+      await deps.block(record, `its worker session and worktree ${record.directory} are gone, so it cannot be resumed`)
+      return { ok: true, text: "Its worktree is gone, so it was blocked." }
+    }
+    const sessionID = await deps.newSession(record, seedText(record, pr, text))
+    deps.update(record.issue, (r) => (r ? { ...r, sessionID, extraSessions: keep(r.extraSessions, sessionID) } : r))
+    return { ok: true, text: "Its session was gone, so a new worker took over." }
+  } catch (error: any) {
+    return { ok: false, text: `The worker could not be woken (${error?.message ?? error}); retried next tick.` }
   }
 }
 

@@ -1,3 +1,4 @@
+import { ownerLogins, pendingOwnerFeedback } from "./owner-feedback"
 import type { ReviewConfig } from "../oc-pr-monitor/config"
 import {
   claudeGate,
@@ -60,7 +61,7 @@ export const STAGE_LABEL_SPECS: Record<string, { color: string; description: str
   [PIPELINE.inReview]: { color: "c5def5", description: "Stage 1: CI, bot reviews and review threads are running or being fixed." },
   [PIPELINE.conflict]: { color: "b60205", description: "Conflicts with main: main is being merged in." },
   [PIPELINE.claudeReview]: { color: "5319e7", description: "Stage 2: waiting for the Claude review, or Claude's check of new commits." },
-  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review, or fixing a dependency update in a slice." },
+  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback, or fixing a dependency update in a slice." },
   [PIPELINE.mergeGate]: { color: "0e8a16", description: "Stage 4: Claude signed off this version; the merge gate (hourly at :34) merges it or hands it to the owner." },
   [PIPELINE.needsHuman]: { color: "fbca04", description: "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage." },
 }
@@ -159,13 +160,16 @@ export function closedIssues(pr: Pick<OpenPR, "body" | "headRefName">): number[]
  * `memory` is the slice's shared Claude memory when there is one (timeouts,
  * a closed stage); an orphaned PR has none, so it never times out.
  */
-export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}, queue?: QueueView): PipelinePlan {
+export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}, queue?: QueueView, ownerPending = false): PipelinePlan {
   const labels = new Set(pr.labels ?? [])
   const target = (stage: PipelineStage, label: string, why: string): PipelinePlan => {
     const hold = labels.has(PIPELINE.needsHuman) && label !== PIPELINE.needsHuman && !staleHandoff(pr, config, memory)
     const remove = STAGE_LABELS.filter((l) => l !== label && labels.has(l) && !(l === PIPELINE.needsHuman && hold))
     return { stage, label, add: labels.has(label) ? [] : [label], remove, why: hold ? `${why} (claude:needs-human kept: an owner hold)` : why }
   }
+  // The owner's feedback is with the worker (ADR 0036): its stage holds
+  // whatever else is pending, so nothing reaches the merge gate meanwhile.
+  if (ownerPending) return target("changes", PIPELINE.changesRequested, "opencode is answering the owner's feedback")
   if (pr.mergeable === "CONFLICTING") return target("conflict", PIPELINE.conflict, "conflicts with main")
   if (pr.mergeable !== "MERGEABLE") return { stage: "unknown", add: [], remove: [], why: "GitHub is still computing mergeability" }
   const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || now, [], queue?.headMovedAt(pr.number, pr.head) ?? 0)
@@ -417,7 +421,9 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
       continue
     }
     queue?.observe(pr, config)
-    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue)
+    // A slice's unanswered owner feedback holds its stage here too (ADR 0036).
+    const ownerPending = record?.ownerFeedbackSince !== undefined && pendingOwnerFeedback(pr, ownerLogins(config), record.ownerFeedbackSince).length > 0
+    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue, ownerPending)
     // claude:skip keeps a dependency PR with the owner: it is never taken over.
     if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {
       adoptions ??= deps.adoptions()

@@ -586,6 +586,37 @@ describe("heartbeat", () => {
     expect(h.world.notices.filter((n) => n.includes("looks stuck"))).toHaveLength(1)
   })
 
+  it("tells a quiet worker to carry on, twice between pushes, then blocks with the reason (blocshed #87, #113)", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    const stall = async () => {
+      await h.tick()
+      h.world.now += 4 * HOUR
+      await h.tick()
+    }
+    await stall()
+    expect(h.to("worker-73").map((p) => p.text)).toEqual([expect.stringContaining("Never stop to wait for a resume")])
+    // The worker answered the nudge, then went quiet again.
+    h.world.activity.set("worker-73", h.world.now)
+    await stall()
+    expect(h.to("worker-73")).toHaveLength(2)
+    h.world.activity.set("worker-73", h.world.now)
+    await stall()
+    expect(h.to("worker-73")).toHaveLength(2)
+    expect(h.world.blocked[0]?.reason).toMatch(/stopped 3 times without pushing/)
+  })
+
+  it("starts a new worker on the worktree when the quiet worker's session is gone", async () => {
+    const h = harness({ records: [slice(73, { state: "building", sessionID: "gone" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    h.world.now += 4 * HOUR
+    await h.tick()
+    expect(h.world.newSessions).toHaveLength(1)
+    expect(h.world.newSessions[0]!.seed).toContain("carry on now")
+    expect(h.record()!.sessionID).toMatch(/^followup-73/)
+  })
+
   it("does not call a slice stuck while it waits for the Claude review", async () => {
     const h = harness()
     await h.tick()
@@ -1227,5 +1258,148 @@ describe("the shared CodeRabbit queue is the only asker (ADR 0032)", () => {
     expect(h.record()!.state).toBe("in-review")
     expect(h.record()!.waiting).toMatch(/coderabbit \(queued, asked at \d\d:\d\d UTC\)/)
     expect(h.labelled(LABELS.claudeReview, "add")).toEqual([])
+  })
+})
+
+describe("owner feedback on the PR (ADR 0036)", () => {
+  const owner = (body: string, at: number) => ({ author: "roborew", createdAt: new Date(at).toISOString(), body })
+  const verified = [review(T0), response(T0 + MINUTE), verify(T0 + 2 * MINUTE)]
+
+  it("starts counting from the first tick, so older owner comments are not replayed", async () => {
+    const h = harness()
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, owner("Owner decision on C1: rework it", T0 - HOUR)] }))
+    await h.tick()
+    expect(h.record()!.ownerFeedbackSince).toBe(T0)
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(0)
+    expect(h.record()!.state).toBe("ready")
+  })
+
+  it("sends an owner decision to the worker once, holds READY until it is answered, and spends no round", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0, rounds: 2 })] })
+    const c13 = owner("Owner decision (Robin, 18 Dec 2026) on C13: A, and show the label \"Surprise me\".", T0 + 10 * MINUTE)
+    h.world.now = T0 + 20 * MINUTE
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, c13] }))
+    await h.tick()
+    await h.tick()
+    const sent = h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.text).toContain("Surprise me")
+    expect(sent[0]!.text).toContain(`<!-- oc-owner-feedback v1 answered=${c13.createdAt}@${c13.createdAt} -->`)
+    expect(h.record()!.rounds).toBe(2)
+    expect(h.record()!.state).not.toBe("ready")
+    expect(h.record()!.waiting).toBe("the worker's answer to the owner's feedback")
+    expect(h.world.comments.filter((c) => c.body.startsWith("READY"))).toHaveLength(0)
+    expect(h.world.labels.some((l) => l.target === "pr" && l.add.includes(LABELS.changesRequested))).toBe(true)
+
+    // The worker answers without needing a change: READY at last.
+    h.world.now += 10 * MINUTE
+    const answer = { author: "roborew", createdAt: new Date(h.world.now).toISOString(), body: `C13: done.\n\n<!-- oc-owner-feedback v1 answered=${c13.createdAt}@${c13.createdAt} -->` }
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, c13, answer] }))
+    await h.tick()
+    expect(h.record()!.state).toBe("ready")
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(1)
+  })
+
+  it("reaches a new session when the worker's session is gone", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0, sessionID: "gone" })] })
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, owner("Owner feedback: rename Anything to Surprise me", T0 + MINUTE)] }))
+    await h.tick()
+    expect(h.world.newSessions).toHaveLength(1)
+    expect(h.world.newSessions[0]!.seed).toContain("rename Anything to Surprise me")
+  })
+
+  it("leaves owner sign-offs and the automation's own comments alone", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0 })] })
+    h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, owner("Owner sign-off (Robin, 18 Dec 2026): approved to merge.", T0 + MINUTE), owner("@coderabbitai review", T0 + MINUTE)] }))
+    await h.tick()
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(0)
+    expect(h.record()!.state).toBe("ready")
+  })
+})
+
+describe("Blocked by notes and gates (ADR 0037)", () => {
+  const body = (...lines: string[]) => `## Blocked by\n\n${lines.join("\n")}\n\n## Deferred requirements\n\nNone.\n`
+  it("explains a free-text gate on the issue once, and starts nothing", async () => {
+    const h = harness({ records: [] })
+    let notices: Record<string, string> = {}
+    h.world.ready = [{ number: 80, title: "Issue 80", labels: ["slice", "status:ready"], state: "OPEN", body: body("- #12", "- External: legal sign-off") }]
+    h.world.items.set(12, "CLOSED")
+    const deps = { ...h.deps(), gateNotices: () => notices, setGateNotices: (n: Record<string, string>) => { notices = n } }
+    await runTick(deps)
+    await runTick(deps)
+    expect(h.world.started).toEqual([])
+    const told = h.world.comments.filter((c) => c.number === 80)
+    expect(told).toHaveLength(1)
+    expect(told[0]!.body).toContain("> External: legal sign-off")
+  })
+
+  it("starts a slice whose Blocked by holds a note and a footer once its references are closed", async () => {
+    const h = harness({ records: [] })
+    h.world.ready = [{ number: 81, title: "Issue 81", labels: ["slice", "status:ready"], state: "OPEN", body: `## Blocked by\n\n- #12 — Trace SQL\n\nDocs approved by Robin on 2026-12-13 (PR #147); read them from that branch until it merges.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_\n` }]
+    h.world.items.set(12, "CLOSED")
+    h.world.items.set(147, "MERGED")
+    await h.tick()
+    expect(h.world.started).toEqual([81])
+  })
+})
+
+describe("pausing workers (ADR 0037)", () => {
+  it("time-stamps PAUSE and RESUME so a late pause cannot outlive the resume", async () => {
+    const { workerPauseText } = await import("../../plugins/oc-worktree/tick")
+    expect(workerPauseText("pause", T0)).toMatch(/^PAUSE \(autopilot off at 2026-12-10T01:00:00.000Z\).*later time.*ignore this pause/)
+    expect(workerPauseText("resume", T0)).toMatch(/^RESUME \(autopilot on at 2026-12-10T01:00:00.000Z\).*earlier time is void/)
+  })
+
+  it("never nudges a quiet worker while the autopilot is paused", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    h.world.now += 4 * HOUR
+    h.world.paused = true
+    await h.tick()
+    expect(h.to("worker-73")).toEqual([])
+  })
+})
+
+describe("review fixes (CodeRabbit, PR 57)", () => {
+  it("sets the owner-feedback boundary on the first tick, before the slice has a PR", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    expect(h.record()!.ownerFeedbackSince).toBe(T0)
+  })
+
+  it("takes owners from ownerLogins (the main checkout), not the slice's config", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0 })] })
+    h.world.prs.set(73, prView({ comments: [{ author: "roborew", createdAt: new Date(T0 + MINUTE).toISOString(), body: "Owner feedback: rename it" }] }))
+    await runTick({ ...h.deps(), ownerLogins: () => ["someone-else"] })
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(0)
+  })
+
+  it("nudges a slice whose old report-only stuck notice is already recorded", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    updateSlice<SliceRecord>(h.canonical, 73, (r) => (r ? { ...r, progress: { ...r.progress!, stuckNoted: r.progress!.sig } } : r))
+    h.world.now += 4 * HOUR
+    await h.tick()
+    expect(h.to("worker-73")).toHaveLength(1)
+  })
+
+  it("keeps status:changes-requested while owner feedback waits, even with CI pending", async () => {
+    const { planPipeline } = await import("../../plugins/oc-worktree/pipeline")
+    const plan = planPipeline(prView({ checks: [{ name: "ci-ok", state: "pending" }] }), CLAUDE, T0, {}, undefined, true)
+    expect(plan.add).toEqual([LABELS.changesRequested])
+  })
+})
+
+describe("review fixes, round 2 (CodeRabbit, PR 57)", () => {
+  it("a conflicting PR with pending owner feedback is sent the merge but keeps status:changes-requested", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0 })] })
+    h.world.prs.set(73, prView({ mergeable: "CONFLICTING", comments: [{ author: "roborew", createdAt: new Date(T0 + MINUTE).toISOString(), body: "Owner feedback: rename it" }] }))
+    await h.tick()
+    expect(h.to("worker-73").some((p) => p.text.includes("conflicts with main"))).toBe(true)
+    expect(h.labelled(LABELS.conflict, "add")).toEqual([])
+    expect(h.world.labels.some((l) => l.target === "pr" && l.add.includes(LABELS.changesRequested))).toBe(true)
   })
 })

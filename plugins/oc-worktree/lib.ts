@@ -241,6 +241,8 @@ export type SliceRecord = {
   monitorSent?: string[]
   /** what the tick last saw, to tell a stuck slice from a moving one */
   progress?: { sig: string; at: number; stuckNoted?: string }
+  /** times the tick told a quiet worker to carry on since its last push (ADR 0037) */
+  stall?: { mark: string; nudges: number; /** the last attempt */ at?: number }
   /** merge-watch claims, so a re-run never repeats a notice */
   terminal?: { kind: "merged" | "closed" | "delivered"; notified?: boolean; claimedAt?: number; commented?: string; freed?: boolean }
   /** what the slice waited for at the last slice tick, for /autopilot status */
@@ -253,11 +255,17 @@ export type SliceRecord = {
   mergedHead?: string
   /** a READY slice's issue was moved from status:ready to status:in-review (ADR 0022) */
   readyLabelFixed?: boolean
+  /**
+   * Owner feedback on the PR counts from this time on (ADR 0036): set by the
+   * first slice tick that sees the record, so comments from before the
+   * feature existed are never replayed.
+   */
+  ownerFeedbackSince?: number
 }
 
 /** One dispatch of follow-up work to a slice's worker. */
 export type FollowUp = {
-  kind: "claude" | "feedback" | "conflict"
+  kind: "claude" | "feedback" | "conflict" | "owner"
   key: string
   sessionID?: string
   claimedAt: number
@@ -360,6 +368,8 @@ export function classifyWorktreeError(error: unknown): { kind: "server-unreachab
 /** Words that make a "Blocked by" entry a gate even after a dash. */
 const GATE_WORDS = /\b(external|sign[- ]?off|approv\w*|after|until|wait\w*|release\w*|deadline|date|days?|weeks?|months?|manual\w*|launch\w*|legal|review(ed)?\s+by|requir\w*|confirm\w*|pending|vendor|third[- ]party)\b/i
 const REF = /(?<![\w/])#(\d+)\b/g
+/** How a gate that is not a list item starts: `External: legal sign-off`, `Gate: …`, `Until …`. */
+const GATE_LABEL = /^[*_]*(?:external|gate|manual|human|owner|until|after|waiting on|wait for)\b/i
 
 /**
  * One "Blocked by" entry: its issue references, and whether it is (or holds)
@@ -403,12 +413,16 @@ export function parseParentEpic(body: string): number | undefined {
   return n > 0 ? n : undefined
 }
 
-export function parseBlockedBySection(body: string): { found: boolean; numbers: number[]; gates: string[] } {
+export function parseBlockedBySection(body: string): { found: boolean; numbers: number[]; gates: string[]; notes?: string[] } {
   const numbers: number[] = []
   const gates: string[] = []
+  const notes: string[] = []
+  const add = (list: number[]) => {
+    for (const n of list) if (Number.isFinite(n) && !numbers.includes(n)) numbers.push(n)
+  }
   const take = (text: string) => {
     const e = parseBlockedByEntry(text)
-    for (const n of e.numbers) if (Number.isFinite(n) && !numbers.includes(n)) numbers.push(n)
+    add(e.numbers)
     if (e.gate) gates.push(text.trim())
   }
   const lines = body.replace(/<!--[\s\S]*?-->/g, "").split("\n")
@@ -437,9 +451,20 @@ export function parseBlockedBySection(body: string): { found: boolean; numbers: 
       continue
     }
     if (!line) continue
-    take(line.replace(/^([-*+]|\d+\.)\s+/, "").replace(/^\[[ xX]\]\s+/, ""))
+    // A rule ends the section: what follows is a footer, never a blocker.
+    if (/^([-*_])(\s*\1){2,}$/.test(line)) break
+    const item = /^([-*+]|\d+[.)])\s+/.test(line)
+    const text = line.replace(/^([-*+]|\d+[.)])\s+/, "").replace(/^\[[ xX]\]\s+/, "")
+    // A list item, a line that starts with a reference, `none` or a gate
+    // label is an entry. Any other line is a note (ADR 0037): its references
+    // still hold the slice, its words do not.
+    if (item || /^[*_]*(?:#\d|none\b|n\/a\b)/i.test(text) || GATE_LABEL.test(text)) take(text)
+    else {
+      add([...text.matchAll(REF)].map((m) => Number(m[1])))
+      notes.push(text)
+    }
   }
-  return { found, numbers, gates }
+  return { found, numbers, gates, ...(notes.length ? { notes } : {}) }
 }
 
 export interface NativeBlocker {

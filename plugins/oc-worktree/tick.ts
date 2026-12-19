@@ -291,7 +291,8 @@ export function decide(input: {
       followUp: { kind: "conflict", key: `conflict ${pr.head ?? ""} ${pr.baseRefOid ?? ""}`.trim() },
       text: conflictText(record, pr),
       seed: conflictText(record, pr),
-      overlays: { add: [LABELS.conflict], remove: [] },
+      // Pending owner feedback keeps its stage label on the PR (ADR 0036).
+      overlays: { add: owner.length ? [] : [LABELS.conflict], remove: [] },
     })
   } else if (pr.mergeable === "MERGEABLE" && has(LABELS.conflict)) {
     decisions.push({ kind: "labels", add: [], remove: [LABELS.conflict] })

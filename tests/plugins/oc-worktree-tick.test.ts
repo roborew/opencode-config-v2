@@ -1392,3 +1392,14 @@ describe("review fixes (CodeRabbit, PR 57)", () => {
     expect(plan.add).toEqual([LABELS.changesRequested])
   })
 })
+
+describe("review fixes, round 2 (CodeRabbit, PR 57)", () => {
+  it("a conflicting PR with pending owner feedback is sent the merge but keeps status:changes-requested", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0 })] })
+    h.world.prs.set(73, prView({ mergeable: "CONFLICTING", comments: [{ author: "roborew", createdAt: new Date(T0 + MINUTE).toISOString(), body: "Owner feedback: rename it" }] }))
+    await h.tick()
+    expect(h.to("worker-73").some((p) => p.text.includes("conflicts with main"))).toBe(true)
+    expect(h.labelled(LABELS.conflict, "add")).toEqual([])
+    expect(h.world.labels.some((l) => l.target === "pr" && l.add.includes(LABELS.changesRequested))).toBe(true)
+  })
+})

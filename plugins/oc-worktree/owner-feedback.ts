@@ -91,6 +91,6 @@ export function ownerFeedbackText(slice: number, pr: number, pending: PRComment[
     "2. Run sandbox_gate, then commit and push. Never merge; never open another PR.",
     "3. Post one PR comment that says, for each comment above, what you changed (with the commits) or why nothing was needed, and end it with this exact line:",
     answerMarker(pending),
-    "If a point is unclear or does not fit this slice, say so in that comment and call slice_block with the question. Until the answer is posted the PR is not READY.",
+    "If a point is unclear or does not fit this slice, do not post the line above: call slice_block with the question instead, so the PR stays held until the owner has answered. Until the answer is posted the PR is not READY.",
   ].join("\n")
 }

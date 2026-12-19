@@ -38,18 +38,20 @@ comments directly covers both, with no new issue and no hourly wait.
    account, so the opening words, not the author, tell them apart.
    `Owner sign-off` (an approval) is not feedback.
 2. The owner logins are `review.owners` in the repo's AGENTS.md front matter;
-   when unset, the `claude-contract` reviewer's `authors`. RoborewDev's repos
-   need no change: their Claude authors are the owner.
+   when unset, the `claude-contract` reviewer's `authors`. They are read from
+   the main checkout, never the slice's worktree, so a PR cannot choose whose
+   comments direct its worker. RoborewDev's repos need no change: their
+   Claude authors are the owner.
 3. On every pass the slice tick sends the unanswered owner feedback to the
    worker (on a new session if the old one is gone), whatever stage the PR is
    at. It is never a review round, and a new or edited comment is a new send.
 4. The worker carries it out in the same PR, pushes, and posts one PR comment
    saying what it changed or why nothing was needed, ending with
-   `<!-- oc-owner-feedback v1 answered=<createdAt>,… -->`. Until that answer
+   `<!-- oc-owner-feedback v1 answered=<createdAt>@<updatedAt>,… -->`, naming the revision of each comment it was sent. Until that answer
    covers every owner comment, the PR is not READY (tick and monitor) and its
    stage label is `status:changes-requested`, so the merge gate does not take
    it. An answer only counts from an owner login or the PR's own login, and an
-   owner comment edited after its answer counts again.
+   owner comment edited after the revision that was answered counts again.
 5. Feedback counts from the first tick that sees a slice
    (`ownerFeedbackSince`), so comments from before this change are not
    replayed.

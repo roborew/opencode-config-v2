@@ -74,3 +74,13 @@ describe("owner feedback: what is still owed", () => {
     expect(text).toMatch(/Never merge/)
   })
 })
+
+describe("owner feedback: review fixes (CodeRabbit, PR 57)", () => {
+  it("an answer to one revision does not cover a later edit, even if posted after it", () => {
+    const edited = { ...C13, updatedAt: at(T0 + 30 * MINUTE) }
+    const late = comment(answerMarker([C13]), T0 + 40 * MINUTE)
+    expect(pendingOwnerFeedback({ comments: [edited, late] }, ["roborew"], T0)).toEqual([edited])
+    const right = comment(answerMarker([edited]), T0 + 41 * MINUTE)
+    expect(pendingOwnerFeedback({ comments: [edited, late, right] }, ["roborew"], T0)).toEqual([])
+  })
+})

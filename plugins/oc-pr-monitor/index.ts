@@ -703,6 +703,11 @@ export default Plugin.define({
       // Waiting only: the shared CodeRabbit queue (ADR 0032) is the one asker.
       watch.reviewedBy = reviewers.reviewed
       const baseReady = isReady(snapshot) && reviewers.waiting.length === 0
+      // Owner feedback the worker has not answered holds READY and keeps its
+      // stage; the slice tick sends it (ADR 0036). Owners come from the main
+      // checkout, never the slice's own AGENTS.md.
+      const ownerWaiting = fresh.ownerFeedbackSince !== undefined && fetched.complete &&
+        pendingOwnerFeedback(snapshot, ownerLogins(parseReviewConfig(readFrontMatter(canonical), reviewDefaults)), fresh.ownerFeedbackSince).length > 0
 
       let claude: ClaudeDecision | undefined
       // The shared memory this poll decides from; updates are conditional on it.
@@ -765,7 +770,7 @@ export default Plugin.define({
           const shared = shareClaude(watch, sharedClaude)
           if (shared) sharedClaude = shared.written
         }
-        setPRLabel(watch, true)
+        setPRLabel(watch, !ownerWaiting)
         resetReady(watch, observed)
         if (wasReady) {
           await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: it is back with Claude (new commits after Claude's sign-off, or claude:rereview).`)
@@ -799,10 +804,6 @@ export default Plugin.define({
         return
       }
 
-      // Owner feedback the worker has not answered holds READY; the slice tick
-      // sends it (ADR 0036). Only from a complete comment read.
-      const ownerWaiting = fresh.ownerFeedbackSince !== undefined && fetched.complete &&
-        pendingOwnerFeedback(snapshot, ownerLogins(config), fresh.ownerFeedbackSince).length > 0
       if (baseReady && !ownerWaiting && (!claude || claude.action === "ready")) {
         if (claude?.action === "ready") {
           watch.claudeClosedAt ??= now

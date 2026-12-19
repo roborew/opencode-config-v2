@@ -42,6 +42,7 @@ import {
 import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionPrune, sessionDirectory, summariseDeletions } from "./cleanup"
 import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
+import { ownerLogins } from "./owner-feedback"
 import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
@@ -1852,6 +1853,8 @@ export default Plugin.define({
         return (await fetchPRView(slug.owner, slug.name, pick.number, canonical)) ?? "error"
       },
       reviewConfig: (record) => parseReviewConfig(readFrontMatter(existsSync(record.directory) ? record.directory : canonical), REVIEW_DEFAULTS),
+      // Never from the slice's worktree: a PR must not choose whose comments direct its worker.
+      ownerLogins: () => ownerLogins(parseReviewConfig(readFrontMatter(canonical), REVIEW_DEFAULTS)),
       gatePassed: (record, head) => {
         const passed = readGatePassed(canonical, String(record.issue))
         return passed ? gatePassedOn(record, passed, head) : false

@@ -45,36 +45,34 @@ export function isOwnerFeedback(comment: PRComment, owners: string[]): boolean {
   return FEEDBACK.test(comment.body)
 }
 
-/** The line that ends the worker's answer, naming each owner comment it answers. */
-export const answerMarker = (comments: Pick<PRComment, "createdAt">[]): string =>
-  `<!-- oc-owner-feedback v1 answered=${comments.map((c) => c.createdAt).join(",")} -->`
+/** One revision of an owner comment: its creation time and its last edit. */
+export const revision = (c: Pick<PRComment, "createdAt" | "updatedAt">): string => `${c.createdAt}@${c.updatedAt ?? c.createdAt}`
+
+/** The line that ends the worker's answer, naming each owner comment revision it answers. */
+export const answerMarker = (comments: Pick<PRComment, "createdAt" | "updatedAt">[]): string =>
+  `<!-- oc-owner-feedback v1 answered=${comments.map(revision).join(",")} -->`
 
 /**
  * The owner comments, written after `since`, that no answer covers yet: no
- * answer marker by an owner or the PR's own login names them, or the newest
- * one that does is older than the comment's last edit.
+ * answer marker by an owner or the PR's own login names their current
+ * revision. An answer to an earlier revision does not cover an edit.
  */
 export function pendingOwnerFeedback(pr: { comments?: PRComment[]; viewer?: string }, owners: string[], since: number): PRComment[] {
   const comments = pr.comments ?? []
   const trusted = lower([...owners, ...(pr.viewer ? [pr.viewer] : [])])
-  const answered = new Map<string, number>()
+  const answered = new Set<string>()
   for (const c of comments) {
     if (!trusted.has(c.author.toLowerCase())) continue
-    for (const m of c.body.matchAll(ANSWERED)) {
-      for (const id of m[1]!.split(",")) {
-        const at = time(c.createdAt)
-        if (at > (answered.get(id) ?? 0)) answered.set(id, at)
-      }
-    }
+    for (const m of c.body.matchAll(ANSWERED)) for (const id of m[1]!.split(",")) answered.add(id)
   }
   return comments
     .filter((c) => time(c.createdAt) > since && isOwnerFeedback(c, owners))
-    .filter((c) => (answered.get(c.createdAt) ?? 0) < Math.max(time(c.createdAt), time(c.updatedAt)))
+    .filter((c) => !answered.has(revision(c)))
 }
 
 /** The dispatch key of one batch of pending owner feedback: a new or edited comment is new work. */
 export function ownerFeedbackKey(pending: PRComment[]): string {
-  const ids = pending.map((c) => `${c.createdAt}@${c.updatedAt ?? ""}`).sort()
+  const ids = pending.map(revision).sort()
   return `owner ${createHash("sha256").update(ids.join(",")).digest("hex").slice(0, 12)}`
 }
 

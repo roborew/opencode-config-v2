@@ -71,6 +71,8 @@ export interface TickDeps {
   sessionAlive(sessionID: string): Promise<boolean>
   /** when the session last changed (a message or a tool call); undefined when unknown */
   sessionUpdated(sessionID: string): Promise<number | undefined>
+  /** owner logins from the main checkout's AGENTS.md, never the slice's own (ADR 0036) */
+  ownerLogins?(): string[]
   /** queue a prompt to a session; throws when it was not accepted */
   prompt(sessionID: string, text: string): Promise<void>
   /** a new worker session on the slice's own worktree, seeded with `seed`; throws on failure */
@@ -261,6 +263,8 @@ export function decide(input: {
   monitorAlive: boolean
   /** the shared CodeRabbit queue (ADR 0032): head times and places in line */
   queue?: QueueView
+  /** whose PR comments are owner feedback; default: from `config` */
+  owners?: string[]
 }): { decisions: Decision[]; claude?: SliceRecord["claude"] } {
   const { record, pr, config, now } = input
   if (pr.state === "MERGED" || pr.state === "CLOSED") return { decisions: [{ kind: "terminal", state: pr.state }] }
@@ -273,7 +277,7 @@ export function decide(input: {
   // The owner's PR comments the worker has not answered (ADR 0036). Only from
   // a complete read: a missing page could hide the answer.
   const owner = pr.complete && record.ownerFeedbackSince !== undefined
-    ? pendingOwnerFeedback(pr, ownerLogins(config), record.ownerFeedbackSince)
+    ? pendingOwnerFeedback(pr, input.owners ?? ownerLogins(config), record.ownerFeedbackSince)
     : []
   const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue, owner.length > 0)
   if (pr.complete && (stage.add.length || stage.remove.length)) decisions.push({ kind: "labels", add: stage.add, remove: stage.remove, prOnly: true })
@@ -347,8 +351,9 @@ export function decide(input: {
     if (gate.reopened) memory = gate.late ? { handoffClearedAt: now } : {}
     if (gate.action === "wait") {
       if (memory.since === undefined || memory.phase !== gate.phase) memory = { ...memory, since: now, phase: gate.phase }
-      // applyOverlays checks the PR and the issue separately.
-      decisions.push({ kind: "labels", add: [LABELS.claudeReview], remove: [LABELS.changesRequested], state: "claude-review" })
+      // applyOverlays checks the PR and the issue separately. Pending owner
+      // feedback keeps the changes label (ADR 0036).
+      if (!owner.length) decisions.push({ kind: "labels", add: [LABELS.claudeReview], remove: [LABELS.changesRequested], state: "claude-review" })
       decisions.push({ kind: "wait", why: gate.phase === "review" ? "the Claude review" : "the Claude verification" })
       return { decisions, claude: memory }
     }
@@ -437,6 +442,13 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       report.lines.push("paused during the pass: stopped before the remaining slices")
       return report
     }
+    // Owner feedback counts from the first tick that sees the slice, PR or
+    // not (ADR 0036). Only this field: the rest stays as read, so the stale
+    // check below still works.
+    if (record.ownerFeedbackSince === undefined) {
+      deps.update(record.issue, (r) => (r && r.ownerFeedbackSince === undefined ? { ...r, ownerFeedbackSince: now } : r))
+      record = { ...record, ownerFeedbackSince: now }
+    }
     const pr = await deps.pr(record)
     views.set(record.issue, pr)
     if (pr === "error") {
@@ -493,15 +505,9 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       const monitorAlive = record.monitorAt !== undefined && now - record.monitorAt < monitorStaleMinutes * 60_000 &&
         Boolean(record.sessionID) && (record.monitorSession === undefined || record.monitorSession === record.sessionID) &&
         await deps.sessionAlive(record.sessionID!)
-      // Owner feedback counts from the first tick that sees the slice (ADR 0036).
-      if (record.ownerFeedbackSince === undefined) {
-        deps.update(record.issue, (r) => (r && r.ownerFeedbackSince === undefined ? { ...r, ownerFeedbackSince: now } : r))
-        // Only this field: the rest stays as read, so the stale check below still works.
-        record = { ...record, ownerFeedbackSince: now }
-      }
       const config = deps.reviewConfig(record)
       if (pr.state === "OPEN" && pr.complete) queue?.observe(pr, config)
-      const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue })
+      const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue, owners: deps.ownerLogins?.() })
       // Decided from the Claude memory read above; if the monitor changed it
       // during the awaits (say, it closed the stage), this decision is stale:
       // drop it and decide again next tick.
@@ -1125,28 +1131,34 @@ async function heartbeat(
   }
   // Waiting on an outside reviewer is not stuck: its own timeout applies.
   if (/Claude|review from/.test(waiting) && !/answer/.test(waiting)) return
-  if (now - progress.at < stuckHours * HOUR || progress.stuckNoted === sig) return
+  if (now - progress.at < stuckHours * HOUR) return
+  // A pause is the owner's: never nudged through (ADR 0037).
+  if (deps.paused()) return
   const hours = Math.floor((now - progress.at) / HOUR)
   // A worker that went quiet is resumed, up to MAX_NUDGES times between
   // pushes; then the slice is BLOCKED with the reason, which goes to the
   // owner's board (ADR 0030). Nobody resumes slices by hand (ADR 0037).
-  // A pause is the owner's: never nudged through (ADR 0037).
-  if (deps.paused()) return
+  // Recovery has its own schedule: a report-only notice from before (an old
+  // stuckNoted) never counts as an attempt, and each attempt is due
+  // stuckHours after the last one, worker progress or not.
   const mark = `${pr?.head ?? ""}|${record.state}`
-  const nudges = record.stall?.mark === mark ? record.stall.nudges : 0
+  const stall = record.stall?.mark === mark ? record.stall : undefined
+  if (stall?.at !== undefined && now - stall.at < stuckHours * HOUR) return
+  const nudges = stall?.nudges ?? 0
   if (nudges >= MAX_NUDGES) {
     const reason = `the worker stopped ${nudges + 1} times without pushing (no progress for ${hours} h, waiting for ${waiting}), even after being told to carry on; read its last message (slice_status) to see why`
     await deps.block(record, reason)
-    deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: sig } } : r))
     report.lines.push(`#${record.issue}: BLOCKED, ${reason}`)
     return
   }
-  const body = `No progress on this slice for ${hours} h. It is waiting for ${waiting}.${record.sessionID ? ` Worker session: ${record.sessionID}.` : ""} The slice tick told the worker to carry on (${nudges + 1} of ${MAX_NUDGES}); if it stops again, the slice is blocked with the reason.`
-  if (!deps.comment("issue", record.issue, body)) return
-  deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: sig }, stall: { mark, nudges: nudges + 1 } } : r))
   const { ok, text: resumed } = await nudgeWorker(deps, record, pr, nudgeText(record, hours, waiting))
-  // Not woken: forget this spell, so the next tick tries again.
-  if (!ok) deps.update(record.issue, (r) => (r?.progress ? { ...r, progress: { ...r.progress, stuckNoted: undefined }, stall: { mark, nudges } } : r))
+  // Not woken: no attempt is recorded, so the next tick tries again.
+  if (!ok) {
+    report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting}); ${resumed}`)
+    return
+  }
+  deps.update(record.issue, (r) => (r ? { ...r, progress: r.progress && { ...r.progress, stuckNoted: sig }, stall: { mark, nudges: nudges + 1, at: now } } : r))
+  deps.comment("issue", record.issue, `No progress on this slice for ${hours} h. It was waiting for ${waiting}.${record.sessionID ? ` Worker session: ${record.sessionID}.` : ""} ${resumed} (${nudges + 1} of ${MAX_NUDGES}; if it stops again, the slice is blocked with the reason.)`)
   await deps.notify(`Slice #${record.issue} looks stuck: no progress for ${hours} h, waiting for ${waiting}. ${resumed}`)
   report.lines.push(`#${record.issue}: stuck for ${hours} h (${waiting}); ${resumed}`)
 }

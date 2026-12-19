@@ -242,7 +242,7 @@ export type SliceRecord = {
   /** what the tick last saw, to tell a stuck slice from a moving one */
   progress?: { sig: string; at: number; stuckNoted?: string }
   /** times the tick told a quiet worker to carry on since its last push (ADR 0037) */
-  stall?: { mark: string; nudges: number }
+  stall?: { mark: string; nudges: number; /** the last attempt */ at?: number }
   /** merge-watch claims, so a re-run never repeats a notice */
   terminal?: { kind: "merged" | "closed" | "delivered"; notified?: boolean; claimedAt?: number; commented?: string; freed?: boolean }
   /** what the slice waited for at the last slice tick, for /autopilot status */
@@ -453,8 +453,8 @@ export function parseBlockedBySection(body: string): { found: boolean; numbers: 
     if (!line) continue
     // A rule ends the section: what follows is a footer, never a blocker.
     if (/^([-*_])(\s*\1){2,}$/.test(line)) break
-    const item = /^([-*+]|\d+\.)\s+/.test(line)
-    const text = line.replace(/^([-*+]|\d+\.)\s+/, "").replace(/^\[[ xX]\]\s+/, "")
+    const item = /^([-*+]|\d+[.)])\s+/.test(line)
+    const text = line.replace(/^([-*+]|\d+[.)])\s+/, "").replace(/^\[[ xX]\]\s+/, "")
     // A list item, a line that starts with a reference, `none` or a gate
     // label is an entry. Any other line is a note (ADR 0037): its references
     // still hold the slice, its words do not.

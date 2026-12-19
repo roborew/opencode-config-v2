@@ -1284,7 +1284,7 @@ describe("owner feedback on the PR (ADR 0036)", () => {
     const sent = h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))
     expect(sent).toHaveLength(1)
     expect(sent[0]!.text).toContain("Surprise me")
-    expect(sent[0]!.text).toContain(`<!-- oc-owner-feedback v1 answered=${c13.createdAt} -->`)
+    expect(sent[0]!.text).toContain(`<!-- oc-owner-feedback v1 answered=${c13.createdAt}@${c13.createdAt} -->`)
     expect(h.record()!.rounds).toBe(2)
     expect(h.record()!.state).not.toBe("ready")
     expect(h.record()!.waiting).toBe("the worker's answer to the owner's feedback")
@@ -1293,7 +1293,7 @@ describe("owner feedback on the PR (ADR 0036)", () => {
 
     // The worker answers without needing a change: READY at last.
     h.world.now += 10 * MINUTE
-    const answer = { author: "roborew", createdAt: new Date(h.world.now).toISOString(), body: `C13: done.\n\n<!-- oc-owner-feedback v1 answered=${c13.createdAt} -->` }
+    const answer = { author: "roborew", createdAt: new Date(h.world.now).toISOString(), body: `C13: done.\n\n<!-- oc-owner-feedback v1 answered=${c13.createdAt}@${c13.createdAt} -->` }
     h.world.prs.set(73, prView({ head: NEXT, comments: [...verified, c13, answer] }))
     await h.tick()
     expect(h.record()!.state).toBe("ready")
@@ -1358,5 +1358,37 @@ describe("pausing workers (ADR 0037)", () => {
     h.world.paused = true
     await h.tick()
     expect(h.to("worker-73")).toEqual([])
+  })
+})
+
+describe("review fixes (CodeRabbit, PR 57)", () => {
+  it("sets the owner-feedback boundary on the first tick, before the slice has a PR", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    expect(h.record()!.ownerFeedbackSince).toBe(T0)
+  })
+
+  it("takes owners from ownerLogins (the main checkout), not the slice's config", async () => {
+    const h = harness({ records: [slice(73, { ownerFeedbackSince: T0 })] })
+    h.world.prs.set(73, prView({ comments: [{ author: "roborew", createdAt: new Date(T0 + MINUTE).toISOString(), body: "Owner feedback: rename it" }] }))
+    await runTick({ ...h.deps(), ownerLogins: () => ["someone-else"] })
+    expect(h.to("worker-73").filter((p) => p.text.includes("the owner left feedback"))).toHaveLength(0)
+  })
+
+  it("nudges a slice whose old report-only stuck notice is already recorded", async () => {
+    const h = harness({ records: [slice(73, { state: "building" })] })
+    h.world.prs.set(73, undefined)
+    await h.tick()
+    updateSlice<SliceRecord>(h.canonical, 73, (r) => (r ? { ...r, progress: { ...r.progress!, stuckNoted: r.progress!.sig } } : r))
+    h.world.now += 4 * HOUR
+    await h.tick()
+    expect(h.to("worker-73")).toHaveLength(1)
+  })
+
+  it("keeps status:changes-requested while owner feedback waits, even with CI pending", async () => {
+    const { planPipeline } = await import("../../plugins/oc-worktree/pipeline")
+    const plan = planPipeline(prView({ checks: [{ name: "ci-ok", state: "pending" }] }), CLAUDE, T0, {}, undefined, true)
+    expect(plan.add).toEqual([LABELS.changesRequested])
   })
 })

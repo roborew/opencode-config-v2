@@ -1,3 +1,4 @@
+import { ownerLogins, pendingOwnerFeedback } from "./owner-feedback"
 import type { ReviewConfig } from "../oc-pr-monitor/config"
 import {
   claudeGate,
@@ -166,6 +167,9 @@ export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memo
     const remove = STAGE_LABELS.filter((l) => l !== label && labels.has(l) && !(l === PIPELINE.needsHuman && hold))
     return { stage, label, add: labels.has(label) ? [] : [label], remove, why: hold ? `${why} (claude:needs-human kept: an owner hold)` : why }
   }
+  // The owner's feedback is with the worker (ADR 0036): its stage holds
+  // whatever else is pending, so nothing reaches the merge gate meanwhile.
+  if (ownerPending) return target("changes", PIPELINE.changesRequested, "opencode is answering the owner's feedback")
   if (pr.mergeable === "CONFLICTING") return target("conflict", PIPELINE.conflict, "conflicts with main")
   if (pr.mergeable !== "MERGEABLE") return { stage: "unknown", add: [], remove: [], why: "GitHub is still computing mergeability" }
   const reviewers = threadGate(pr, config.threads, now, Date.parse(pr.createdAt ?? "") || now, [], queue?.headMovedAt(pr.number, pr.head) ?? 0)
@@ -173,9 +177,6 @@ export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memo
     const text = waitingText(reviewers, queue && { place: (n) => queue.place(n), pr: pr.number, now })
     return target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${text}` : "waiting for CI and review threads")
   }
-  // The owner's feedback is with the worker (ADR 0036): nothing goes to the
-  // merge gate or back to the owner until it is answered.
-  if (ownerPending) return target("changes", PIPELINE.changesRequested, "opencode is answering the owner's feedback")
   if (!config.claude) return target("owner", PIPELINE.needsHuman, "this repo has no Claude stage, so the owner merges")
   if (labels.has("claude:skip")) return target("owner", PIPELINE.needsHuman, "claude:skip: no Claude sign-off, so the owner merges")
   const gate = claudeGate({ snapshot: pr, reviewer: config.claude, pr: pr.number, now, memory })
@@ -420,7 +421,9 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
       continue
     }
     queue?.observe(pr, config)
-    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue)
+    // A slice's unanswered owner feedback holds its stage here too (ADR 0036).
+    const ownerPending = record?.ownerFeedbackSince !== undefined && pendingOwnerFeedback(pr, ownerLogins(config), record.ownerFeedbackSince).length > 0
+    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue, ownerPending)
     // claude:skip keeps a dependency PR with the owner: it is never taken over.
     if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {
       adoptions ??= deps.adoptions()

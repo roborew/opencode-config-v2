@@ -169,3 +169,10 @@ describe("gate-like titles", () => {
     expect(parsed.gates).toEqual([])
   })
 })
+
+describe("parseBlockedBySection: review fixes (CodeRabbit, PR 57)", () => {
+  it("reads 1) list items as entries", () => {
+    expect(parseBlockedBySection(section("1) External: legal sign-off")).gates).toEqual(["External: legal sign-off"])
+    expect(parseBlockedBySection(section("1) #12")).numbers).toEqual([12])
+  })
+})

@@ -43,10 +43,12 @@ import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionP
 import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { ownerLogins } from "./owner-feedback"
+import { needsTriage } from "./triage"
 import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
+import { closeDeliveredSlice } from "./closure"
 import { LABEL_SPECS, TICK_DEFAULTS, parseRunJobs, parseWorkflowRuns, runTick, workerPauseText, type TickDeps, type TickOptions } from "./tick"
 import { publishDocPR, type DocPRInput } from "./doc-pr"
 import { guardMessage, inMainCheckout, mainCheckoutViolation } from "./main-guard"
@@ -130,6 +132,28 @@ export default Plugin.define({
     }
 
     const gh = (repoDir: string, args: string) => sh(`gh ${args}`, repoDir, 60_000)
+
+    /** Every open issue (not PRs) with its author, for triage (ADR 0039). gh pages internally up to the ceiling. */
+    const OPEN_ISSUE_CEILING = 5000
+    const listOpenIssues = (repoDir: string): IssueInfo[] | "error" => {
+      const res = gh(repoDir, `issue list --state open --limit ${OPEN_ISSUE_CEILING} --json number,title,labels,state,body,author`)
+      if (res.code !== 0) return "error"
+      try {
+        const rows = JSON.parse(res.out || "[]") as any[]
+        // A full page may hide issues past the ceiling: report it, never triage a partial list.
+        if (rows.length >= OPEN_ISSUE_CEILING) return "error"
+        return rows.map((raw) => ({
+          number: raw.number,
+          title: raw.title ?? "",
+          labels: (raw.labels ?? []).map((l: any) => String(l.name ?? l)),
+          state: String(raw.state ?? "OPEN"),
+          body: raw.body ?? "",
+          author: raw.author?.login ? String(raw.author.login) : undefined,
+        }))
+      } catch {
+        return "error"
+      }
+    }
 
     // ---- the main checkout stays on an up-to-date main ----
     const isMainCheckout = (dir: string) => inMainCheckout(dir, canonical, worktreeRoot)
@@ -1912,6 +1936,7 @@ export default Plugin.define({
         const done = !readSlice<SliceRecord>(canonical, record.issue)
         return { done, summary: result.content.replace(/^refused: /, "not finished: ") }
       },
+      closeDelivered: (issue, pr) => closeDeliveredSlice((args) => gh(canonical, args), slug, issue, pr),
       block: async (record, reason) => {
         if (!await setSliceState(record, "blocked", false, { blockedReason: reason, blockedRevision: randomUUID(), blockedKind: undefined, blockedAt: Date.now() })) return
         gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`BLOCKED: ${reason}`)}`)
@@ -1926,6 +1951,35 @@ export default Plugin.define({
         if (d.ahead) return { state: "ahead", why: d.why }
         if (d.error) return { state: "error", why: d.why }
         return { state: "open" }
+      },
+      openIssues: () => {
+        // gh pages internally; the limit is a ceiling well above any repo's open issues.
+        return listOpenIssues(canonical)
+      },
+      issueLabels: (issue) => {
+        const res = gh(canonical, `issue view ${issue} --json labels -q '[.labels[].name]'`)
+        if (res.code !== 0) return "error"
+        try {
+          return (JSON.parse(res.out || "[]") as unknown[]).map(String)
+        } catch {
+          return "error"
+        }
+      },
+      attachToEpic: (parent, issue) => {
+        const base = `repos/${slug.owner}/${slug.name}/issues`
+        const p = gh(canonical, `issue view ${parent} --json labels -q '[.labels[].name] | index("epic") != null'`)
+        if (p.code !== 0) return false
+        if (p.out.trim() !== "true") return true // a PRD or other parent: nothing to attach
+        const subs = gh(canonical, `api '${base}/${parent}/sub_issues?per_page=100' -q '[.[].number]'`)
+        if (subs.code !== 0) return false
+        try {
+          if ((JSON.parse(subs.out || "[]") as number[]).includes(issue)) return true
+        } catch {
+          return false
+        }
+        const id = gh(canonical, `api '${base}/${issue}' -q .id`)
+        if (id.code !== 0 || !/^\d+$/.test(id.out.trim())) return false
+        return gh(canonical, `api -X POST '${base}/${parent}/sub_issues' -F sub_issue_id=${id.out.trim()}`).code === 0
       },
       blockedIssues: () => {
         const res = gh(canonical, "issue list --state open --label slice --label status:blocked --limit 200 --json number,title,labels,state,body")
@@ -2267,9 +2321,17 @@ export default Plugin.define({
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
           return outcome
         }
-        if (!/^[1-9]/.test(blocked.out.trim())) {
+        // Issues made outside planning are work too: triage labels them (ADR 0039).
+        const open = /^[1-9]/.test(blocked.out.trim()) ? [] : listOpenIssues(canonical)
+        if (open === "error") {
+          const outcome = "failed: could not list open issues for triage"
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
+          return outcome
+        }
+        const owners = ownerLogins(parseReviewConfig(readFrontMatter(canonical), REVIEW_DEFAULTS))
+        if (!/^[1-9]/.test(blocked.out.trim()) && !open.some((i) => needsTriage(i, owners))) {
           const labels = await pipelineOnly()
-          const outcome = `idle: no slices and nothing ready or blocked${labels ? `; ${labels}` : ""}`
+          const outcome = `idle: no slices, nothing ready or blocked, nothing to triage${labels ? `; ${labels}` : ""}`
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: outcome.slice(0, 2000) } }))
           return outcome
         }

@@ -14,6 +14,7 @@ import {
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import { OVERLAY_LABEL_SPECS, STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
+import { NEEDS_PLANNING, triagePass } from "./triage"
 import { queueSession, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
 import { claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
@@ -46,6 +47,7 @@ export const LABEL_SPECS: Record<string, { color: string; description: string }>
   ...STAGE_LABEL_SPECS,
   ...OVERLAY_LABEL_SPECS,
   [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback." },
+  [NEEDS_PLANNING]: { color: "fbca04", description: "Made outside planning and not buildable yet: plan it, or add what the tick's comment lists (ADR 0039)." },
 }
 
 export type TickOptions = {
@@ -87,6 +89,12 @@ export interface TickDeps {
   notify(text: string): Promise<boolean>
   /** the full teardown for a merged slice; returns its summary */
   finish(record: SliceRecord): Promise<{ done: boolean; summary: string }>
+  /**
+   * ADR 0038: close a merged slice's issue if it is still open (its QA lives on
+   * the Trello QA card, never on the issue), clear its status labels, and close
+   * its epic once no slice under it is open. Idempotent; ok:false is retried.
+   */
+  closeDelivered?(issue: number, pr: number): CloseResult
   block(record: SliceRecord, reason: string): Promise<void>
   /**
    * Delivered without its own PR merging: the issue is closed and nothing on
@@ -96,6 +104,12 @@ export interface TickDeps {
   delivered?(record: SliceRecord): { state: "delivered" } | { state: "ahead"; why: string } | { state: "open" } | { state: "error"; why: string }
   /** open issues labelled status:ready */
   readyIssues(): IssueInfo[] | "error"
+  /** every open issue (not PRs), for the triage pass (ADR 0039) */
+  openIssues?(): IssueInfo[] | "error"
+  /** an issue's current labels, read just before triage labels it */
+  issueLabels?(issue: number): string[] | "error"
+  /** make `issue` a native sub-issue of `parent` when `parent` is an epic (no-op otherwise, or when it already is); false on failure */
+  attachToEpic?(parent: number, issue: number): boolean
   /** open issues labelled slice and status:blocked */
   blockedIssues?(): IssueInfo[] | "error"
   /** GitHub's native blocked-by relationships of an issue */
@@ -151,7 +165,15 @@ export type WorkflowJob = {
 }
 
 /** A merge summary that could not be posted yet; kept outside the slice record, which teardown removes. */
-export type Owed = { issue: number; comment?: string; notice?: string }
+/**
+ * What a slice whose record is gone still owes: its merge summary comment, the
+ * coordinator notice, and (ADR 0038) closing its issue and epic. `close` is the
+ * merged PR's number while the closure is still to do.
+ */
+export type Owed = { issue: number; comment?: string; notice?: string; close?: number }
+
+/** The outcome of closing a delivered slice's issue and, when it is the last one, its epic. */
+export type CloseResult = { ok: true; summary: string } | { ok: false; why: string }
 
 export type TickReport = {
   paused?: boolean
@@ -592,6 +614,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   // Dispatch into free slots. Records may have changed above (teardown), and a
   // manual slice_start may land while this pass runs: count again before each
   // start, and count a slice without a PR read (a new one) as busy.
+  await triagePass(deps, report)
   await unblockPass(deps, report)
 
   const busyNow = () => deps.records().filter((r) => holdsSlot(r, views.get(r.issue) ?? "error", (head) => deps.gatePassed(r, head)))
@@ -1053,6 +1076,7 @@ async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView | undefi
       issue: record.issue,
       comment: kind === "delivered" ? `Delivered elsewhere; cleaned up: ${result.summary}` : `Merged in #${pr!.number}; cleaned up: ${result.summary}`,
       notice: `Slice #${record.issue} is ${kind === "delivered" ? "delivered" : "merged"} and cleaned up: ${result.summary}`,
+      ...(kind === "merged" && deps.closeDelivered ? { close: pr!.number } : {}),
     }
     deps.setOwed([...deps.owed().filter((o) => o.issue !== record.issue), owed])
     await payOwed(deps, report, record.issue)
@@ -1081,8 +1105,16 @@ async function payOwed(deps: TickDeps, report: TickReport, issue?: number) {
     }
     const next = { ...entry }
     if (next.comment && deps.comment("issue", next.issue, next.comment)) next.comment = undefined
+    if (next.close !== undefined && deps.closeDelivered) {
+      // ADR 0038: delivery closes the slice; QA never holds it open.
+      const closed = deps.closeDelivered(next.issue, next.close)
+      if (closed.ok) {
+        report.lines.push(`#${next.issue}: ${closed.summary}`)
+        next.close = undefined
+      } else deps.log(`slice #${next.issue}: issue closure failed, retrying next tick: ${closed.why}`)
+    }
     if (next.notice && await deps.notify(next.notice)) next.notice = undefined
-    if (next.comment || next.notice) left.push(next)
+    if (next.comment || next.notice || next.close !== undefined) left.push(next)
     else report.lines.push(`#${entry.issue}: merge summary delivered`)
   }
   deps.setOwed(left)

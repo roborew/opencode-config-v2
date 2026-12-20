@@ -715,6 +715,36 @@ describe("review fixes (CodeRabbit, PR 25)", () => {
     expect(h.world.comments.filter((c) => c.body.includes("cleaned up"))).toHaveLength(1)
   })
 
+  it("closes a merged slice's issue after teardown and retries a failed closure (ADR 0038)", async () => {
+    const h = harness({ records: [slice(73, { state: "ready" })] })
+    h.world.prs.set(73, prView({ state: "MERGED" }))
+    const closes: { issue: number; pr: number }[] = []
+    let fail = 1
+    const deps = () => ({
+      ...h.deps(),
+      closeDelivered: (issue: number, pr: number) => {
+        closes.push({ issue, pr })
+        if (fail-- > 0) return { ok: false as const, why: "HTTP 502" }
+        return { ok: true as const, summary: `issue #${issue} closed` }
+      },
+    })
+    const first = await runTick(deps())
+    expect(closes).toEqual([{ issue: 73, pr: 77 }])
+    expect(h.world.owed).toEqual([{ issue: 73, close: 77 }])
+    expect(first.lines.some((l) => l.includes("issue #73 closed"))).toBe(false)
+    const second = await runTick(deps())
+    expect(closes).toHaveLength(2)
+    expect(h.world.owed).toEqual([])
+    expect(second.lines).toContain("#73: issue #73 closed")
+  })
+
+  it("owes no closure when no closer is wired (older hosts)", async () => {
+    const h = harness({ records: [slice(73, { state: "ready" })] })
+    h.world.prs.set(73, prView({ state: "MERGED" }))
+    await h.tick()
+    expect(h.world.owed).toEqual([])
+  })
+
   it("reports a freed slot only when the merged slice still held one", async () => {
     const h = harness({ records: [slice(73, { state: "ready" })] })
     h.world.gate.set(73, HEAD)

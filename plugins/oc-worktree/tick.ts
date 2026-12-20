@@ -87,6 +87,12 @@ export interface TickDeps {
   notify(text: string): Promise<boolean>
   /** the full teardown for a merged slice; returns its summary */
   finish(record: SliceRecord): Promise<{ done: boolean; summary: string }>
+  /**
+   * ADR 0038: close a merged slice's issue if it is still open (its QA lives on
+   * the Trello QA card, never on the issue), clear its status labels, and close
+   * its epic once no slice under it is open. Idempotent; ok:false is retried.
+   */
+  closeDelivered?(issue: number, pr: number): CloseResult
   block(record: SliceRecord, reason: string): Promise<void>
   /**
    * Delivered without its own PR merging: the issue is closed and nothing on
@@ -151,7 +157,15 @@ export type WorkflowJob = {
 }
 
 /** A merge summary that could not be posted yet; kept outside the slice record, which teardown removes. */
-export type Owed = { issue: number; comment?: string; notice?: string }
+/**
+ * What a slice whose record is gone still owes: its merge summary comment, the
+ * coordinator notice, and (ADR 0038) closing its issue and epic. `close` is the
+ * merged PR's number while the closure is still to do.
+ */
+export type Owed = { issue: number; comment?: string; notice?: string; close?: number }
+
+/** The outcome of closing a delivered slice's issue and, when it is the last one, its epic. */
+export type CloseResult = { ok: true; summary: string } | { ok: false; why: string }
 
 export type TickReport = {
   paused?: boolean
@@ -1053,6 +1067,7 @@ async function terminal(deps: TickDeps, record: SliceRecord, pr: PRView | undefi
       issue: record.issue,
       comment: kind === "delivered" ? `Delivered elsewhere; cleaned up: ${result.summary}` : `Merged in #${pr!.number}; cleaned up: ${result.summary}`,
       notice: `Slice #${record.issue} is ${kind === "delivered" ? "delivered" : "merged"} and cleaned up: ${result.summary}`,
+      ...(kind === "merged" && deps.closeDelivered ? { close: pr!.number } : {}),
     }
     deps.setOwed([...deps.owed().filter((o) => o.issue !== record.issue), owed])
     await payOwed(deps, report, record.issue)
@@ -1081,8 +1096,16 @@ async function payOwed(deps: TickDeps, report: TickReport, issue?: number) {
     }
     const next = { ...entry }
     if (next.comment && deps.comment("issue", next.issue, next.comment)) next.comment = undefined
+    if (next.close !== undefined && deps.closeDelivered) {
+      // ADR 0038: delivery closes the slice; QA never holds it open.
+      const closed = deps.closeDelivered(next.issue, next.close)
+      if (closed.ok) {
+        report.lines.push(`#${next.issue}: ${closed.summary}`)
+        next.close = undefined
+      } else deps.log(`slice #${next.issue}: issue closure failed, retrying next tick: ${closed.why}`)
+    }
     if (next.notice && await deps.notify(next.notice)) next.notice = undefined
-    if (next.comment || next.notice) left.push(next)
+    if (next.comment || next.notice || next.close !== undefined) left.push(next)
     else report.lines.push(`#${entry.issue}: merge summary delivered`)
   }
   deps.setOwed(left)

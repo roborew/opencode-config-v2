@@ -47,6 +47,7 @@ import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
+import { closeDeliveredSlice } from "./closure"
 import { LABEL_SPECS, TICK_DEFAULTS, parseRunJobs, parseWorkflowRuns, runTick, workerPauseText, type TickDeps, type TickOptions } from "./tick"
 import { publishDocPR, type DocPRInput } from "./doc-pr"
 import { guardMessage, inMainCheckout, mainCheckoutViolation } from "./main-guard"
@@ -1912,6 +1913,7 @@ export default Plugin.define({
         const done = !readSlice<SliceRecord>(canonical, record.issue)
         return { done, summary: result.content.replace(/^refused: /, "not finished: ") }
       },
+      closeDelivered: (issue, pr) => closeDeliveredSlice((args) => gh(canonical, args), slug, issue, pr),
       block: async (record, reason) => {
         if (!await setSliceState(record, "blocked", false, { blockedReason: reason, blockedRevision: randomUUID(), blockedKind: undefined, blockedAt: Date.now() })) return
         gh(canonical, `issue comment ${record.issue} --body ${shellQuote(`BLOCKED: ${reason}`)}`)

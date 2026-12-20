@@ -76,7 +76,7 @@ breakdown approval but still need their complete issue.
 ## Opening the PR
 
 Push the slice branch, then `gh pr create --body-file <filled pr.md>` with the
-branch's changes: `Closes #N`, `Part of #<epic>`, the size line, what changed, contract change and
+branch's changes: `Closes #N` (always: never `Part of #N` for the slice itself; manual QA and evidence go on the Trello QA card, not the issue, ADR 0038), `Part of #<epic>`, the size line, what changed, contract change and
 any regenerated artifacts, red/green evidence, `sandbox_gate` result, review summary,
 flag state, and Deploy notes.
 

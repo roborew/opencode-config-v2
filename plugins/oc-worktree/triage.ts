@@ -1,0 +1,123 @@
+/**
+ * ADR 0039: issues made outside planning are triaged by the tick.
+ *
+ * Follow-up issues are opened by Claude reviews, the merge gate and owner
+ * decisions, not by /plan, so they never got `slice` and a status label and
+ * the tick never saw them (myceliatree #293, blocshed #172, #176, #177 in
+ * Dec 2026). Each pass, an open issue with no planning label is either made
+ * a slice (it names a parent epic or PRD, has acceptance criteria and a
+ * Blocked by section with no gate) or labelled `needs-planning` with one
+ * comment saying what is missing. Either way it is looked at once.
+ */
+import { parseBlockedBySection, type IssueInfo } from "./lib"
+import type { TickDeps, TickReport } from "./tick"
+
+export const NEEDS_PLANNING = "needs-planning"
+
+/** Any of these means the issue is planned, parked or someone else's. */
+const SKIP = new Set(["slice", "epic", "prd", "question", "dependencies", "ops:manual", "needs-decisions", "claude:needs-human", NEEDS_PLANNING])
+
+export function needsTriage(issue: IssueInfo): boolean {
+  if (String(issue.state).toUpperCase() !== "OPEN") return false
+  return !issue.labels.some((l) => SKIP.has(l) || l.startsWith("status:"))
+}
+
+/** The epic or PRD an issue names: "Part of #N", or a "Parent …" heading whose section starts with #N. */
+export function parentOf(body: string): number | undefined {
+  const partOf = body.match(/part of[^#\n]*#(\d+)/i)
+  if (partOf) return Number(partOf[1])
+  const lines = body.split("\n")
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^#{1,6}\s*parent\b/i.test(lines[i].trim())) continue
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j].trim()
+      if (!line) continue
+      if (/^#{1,6}\s/.test(line)) break
+      const m = /^[-*]?\s*#(\d+)\b/.exec(line)
+      return m ? Number(m[1]) : undefined
+    }
+  }
+  return undefined
+}
+
+/** Whether an "Acceptance" heading has at least one list item under it. */
+export function hasAcceptanceCriteria(body: string): boolean {
+  const lines = body.split("\n")
+  let inSection = false
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (/^#{1,6}\s/.test(line)) {
+      if (inSection) return false
+      inSection = /^#{1,6}\s*acceptance\b/i.test(line)
+      continue
+    }
+    if (inSection && /^([-*]|\d+[.)])\s+\S/.test(line)) return true
+  }
+  return false
+}
+
+export type TriageVerdict =
+  | { issue: number; slice: true; ready: boolean; blockers: number[] }
+  | { issue: number; slice: false; missing: string[] }
+
+export function triageIssue(issue: IssueInfo, itemState: (n: number) => string | undefined): TriageVerdict {
+  const missing: string[] = []
+  if (parentOf(issue.body) === undefined) missing.push("a parent epic or PRD (`Part of #N`, or a `## Parent epic` / `## Parent PRD` section naming it)")
+  if (!hasAcceptanceCriteria(issue.body)) missing.push("an `## Acceptance criteria` section with at least one item")
+  const blocked = parseBlockedBySection(issue.body)
+  if (!blocked.found) missing.push("a `## Blocked by` section (`- #N` lines, or `None`)")
+  else if (blocked.gates.length) missing.push(`a Blocked by section the tick can check (it holds the gate "${blocked.gates[0].slice(0, 80)}")`)
+  if (missing.length) return { issue: issue.number, slice: false, missing }
+  const open = blocked.numbers.filter((n) => {
+    const s = itemState(n)
+    return s === undefined || (s !== "CLOSED" && s !== "MERGED")
+  })
+  return { issue: issue.number, slice: true, ready: open.length === 0, blockers: open }
+}
+
+export function sliceText(v: Extract<TriageVerdict, { slice: true }>): string {
+  return v.ready
+    ? "Triaged by the slice tick (ADR 0039): this issue names its parent, has acceptance criteria and nothing blocks it, so it is now a slice (`status:ready`) and will start when a slot is free."
+    : `Triaged by the slice tick (ADR 0039): this issue is buildable, so it is now a slice, blocked until ${v.blockers.map((n) => `#${n}`).join(", ")} ${v.blockers.length === 1 ? "is" : "are"} closed or merged. It starts by itself after that.`
+}
+
+export function planningText(missing: string[]): string {
+  return [
+    "The slice tick can't build this issue yet (ADR 0039): it wasn't made by planning and is missing",
+    "",
+    ...missing.map((m) => `- ${m}`),
+    "",
+    `Plan it (\`/plan\`), or add what's missing and remove the \`${NEEDS_PLANNING}\` label; the tick looks at it again then.`,
+  ].join("\n")
+}
+
+/** Label every untriaged open issue once: a slice, or needs-planning. */
+export async function triagePass(deps: TickDeps, report: TickReport): Promise<void> {
+  if (!deps.openIssues) return
+  const issues = deps.openIssues()
+  if (issues === "error") {
+    report.lines.push("triage skipped: open issues could not be read")
+    return
+  }
+  for (const issue of issues.filter(needsTriage)) {
+    if (deps.paused()) return
+    const v = triageIssue(issue, (n) => deps.itemState(n))
+    if (v.slice) {
+      if (!deps.label("issue", issue.number, ["slice", v.ready ? "status:ready" : "status:blocked"], [])) {
+        report.lines.push(`#${issue.number}: triage labels could not be set; retried next tick`)
+        continue
+      }
+      report.lines.push(`triaged: #${issue.number} is now a slice (${v.ready ? "ready" : `blocked by ${v.blockers.map((n) => `#${n}`).join(", ")}`})`)
+      const body = sliceText(v)
+      if (!deps.comment("issue", issue.number, body)) deps.setOwed([...deps.owed(), { issue: issue.number, comment: body }])
+    } else {
+      if (!deps.label("issue", issue.number, [NEEDS_PLANNING], [])) {
+        report.lines.push(`#${issue.number}: triage labels could not be set; retried next tick`)
+        continue
+      }
+      report.lines.push(`triaged: #${issue.number} needs planning`)
+      const body = planningText(v.missing)
+      if (!deps.comment("issue", issue.number, body)) deps.setOwed([...deps.owed(), { issue: issue.number, comment: body }])
+    }
+  }
+}

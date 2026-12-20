@@ -1929,6 +1929,21 @@ export default Plugin.define({
         if (d.error) return { state: "error", why: d.why }
         return { state: "open" }
       },
+      openIssues: () => {
+        const res = gh(canonical, "issue list --state open --limit 300 --json number,title,labels,state,body")
+        if (res.code !== 0) return "error"
+        try {
+          return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
+            number: raw.number,
+            title: raw.title ?? "",
+            labels: (raw.labels ?? []).map((l: any) => String(l.name ?? l)),
+            state: String(raw.state ?? "OPEN"),
+            body: raw.body ?? "",
+          }))
+        } catch {
+          return "error"
+        }
+      },
       blockedIssues: () => {
         const res = gh(canonical, "issue list --state open --label slice --label status:blocked --limit 200 --json number,title,labels,state,body")
         if (res.code !== 0) return "error"

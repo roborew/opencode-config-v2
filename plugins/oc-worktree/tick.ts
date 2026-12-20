@@ -14,6 +14,7 @@ import {
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import { OVERLAY_LABEL_SPECS, STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
+import { NEEDS_PLANNING, triagePass } from "./triage"
 import { queueSession, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
 import { claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
@@ -46,6 +47,7 @@ export const LABEL_SPECS: Record<string, { color: string; description: string }>
   ...STAGE_LABEL_SPECS,
   ...OVERLAY_LABEL_SPECS,
   [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback." },
+  [NEEDS_PLANNING]: { color: "fbca04", description: "Made outside planning and not buildable yet: plan it, or add what the tick's comment lists (ADR 0039)." },
 }
 
 export type TickOptions = {
@@ -102,6 +104,8 @@ export interface TickDeps {
   delivered?(record: SliceRecord): { state: "delivered" } | { state: "ahead"; why: string } | { state: "open" } | { state: "error"; why: string }
   /** open issues labelled status:ready */
   readyIssues(): IssueInfo[] | "error"
+  /** every open issue (not PRs), for the triage pass (ADR 0039) */
+  openIssues?(): IssueInfo[] | "error"
   /** open issues labelled slice and status:blocked */
   blockedIssues?(): IssueInfo[] | "error"
   /** GitHub's native blocked-by relationships of an issue */
@@ -606,6 +610,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   // Dispatch into free slots. Records may have changed above (teardown), and a
   // manual slice_start may land while this pass runs: count again before each
   // start, and count a slice without a PR read (a new one) as busy.
+  await triagePass(deps, report)
   await unblockPass(deps, report)
 
   const busyNow = () => deps.records().filter((r) => holdsSlot(r, views.get(r.issue) ?? "error", (head) => deps.gatePassed(r, head)))

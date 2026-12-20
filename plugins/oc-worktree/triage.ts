@@ -17,8 +17,15 @@ export const NEEDS_PLANNING = "needs-planning"
 /** Any of these means the issue is planned, parked or someone else's. */
 const SKIP = new Set(["slice", "epic", "prd", "question", "dependencies", "ops:manual", "needs-decisions", "claude:needs-human", NEEDS_PLANNING])
 
-export function needsTriage(issue: IssueInfo): boolean {
+/**
+ * Whether the tick should label this issue. Only issues the owners opened are
+ * triaged: a slice label lets a worker start, so issue text from anyone else
+ * must never earn it. An unknown author, or no owners, triages nothing.
+ */
+export function needsTriage(issue: IssueInfo, owners: string[]): boolean {
   if (String(issue.state).toUpperCase() !== "OPEN") return false
+  const author = issue.author?.toLowerCase()
+  if (!author || !owners.some((o) => o.toLowerCase() === author)) return false
   return !issue.labels.some((l) => SKIP.has(l) || l.startsWith("status:"))
 }
 
@@ -109,8 +116,15 @@ export async function triagePass(deps: TickDeps, report: TickReport): Promise<vo
     report.lines.push("triage skipped: open issues could not be read")
     return
   }
-  for (const issue of issues.filter(needsTriage)) {
+  const owners = deps.ownerLogins?.() ?? []
+  for (const issue of issues.filter((i) => needsTriage(i, owners))) {
     if (deps.paused()) return
+    // Labels may have changed since the list was read (ops:manual added by
+    // hand); re-read them and skip an issue that no longer needs triage.
+    if (deps.issueLabels) {
+      const now = deps.issueLabels(issue.number)
+      if (now === "error" || !needsTriage({ ...issue, labels: now }, owners)) continue
+    }
     const v = triageIssue(issue, (n) => deps.itemState(n), deps.nativeBlockers ? deps.nativeBlockers(issue.number) : [])
     if (v.slice) {
       // Planning makes a slice a native sub-issue of its epic, and epic closure

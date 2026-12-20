@@ -14,7 +14,9 @@ Nothing ever looked at them.
 
 ## Decision
 
-Every tick, before the unblock pass, each open issue with no planning label
+Every tick, before the unblock pass, each open issue that an owner opened
+(the repo's `review.owners`, else its Claude review authors) and that has no
+planning label
 (`slice`, `epic`, `prd`, `question`, `dependencies`, `ops:manual`,
 `needs-decisions`, `claude:needs-human`, `needs-planning`, or any `status:*`)
 is triaged once:
@@ -27,6 +29,12 @@ is triaged once:
   later), and one comment saying so.
 - **Otherwise** it gets `needs-planning` and one comment listing what is
   missing. Removing the label after fixing the issue puts it back in triage.
+
+Issues opened by anyone else are never triaged: a `slice` label lets a worker
+start, so issue text from outside must not earn one. Labels are read again
+just before an issue is labelled, so an `ops:manual` added in the meantime
+wins. A repo with no slices, owed work or ready/blocked issues still ticks
+when it has an issue to triage, so idle repos are not skipped.
 
 ## Consequences
 

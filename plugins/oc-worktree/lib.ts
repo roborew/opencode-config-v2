@@ -22,6 +22,8 @@ export interface IssueInfo {
   labels: string[]
   state: string
   body: string
+  /** The login that opened the issue, where the caller read it. */
+  author?: string
 }
 
 /** A short, filesystem-safe slug from an issue title. */

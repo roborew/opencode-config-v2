@@ -43,6 +43,7 @@ import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionP
 import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
 import { ownerLogins } from "./owner-feedback"
+import { needsTriage } from "./triage"
 import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
@@ -131,6 +132,25 @@ export default Plugin.define({
     }
 
     const gh = (repoDir: string, args: string) => sh(`gh ${args}`, repoDir, 60_000)
+
+    /** Every open issue (not PRs) with its author, for triage (ADR 0039). */
+    const listOpenIssues = (repoDir: string): IssueInfo[] | "error" => {
+      // gh pages internally; the limit is a ceiling well above any repo's open issues.
+      const res = gh(repoDir, "issue list --state open --limit 5000 --json number,title,labels,state,body,author")
+      if (res.code !== 0) return "error"
+      try {
+        return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
+          number: raw.number,
+          title: raw.title ?? "",
+          labels: (raw.labels ?? []).map((l: any) => String(l.name ?? l)),
+          state: String(raw.state ?? "OPEN"),
+          body: raw.body ?? "",
+          author: raw.author?.login ? String(raw.author.login) : undefined,
+        }))
+      } catch {
+        return "error"
+      }
+    }
 
     // ---- the main checkout stays on an up-to-date main ----
     const isMainCheckout = (dir: string) => inMainCheckout(dir, canonical, worktreeRoot)
@@ -1931,16 +1951,13 @@ export default Plugin.define({
       },
       openIssues: () => {
         // gh pages internally; the limit is a ceiling well above any repo's open issues.
-        const res = gh(canonical, "issue list --state open --limit 5000 --json number,title,labels,state,body")
+        return listOpenIssues(canonical)
+      },
+      issueLabels: (issue) => {
+        const res = gh(canonical, `issue view ${issue} --json labels -q '[.labels[].name]'`)
         if (res.code !== 0) return "error"
         try {
-          return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
-            number: raw.number,
-            title: raw.title ?? "",
-            labels: (raw.labels ?? []).map((l: any) => String(l.name ?? l)),
-            state: String(raw.state ?? "OPEN"),
-            body: raw.body ?? "",
-          }))
+          return (JSON.parse(res.out || "[]") as unknown[]).map(String)
         } catch {
           return "error"
         }
@@ -2301,9 +2318,17 @@ export default Plugin.define({
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
           return outcome
         }
-        if (!/^[1-9]/.test(blocked.out.trim())) {
+        // Issues made outside planning are work too: triage labels them (ADR 0039).
+        const open = /^[1-9]/.test(blocked.out.trim()) ? [] : listOpenIssues(canonical)
+        if (open === "error") {
+          const outcome = "failed: could not list open issues for triage"
+          updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome } }))
+          return outcome
+        }
+        const owners = ownerLogins(parseReviewConfig(readFrontMatter(canonical), REVIEW_DEFAULTS))
+        if (!/^[1-9]/.test(blocked.out.trim()) && !open.some((i) => needsTriage(i, owners))) {
           const labels = await pipelineOnly()
-          const outcome = `idle: no slices and nothing ready or blocked${labels ? `; ${labels}` : ""}`
+          const outcome = `idle: no slices, nothing ready or blocked, nothing to triage${labels ? `; ${labels}` : ""}`
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: outcome.slice(0, 2000) } }))
           return outcome
         }

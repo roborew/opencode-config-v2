@@ -22,6 +22,7 @@ import { claimNotice, shareClaudeWrite, isClaimed, settleNotice, issueStatus, ov
 import { readFrontMatter } from "../oc-skills/skills"
 import { PIPELINE, STAGE_LABELS, STAGE_LABEL_SPECS } from "../oc-worktree/pipeline"
 import { STATUS_ONLY } from "../oc-worktree/owner-decision"
+import { ownerLogins, pendingOwnerFeedback } from "../oc-worktree/owner-feedback"
 import { feedbackKey, outageOnly, parseRunJobs, parseWorkflowRuns } from "../oc-worktree/tick"
 import { readSlice, tryTickLock, updateSlice } from "../shared/slice-store"
 
@@ -233,7 +234,9 @@ export default Plugin.define({
       // The Claude stage must see its whole exchange, however long the PR's
       // conversation grows.
       let comments = first.comments ?? []
-      let before = reviewConfig(watch).claude ? first.commentCursor : undefined
+      // Owner feedback (ADR 0036) is read from the whole conversation too.
+      const config = reviewConfig(watch)
+      let before = config.claude || ownerLogins(config).length ? first.commentCursor : undefined
       for (let older = 0; before; older++) {
         const next: PRSnapshot | undefined = older < 50 ? await fetchPage(watch, undefined, COMMENTS_QUERY, before) : undefined
         if (!next) {
@@ -700,6 +703,11 @@ export default Plugin.define({
       // Waiting only: the shared CodeRabbit queue (ADR 0032) is the one asker.
       watch.reviewedBy = reviewers.reviewed
       const baseReady = isReady(snapshot) && reviewers.waiting.length === 0
+      // Owner feedback the worker has not answered holds READY and keeps its
+      // stage; the slice tick sends it (ADR 0036). Owners come from the main
+      // checkout, never the slice's own AGENTS.md.
+      const ownerWaiting = fresh.ownerFeedbackSince !== undefined && fetched.complete &&
+        pendingOwnerFeedback(snapshot, ownerLogins(parseReviewConfig(readFrontMatter(canonical), reviewDefaults)), fresh.ownerFeedbackSince).length > 0
 
       let claude: ClaudeDecision | undefined
       // The shared memory this poll decides from; updates are conditional on it.
@@ -762,7 +770,7 @@ export default Plugin.define({
           const shared = shareClaude(watch, sharedClaude)
           if (shared) sharedClaude = shared.written
         }
-        setPRLabel(watch, true)
+        setPRLabel(watch, !ownerWaiting)
         resetReady(watch, observed)
         if (wasReady) {
           await notifyCoordinator(watch, `PR #${watch.pr} for slice #${watch.slice} is no longer READY: it is back with Claude (new commits after Claude's sign-off, or claude:rereview).`)
@@ -796,7 +804,7 @@ export default Plugin.define({
         return
       }
 
-      if (baseReady && (!claude || claude.action === "ready")) {
+      if (baseReady && !ownerWaiting && (!claude || claude.action === "ready")) {
         if (claude?.action === "ready") {
           watch.claudeClosedAt ??= now
           watch.claudeClosedHead = snapshot.head ?? watch.claudeClosedHead

@@ -42,11 +42,12 @@ import {
 import { type CleanupSession, type ComposeProject, orphanSandboxes, planSessionPrune, sessionDirectory, summariseDeletions } from "./cleanup"
 import { REVIEW_DEFAULTS, parseReviewConfig } from "../oc-pr-monitor/config"
 import { readFrontMatter } from "../oc-skills/skills"
+import { ownerLogins } from "./owner-feedback"
 import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
-import { LABEL_SPECS, TICK_DEFAULTS, parseRunJobs, parseWorkflowRuns, runTick, type TickDeps, type TickOptions } from "./tick"
+import { LABEL_SPECS, TICK_DEFAULTS, parseRunJobs, parseWorkflowRuns, runTick, workerPauseText, type TickDeps, type TickOptions } from "./tick"
 import { publishDocPR, type DocPRInput } from "./doc-pr"
 import { guardMessage, inMainCheckout, mainCheckoutViolation } from "./main-guard"
 import { mainSyncNote, syncMainCheckout } from "./main-sync"
@@ -1852,6 +1853,8 @@ export default Plugin.define({
         return (await fetchPRView(slug.owner, slug.name, pick.number, canonical)) ?? "error"
       },
       reviewConfig: (record) => parseReviewConfig(readFrontMatter(existsSync(record.directory) ? record.directory : canonical), REVIEW_DEFAULTS),
+      // Never from the slice's worktree: a PR must not choose whose comments direct its worker.
+      ownerLogins: () => ownerLogins(parseReviewConfig(readFrontMatter(canonical), REVIEW_DEFAULTS)),
       gatePassed: (record, head) => {
         const passed = readGatePassed(canonical, String(record.issue))
         return passed ? gatePassedOn(record, passed, head) : false
@@ -2002,6 +2005,10 @@ export default Plugin.define({
       owed: () => readAutopilot(canonical).owed ?? [],
       setOwed: (list) => {
         updateAutopilot(canonical, (state) => ({ ...state, owed: list.length ? list : undefined }))
+      },
+      gateNotices: () => readAutopilot(canonical).gateNotices ?? {},
+      setGateNotices: (notices) => {
+        updateAutopilot(canonical, (state) => ({ ...state, gateNotices: Object.keys(notices).length ? notices : undefined }))
       },
       paused: () => {
         try {
@@ -2184,6 +2191,22 @@ export default Plugin.define({
     /** This server process's start time: an autopilot turned on before it is off. */
     const serverStart = () => Date.now() - process.uptime() * 1000
 
+    /** Prompt the live worker of every slice still being built or reviewed; returns how many were told. */
+    const tellWorkers = async (text: string): Promise<number> => {
+      let told = 0
+      for (const record of listSlices<SliceRecord>(canonical)) {
+        if (record.state === "blocked" || record.state === "ready" || record.terminal || !record.sessionID) continue
+        try {
+          if (!(await sessionAlive(record.sessionID))) continue
+          await ctx.session.prompt({ sessionID: record.sessionID as any, text, delivery: "queue" } as any)
+          told++
+        } catch (error: any) {
+          console.error(`[oc-worktree] could not tell the worker of #${record.issue}: ${error?.message ?? error}`)
+        }
+      }
+      return told
+    }
+
     /** One tick for this project: run, report, or turn the autopilot on or off. */
     const runSliceTick = async (requested: "run" | "status" | "pause" | "resume" | "on" | "off" = "run"): Promise<string> => {
       // Every tick first keeps the main checkout on an up-to-date main.
@@ -2204,11 +2227,14 @@ export default Plugin.define({
             ? { ...state, paused: true, pausedAt: Date.now(), resumedAt: undefined, resumedBoot: undefined }
             : { ...state, paused: false, pausedAt: undefined, resumedAt: Date.now(), resumedBoot: serverStart() },
         )
+        // Workers are paused and resumed here, with the time in each message,
+        // so a late PAUSE never outlives the RESUME after it (ADR 0037).
+        const told = await tellWorkers(workerPauseText(action, Date.now()))
         if (action === "pause") {
-          return "autopilot OFF for this project: no new tick starts until /autopilot on, and a pass already running stops before its next slice or start (it finishes the one step it is on). Running workers and their in-session monitors keep going."
+          return `autopilot OFF for this project: no new tick starts until /autopilot on, and a pass already running stops before its next slice or start (it finishes the one step it is on). ${told} worker(s) told to pause after the step they are on; /autopilot on resumes them.`
         }
         const coordinator = readAutopilot(canonical).coordinatorSessionID
-        return `autopilot ON for this project until you turn it off or the server restarts: every tick tears down merged slices, routes review, conflicts and CI to workers, announces READY and starts status:ready issues. Reports go to ${coordinator ? `this session (${coordinator})` : "no session: none is recorded, so nothing will be started"}.`
+        return `autopilot ON for this project until you turn it off or the server restarts: every tick tears down merged slices, routes review, conflicts and CI to workers, announces READY and starts status:ready issues. ${told} worker(s) told to carry on. Reports go to ${coordinator ? `this session (${coordinator})` : "no session: none is recorded, so nothing will be started"}.`
       }
       if (action === "status") return autopilotStatus()
       let state: ReturnType<typeof readAutopilot>

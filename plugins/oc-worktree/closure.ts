@@ -7,15 +7,16 @@
  *
  * Pure apart from `run`, which runs one `gh` command in the canonical checkout.
  */
+import { parseParentEpic } from "./lib"
 import type { CloseResult } from "./tick"
 
 export type GhRun = (args: string) => { code: number; out: string }
 
 const quote = (value: string) => "'" + value.replace(/'/g, `'"'"'`) + "'"
 
-/** The epic a slice names in its body ("Part of #E"), as slice_start reads it. */
+/** The epic a slice names: its "## Parent epic" section or a "Part of #E" line, else "Part of … #E" as slice_start reads it. */
 export function epicOf(body: string): number | undefined {
-  return Number(body.match(/part of[^#\n]*#(\d+)/i)?.[1] ?? 0) || undefined
+  return parseParentEpic(body) ?? (Number(body.match(/part of[^#\n]*#(\d+)/i)?.[1] ?? 0) || undefined)
 }
 
 export function closedSliceComment(pr: number): string {
@@ -43,6 +44,9 @@ export function closeDeliveredSlice(run: GhRun, slug: { owner: string; name: str
   const slice = view(run, issue)
   if (!slice) return { ok: false, why: `could not read issue #${issue}` }
   const done: string[] = []
+  // Steps after the slice closes that failed: reported as ok:false so the tick
+  // retries; a retry finds the issue closed and redoes only the rest.
+  const pending: string[] = []
   if (slice.state === "OPEN") {
     const res = run(`issue close ${issue} --reason completed --comment ${quote(closedSliceComment(pr))}`)
     if (res.code !== 0) return { ok: false, why: `could not close issue #${issue}: ${res.out.trim().slice(0, 200)}` }
@@ -50,11 +54,12 @@ export function closeDeliveredSlice(run: GhRun, slug: { owner: string; name: str
   } else done.push(`issue #${issue} already closed`)
   // A closed issue keeps no stage label (status:in-review, status:cleanup-pending, ...).
   const stale = slice.labels.filter((l) => l.startsWith("status:"))
-  if (stale.length) run(`issue edit ${issue} ${stale.map((l) => `--remove-label ${quote(l)}`).join(" ")}`)
+  if (stale.length && run(`issue edit ${issue} ${stale.map((l) => `--remove-label ${quote(l)}`).join(" ")}`).code !== 0) pending.push(`could not remove status labels from #${issue}`)
 
   const epic = epicOf(slice.body)
   if (epic) {
     const parent = view(run, epic)
+    if (!parent) pending.push(`could not read epic #${epic}`)
     if (parent && parent.state === "OPEN" && parent.labels.includes("epic")) {
       const subs = run(`api ${quote(`repos/${slug.owner}/${slug.name}/issues/${epic}/sub_issues?per_page=100`)}`)
       let open: number | undefined
@@ -65,9 +70,11 @@ export function closeDeliveredSlice(run: GhRun, slug: { owner: string; name: str
       }
       if (open === 0) {
         const res = run(`issue close ${epic} --reason completed --comment ${quote(closedEpicComment(issue))}`)
-        done.push(res.code === 0 ? `epic #${epic} closed` : `epic #${epic} left open (close failed)`)
+        if (res.code === 0) done.push(`epic #${epic} closed`)
+        else pending.push(`could not close epic #${epic}`)
       } else if (open === undefined) done.push(`epic #${epic} left open (sub-issues unreadable)`)
     }
   }
+  if (pending.length) return { ok: false, why: `${done.join("; ")}; ${pending.join("; ")}` }
   return { ok: true, summary: done.join("; ") }
 }

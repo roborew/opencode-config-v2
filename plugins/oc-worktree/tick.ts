@@ -106,6 +106,8 @@ export interface TickDeps {
   readyIssues(): IssueInfo[] | "error"
   /** every open issue (not PRs), for the triage pass (ADR 0039) */
   openIssues?(): IssueInfo[] | "error"
+  /** make `issue` a native sub-issue of `parent` when `parent` is an epic (no-op otherwise, or when it already is); false on failure */
+  attachToEpic?(parent: number, issue: number): boolean
   /** open issues labelled slice and status:blocked */
   blockedIssues?(): IssueInfo[] | "error"
   /** GitHub's native blocked-by relationships of an issue */

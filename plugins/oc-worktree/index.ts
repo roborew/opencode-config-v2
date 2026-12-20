@@ -1930,7 +1930,8 @@ export default Plugin.define({
         return { state: "open" }
       },
       openIssues: () => {
-        const res = gh(canonical, "issue list --state open --limit 300 --json number,title,labels,state,body")
+        // gh pages internally; the limit is a ceiling well above any repo's open issues.
+        const res = gh(canonical, "issue list --state open --limit 5000 --json number,title,labels,state,body")
         if (res.code !== 0) return "error"
         try {
           return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
@@ -1943,6 +1944,22 @@ export default Plugin.define({
         } catch {
           return "error"
         }
+      },
+      attachToEpic: (parent, issue) => {
+        const base = `repos/${slug.owner}/${slug.name}/issues`
+        const p = gh(canonical, `issue view ${parent} --json labels -q '[.labels[].name] | index("epic") != null'`)
+        if (p.code !== 0) return false
+        if (p.out.trim() !== "true") return true // a PRD or other parent: nothing to attach
+        const subs = gh(canonical, `api '${base}/${parent}/sub_issues?per_page=100' -q '[.[].number]'`)
+        if (subs.code !== 0) return false
+        try {
+          if ((JSON.parse(subs.out || "[]") as number[]).includes(issue)) return true
+        } catch {
+          return false
+        }
+        const id = gh(canonical, `api '${base}/${issue}' -q .id`)
+        if (id.code !== 0 || !/^\d+$/.test(id.out.trim())) return false
+        return gh(canonical, `api -X POST '${base}/${parent}/sub_issues' -F sub_issue_id=${id.out.trim()}`).code === 0
       },
       blockedIssues: () => {
         const res = gh(canonical, "issue list --state open --label slice --label status:blocked --limit 200 --json number,title,labels,state,body")

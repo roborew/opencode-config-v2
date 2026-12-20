@@ -22,17 +22,26 @@ describe("triage (ADR 0039)", () => {
     expect(parentOf("Part of #198\n")).toBe(198)
     expect(parentOf("## Parent PRD\n#58\n")).toBe(58)
     expect(parentOf(IDEA)).toBeUndefined()
+    expect(parentOf("This is not part of #123.\n")).toBeUndefined()
   })
 
   it("needs at least one acceptance item", () => {
     expect(hasAcceptanceCriteria(FOLLOW_UP)).toBe(true)
     expect(hasAcceptanceCriteria("## Acceptance criteria\n\nTBD\n\n## Blocked by\n- #1")).toBe(false)
     expect(hasAcceptanceCriteria("## Acceptance\n1. works")).toBe(true)
+    expect(hasAcceptanceCriteria("## Acceptance criteria\n+ works")).toBe(true)
+    expect(hasAcceptanceCriteria("## Acceptance criteria\n<!--\n- [ ] template item\n-->\n")).toBe(false)
   })
 
   it("makes a buildable follow-up a ready slice once its blocker merged, blocked while it is open", () => {
     expect(triageIssue(issue(293, FOLLOW_UP), () => "MERGED")).toEqual({ issue: 293, slice: true, ready: true, blockers: [] })
     expect(triageIssue(issue(293, FOLLOW_UP), () => "OPEN")).toEqual({ issue: 293, slice: true, ready: false, blockers: [283] })
+  })
+
+  it("counts GitHub's native blockers like dispatch does", () => {
+    const open = [{ number: 9, sameRepo: true, closed: false }]
+    expect(triageIssue(issue(293, FOLLOW_UP), () => "MERGED", open)).toEqual({ issue: 293, slice: true, ready: false, blockers: [9] })
+    expect(triageIssue(issue(293, FOLLOW_UP), () => "MERGED", "error")).toEqual({ issue: 293, slice: true, ready: false, blockers: [] })
   })
 
   it("sends an idea with no parent to planning", () => {
@@ -58,5 +67,23 @@ describe("triage (ADR 0039)", () => {
     expect(labels).toEqual([{ number: 293, add: ["slice", "status:ready"] }, { number: 168, add: [NEEDS_PLANNING] }])
     expect(comments.map((c) => c.number)).toEqual([293, 168])
     expect(report.lines).toContain("triaged: #293 is now a slice (ready)")
+  })
+
+  it("leaves an issue untouched for the next tick when it can't be attached to its epic", async () => {
+    const labels: number[] = []
+    const deps = {
+      openIssues: () => [issue(293, FOLLOW_UP)],
+      itemState: () => "MERGED",
+      paused: () => false,
+      attachToEpic: () => false,
+      label: (_t: string, number: number) => (labels.push(number), true),
+      comment: () => true,
+      owed: () => [],
+      setOwed: () => {},
+    } as unknown as TickDeps
+    const report: TickReport = { lines: [], started: [], freed: [] }
+    await triagePass(deps, report)
+    expect(labels).toEqual([])
+    expect(report.lines).toContain("#293: could not attach to parent #221; triage retried next tick")
   })
 })

@@ -9,7 +9,7 @@
  * Blocked by section with no gate) or labelled `needs-planning` with one
  * comment saying what is missing. Either way it is looked at once.
  */
-import { parseBlockedBySection, type IssueInfo } from "./lib"
+import { parseBlockedBySection, parseParentEpic, type IssueInfo, type NativeBlocker } from "./lib"
 import type { TickDeps, TickReport } from "./tick"
 
 export const NEEDS_PLANNING = "needs-planning"
@@ -24,8 +24,9 @@ export function needsTriage(issue: IssueInfo): boolean {
 
 /** The epic or PRD an issue names: "Part of #N", or a "Parent …" heading whose section starts with #N. */
 export function parentOf(body: string): number | undefined {
-  const partOf = body.match(/part of[^#\n]*#(\d+)/i)
-  if (partOf) return Number(partOf[1])
+  // Only a "Part of #N" line or a "Parent …" section, never prose that mentions an issue.
+  const epic = parseParentEpic(body)
+  if (epic) return epic
   const lines = body.split("\n")
   for (let i = 0; i < lines.length; i++) {
     if (!/^#{1,6}\s*parent\b/i.test(lines[i].trim())) continue
@@ -42,7 +43,8 @@ export function parentOf(body: string): number | undefined {
 
 /** Whether an "Acceptance" heading has at least one list item under it. */
 export function hasAcceptanceCriteria(body: string): boolean {
-  const lines = body.split("\n")
+  // A hidden template item is not a criterion.
+  const lines = body.replace(/<!--[\s\S]*?-->/g, "").split("\n")
   let inSection = false
   for (const raw of lines) {
     const line = raw.trim()
@@ -51,7 +53,7 @@ export function hasAcceptanceCriteria(body: string): boolean {
       inSection = /^#{1,6}\s*acceptance\b/i.test(line)
       continue
     }
-    if (inSection && /^([-*]|\d+[.)])\s+\S/.test(line)) return true
+    if (inSection && /^([-*+]|\d+[.)])\s+\S/.test(line)) return true
   }
   return false
 }
@@ -60,7 +62,7 @@ export type TriageVerdict =
   | { issue: number; slice: true; ready: boolean; blockers: number[] }
   | { issue: number; slice: false; missing: string[] }
 
-export function triageIssue(issue: IssueInfo, itemState: (n: number) => string | undefined): TriageVerdict {
+export function triageIssue(issue: IssueInfo, itemState: (n: number) => string | undefined, native: NativeBlocker[] | "error" = []): TriageVerdict {
   const missing: string[] = []
   if (parentOf(issue.body) === undefined) missing.push("a parent epic or PRD (`Part of #N`, or a `## Parent epic` / `## Parent PRD` section naming it)")
   if (!hasAcceptanceCriteria(issue.body)) missing.push("an `## Acceptance criteria` section with at least one item")
@@ -72,13 +74,21 @@ export function triageIssue(issue: IssueInfo, itemState: (n: number) => string |
     const s = itemState(n)
     return s === undefined || (s !== "CLOSED" && s !== "MERGED")
   })
+  // The same sources as dispatch: GitHub's native blocked-by too. Unreadable
+  // means not ready; the unblock pass releases it once they can be read.
+  if (native === "error") return { issue: issue.number, slice: true, ready: false, blockers: open }
+  for (const b of native) {
+    if (b.sameRepo ? !b.closed && !open.includes(b.number) : !b.closed) open.push(b.number)
+  }
   return { issue: issue.number, slice: true, ready: open.length === 0, blockers: open }
 }
 
 export function sliceText(v: Extract<TriageVerdict, { slice: true }>): string {
   return v.ready
     ? "Triaged by the slice tick (ADR 0039): this issue names its parent, has acceptance criteria and nothing blocks it, so it is now a slice (`status:ready`) and will start when a slot is free."
-    : `Triaged by the slice tick (ADR 0039): this issue is buildable, so it is now a slice, blocked until ${v.blockers.map((n) => `#${n}`).join(", ")} ${v.blockers.length === 1 ? "is" : "are"} closed or merged. It starts by itself after that.`
+    : v.blockers.length
+      ? `Triaged by the slice tick (ADR 0039): this issue is buildable, so it is now a slice, blocked until ${v.blockers.map((n) => `#${n}`).join(", ")} ${v.blockers.length === 1 ? "is" : "are"} closed or merged. It starts by itself after that.`
+      : "Triaged by the slice tick (ADR 0039): this issue is buildable, so it is now a slice. Its GitHub blocked-by links could not be read, so it waits as blocked until they can."
 }
 
 export function planningText(missing: string[]): string {
@@ -101,8 +111,15 @@ export async function triagePass(deps: TickDeps, report: TickReport): Promise<vo
   }
   for (const issue of issues.filter(needsTriage)) {
     if (deps.paused()) return
-    const v = triageIssue(issue, (n) => deps.itemState(n))
+    const v = triageIssue(issue, (n) => deps.itemState(n), deps.nativeBlockers ? deps.nativeBlockers(issue.number) : [])
     if (v.slice) {
+      // Planning makes a slice a native sub-issue of its epic, and epic closure
+      // counts only those, so attach it first; a failure is retried next tick.
+      const parent = parentOf(issue.body)
+      if (parent !== undefined && deps.attachToEpic && !deps.attachToEpic(parent, issue.number)) {
+        report.lines.push(`#${issue.number}: could not attach to parent #${parent}; triage retried next tick`)
+        continue
+      }
       if (!deps.label("issue", issue.number, ["slice", v.ready ? "status:ready" : "status:blocked"], [])) {
         report.lines.push(`#${issue.number}: triage labels could not be set; retried next tick`)
         continue

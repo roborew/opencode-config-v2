@@ -3,7 +3,7 @@ import { closeDeliveredSlice, epicOf, type GhRun } from "../../plugins/oc-worktr
 
 type Issue = { state: string; labels: string[]; body: string }
 
-function fakeGh(issues: Record<number, Issue>, subs: Record<number, { number: number; state: string }[] | "error"> = {}, failClose = new Set<number>()) {
+function fakeGh(issues: Record<number, Issue>, subs: Record<number, { number: number; state: string }[] | "error"> = {}, failClose = new Set<number>(), failEdit = false) {
   const calls: string[] = []
   const run: GhRun = (args) => {
     calls.push(args)
@@ -18,6 +18,7 @@ function fakeGh(issues: Record<number, Issue>, subs: Record<number, { number: nu
       issues[Number(m[1])].state = "CLOSED"
       return { code: 0, out: "" }
     }
+    if (failEdit && args.startsWith("issue edit")) return { code: 1, out: "HTTP 502" }
     m = args.match(/issues\/(\d+)\/sub_issues/)
     if (m) {
       const s = subs[Number(m[1])]
@@ -31,8 +32,9 @@ function fakeGh(issues: Record<number, Issue>, subs: Record<number, { number: nu
 const SLUG = { owner: "RoborewDev", name: "fatebox" }
 
 describe("closeDeliveredSlice (ADR 0038)", () => {
-  it("reads the epic the way slice_start does", () => {
+  it("reads the epic the way slice_start does, and from the template's Parent epic heading", () => {
     expect(epicOf("Part of #198\n\n## What to build")).toBe(198)
+    expect(epicOf("## Parent epic\n\n#57\n\n## What to build")).toBe(57)
     expect(epicOf("no parent")).toBeUndefined()
   })
 
@@ -71,5 +73,14 @@ describe("closeDeliveredSlice (ADR 0038)", () => {
     const gh = fakeGh({ 5: { state: "OPEN", labels: ["slice"], body: "" } }, {}, new Set([5]))
     const result = closeDeliveredSlice(gh.run, SLUG, 5, 6)
     expect(result.ok).toBe(false)
+  })
+
+  it("reports ok:false when a step after closing fails, so the tick retries it", () => {
+    const labels = fakeGh({ 5: { state: "OPEN", labels: ["slice", "status:in-review"], body: "" } }, {}, new Set(), true)
+    expect(closeDeliveredSlice(labels.run, SLUG, 5, 6).ok).toBe(false)
+    const epicRead = fakeGh({ 5: { state: "CLOSED", labels: ["slice"], body: "Part of #4" } })
+    expect(closeDeliveredSlice(epicRead.run, SLUG, 5, 6)).toEqual({ ok: false, why: "issue #5 already closed; could not read epic #4" })
+    const epicClose = fakeGh({ 5: { state: "CLOSED", labels: ["slice"], body: "Part of #4" }, 4: { state: "OPEN", labels: ["epic"], body: "" } }, { 4: [] }, new Set([4]))
+    expect(closeDeliveredSlice(epicClose.run, SLUG, 5, 6)).toEqual({ ok: false, why: "issue #5 already closed; could not close epic #4" })
   })
 })

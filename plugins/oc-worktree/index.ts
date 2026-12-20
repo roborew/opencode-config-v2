@@ -133,13 +133,16 @@ export default Plugin.define({
 
     const gh = (repoDir: string, args: string) => sh(`gh ${args}`, repoDir, 60_000)
 
-    /** Every open issue (not PRs) with its author, for triage (ADR 0039). */
+    /** Every open issue (not PRs) with its author, for triage (ADR 0039). gh pages internally up to the ceiling. */
+    const OPEN_ISSUE_CEILING = 5000
     const listOpenIssues = (repoDir: string): IssueInfo[] | "error" => {
-      // gh pages internally; the limit is a ceiling well above any repo's open issues.
-      const res = gh(repoDir, "issue list --state open --limit 5000 --json number,title,labels,state,body,author")
+      const res = gh(repoDir, `issue list --state open --limit ${OPEN_ISSUE_CEILING} --json number,title,labels,state,body,author`)
       if (res.code !== 0) return "error"
       try {
-        return (JSON.parse(res.out || "[]") as any[]).map((raw) => ({
+        const rows = JSON.parse(res.out || "[]") as any[]
+        // A full page may hide issues past the ceiling: report it, never triage a partial list.
+        if (rows.length >= OPEN_ISSUE_CEILING) return "error"
+        return rows.map((raw) => ({
           number: raw.number,
           title: raw.title ?? "",
           labels: (raw.labels ?? []).map((l: any) => String(l.name ?? l)),

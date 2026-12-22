@@ -176,6 +176,10 @@ describe("a PR merges only once the tickets blocking its ticket are closed", () 
     expect(await pass({ headRefName: "fix/x", body: "Closes #156" })).toEqual({ asked: [[156, 171]], labels: ["status:in-review"] })
     expect(await pass({ headRefName: "slice/156-thing" }, [{ issue: 156, branch: "slice/156-thing" }])).toEqual({ asked: [[156, 171]], labels: ["status:in-review"] })
   })
+  it("reads no ticket from a dependency bot's quoted release notes", async () => {
+    const bot = await pass({ headRefName: "dependabot/npm_and_yarn/vite-7.1.2", author: "app/dependabot", bot: true, body: "Release notes: fixes #156" })
+    expect(bot).toEqual({ asked: [], labels: ["status:merge-gate"] })
+  })
   it("lets a PR with no ticket through", async () => {
     expect(await pass({ headRefName: "fix/x" })).toEqual({ asked: [], labels: ["status:merge-gate"] })
   })

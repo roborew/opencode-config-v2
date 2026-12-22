@@ -441,7 +441,9 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
     queue?.observe(pr, config)
     // A slice's unanswered owner feedback holds its stage here too (ADR 0036).
     const ownerPending = record?.ownerFeedbackSince !== undefined && pendingOwnerFeedback(pr, ownerLogins(config), record.ownerFeedbackSince).length > 0
-    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue, ownerPending, deps.waitsFor && (() => waitsForAll(record ? [record.issue] : prTickets(listed), (n) => deps.waitsFor!(n, listed.number))))
+    // A dependency bot quotes release notes, whose "fixes #N" is another repo's.
+    const tickets = record ? [record.issue] : depBot ? [] : prTickets(listed)
+    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue, ownerPending, deps.waitsFor && (() => waitsForAll(tickets, (n) => deps.waitsFor!(n, listed.number))))
     // claude:skip keeps a dependency PR with the owner: it is never taken over.
     if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {
       adoptions ??= deps.adoptions()

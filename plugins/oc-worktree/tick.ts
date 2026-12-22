@@ -412,7 +412,8 @@ export function decide(input: {
     decisions.push({ kind: "wait", why: "the worker's answer to the owner's feedback" })
     return { decisions, claude: memory }
   }
-  const remove = [LABELS.claudeReview, LABELS.changesRequested].filter(has)
+  // An unknown stage (the blocking tickets could not be read) keeps its labels.
+  const remove = stage.stage === "unknown" ? [] : [LABELS.claudeReview, LABELS.changesRequested].filter(has)
   if (remove.length) decisions.push({ kind: "labels", add: [], remove })
   decisions.push({ kind: "ready", notes })
   return { decisions, claude: memory }
@@ -1096,6 +1097,9 @@ function closeLeftOpen(deps: TickDeps, report: TickReport) {
     if (deps.paused()) return
     const closed = deps.closeDelivered(issue, pr)
     report.lines.push(`#${issue}: ${closed.ok ? closed.summary : `${closed.why}; retried next tick`}`)
+    // The issue may be closed already with its labels or epic still to do, and
+    // then `leftOpen` no longer lists it.
+    if (!closed.ok) deps.setOwed([...deps.owed().filter((o) => o.issue !== issue), { ...deps.owed().find((o) => o.issue === issue), issue, close: pr }])
   }
 }
 

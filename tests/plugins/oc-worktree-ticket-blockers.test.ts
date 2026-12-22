@@ -5,27 +5,31 @@ import { afterEach, describe, expect, it } from "vitest"
 import { parseReviewConfig, REVIEW_DEFAULTS } from "../../plugins/oc-pr-monitor/config"
 import { closingRefs, openBlockers, planSliceCreate, prBlockers, prTickets, readBlocker, type IssueInfo, type NativeBlocker, type RepoItem, type SliceRecord } from "../../plugins/oc-worktree/lib"
 import { pipelinePass, planPipeline, type OpenPR, type PipelineDeps } from "../../plugins/oc-worktree/pipeline"
-import { runTick, TICK_DEFAULTS, type TickDeps } from "../../plugins/oc-worktree/tick"
+import { decide, runTick, TICK_DEFAULTS, type TickDeps } from "../../plugins/oc-worktree/tick"
 import { listSlices, updateSlice } from "../../plugins/shared/slice-store"
 import type { PRView } from "../../plugins/shared/pr-fetch"
 
 // ADR 0040: dependencies are between tickets, never between PRs.
 
 const ticket = (open: boolean): RepoItem => ({ kind: "issue", open })
-const pull = (over: Partial<Extract<RepoItem, { kind: "pr" }>> = {}): RepoItem => ({ kind: "pr", open: false, merged: true, headRefName: "slice/267-notes", body: "", ...over })
+const pull = (over: Partial<Extract<RepoItem, { kind: "pr" }>> = {}): RepoItem => ({ kind: "pr", open: false, merged: true, headRefName: "slice/267-notes", baseRefName: "main", author: "roborew", body: "", ...over })
 const reader = (items: Record<number, RepoItem>) => (n: number) => items[n]
 const blockedBy = (...lines: string[]) => `## What to build\n\nx\n\n## Blocked by\n\n${lines.join("\n")}\n`
 
 describe("the ticket behind a PR", () => {
   it("is its slice branch's, else the ones its body closes", () => {
-    expect(prTickets({ headRefName: "slice/267-notes", body: "Closes #5" })).toEqual([267])
-    expect(prTickets({ headRefName: "fix/x", body: "Closes #5, fixes #6. Part of #7" })).toEqual([5, 6])
-    expect(prTickets({ headRefName: "fix/x", body: "Part of #7" })).toEqual([])
+    expect(prTickets({ headRefName: "slice/267-notes", author: "roborew", body: "Closes #5" })).toEqual([267])
+    expect(prTickets({ headRefName: "fix/x", author: "roborew", body: "Closes #5, fixes #6. Part of #7" })).toEqual([5, 6])
+    expect(prTickets({ headRefName: "fix/x", author: "roborew", body: "Part of #7" })).toEqual([])
     expect(closingRefs("Closes #5\ncloses: #5")).toEqual([5])
   })
 })
 
 describe("readBlocker", () => {
+  it("takes no ticket from a dependency bot's quoted release notes", () => {
+    const bot = pull({ open: true, merged: false, headRefName: "dependabot/npm/vite", author: "dependabot[bot]", body: "fixes #5" })
+    expect(readBlocker(283, reader({ 283: bot, 5: ticket(false) }))).toEqual({ state: "OPEN", tickets: [] })
+  })
   it("reads a ticket's own state", () => {
     expect(readBlocker(1, reader({ 1: ticket(true) }))).toEqual({ state: "OPEN" })
     expect(readBlocker(1, reader({ 1: ticket(false) }))).toEqual({ state: "CLOSED" })
@@ -72,13 +76,16 @@ describe("openBlockers: what holds a PR that could merge", () => {
     expect(open({ body: blockedBy("- #1", "- #2"), native: [native(2, false), native(3, false)] })).toEqual(["#2", "#3"])
     expect(open({ native: [native(8, false, false), native(9, true, false)] })).toEqual(["another repo's #8"])
   })
-  it("counts a blocker it can't read as open", () => {
-    expect(open({ body: blockedBy("- #99") })).toEqual(["#99"])
-  })
   it("ignores a ticket the same PR closes, which would otherwise hold it for ever", () => {
     expect(open({ body: blockedBy("- #2", "- #3"), delivers: () => [2, 10] })).toEqual(["#3"])
   })
-  it("is an error when the relationships or the PR can't be read", () => {
+  it("ignores a PR alias of a ticket the same PR closes, or of the ticket itself", () => {
+    const blockerPR = (n: number) => (({ 283: [2], 284: [10], 285: [2, 3] }) as Record<number, number[]>)[n]
+    const body = blockedBy("- #283", "- #284", "- #285")
+    expect(open({ body, itemState: () => "OPEN", blockerPR, delivers: () => [2] })).toEqual(["#285"])
+  })
+  it("is an error when a blocker, the relationships or the PR can't be read", () => {
+    expect(open({ body: blockedBy("- #99") })).toBe("error")
     expect(open({ native: "error" })).toBe("error")
     expect(open({ body: blockedBy("- #2"), delivers: () => "error" })).toBe("error")
   })
@@ -146,6 +153,14 @@ describe("a PR merges only once the tickets blocking its ticket are closed", () 
   it("reads the tickets only for a PR that could merge", () => {
     const pending = plan(() => { throw new Error("not needed") }, { checks: [{ name: "ci-ok", state: "pending" }] })
     expect(pending).toMatchObject({ stage: "ci" })
+  })
+
+  it("leaves a slice's labels alone when the tickets can't be read, and takes the stage off otherwise", () => {
+    const record = { issue: 156, branch: "slice/156-thing", state: "claude-review" } as SliceRecord
+    const labels = (waitsFor: () => string[] | "error") =>
+      decide({ record, pr: view({ labels: ["status:claude-review"] }), config, now: NOW, monitorAlive: true, waitsFor }).decisions.filter((d) => d.kind === "labels")
+    expect(labels(() => "error")).toEqual([])
+    expect(labels(() => []).length).toBeGreaterThan(0)
   })
 
   const pass = async (pr: Partial<OpenPR>, records: Partial<SliceRecord>[] = []) => {
@@ -296,8 +311,11 @@ describe("the tick closes a ticket whose merged PR left it open", () => {
     expect(w.started).toEqual([11])
   })
   it("reports a failure and an unreadable list", async () => {
-    const failed = await tickWorld({ leftOpen: () => [{ issue: 10, pr: 20 }], closeDelivered: () => ({ ok: false, why: "HTTP 502" }) }).tick()
+    let owed: { issue: number; close?: number }[] = []
+    const failed = await tickWorld({ owed: () => owed, setOwed: (list) => { owed = list }, leftOpen: () => [{ issue: 10, pr: 20 }], closeDelivered: () => ({ ok: false, why: "HTTP 502" }) }).tick()
     expect(failed.lines).toContain("#10: HTTP 502; retried next tick")
+    // Owed, because a half-done closure leaves the issue closed and out of the next scan.
+    expect(owed).toEqual([{ issue: 10, close: 20 }])
     const unread = await tickWorld({ leftOpen: () => "error", closeDelivered: () => ({ ok: true, summary: "" }) }).tick()
     expect(unread.lines).toContain("merged PRs whose ticket is still open could not be checked")
   })

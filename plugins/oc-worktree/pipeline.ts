@@ -16,7 +16,7 @@ import {
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import { QUEUED_LABEL, placeText, queueSession, type QueueDeps, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
-import { closingRefs, prTickets, type SliceRecord } from "./lib"
+import { closingRefs, dependencyBot, prTickets, type SliceRecord } from "./lib"
 
 /**
  * The stage label pass (ADR 0022, ADR 0023): every tick, every open non-draft
@@ -298,9 +298,7 @@ export function issueMoves(pr: Pick<OpenPR, "body" | "headRefName">, read: (n: n
 // ------------------------------------------------ dependency bots (ADR 0024) --
 
 /** Dependency bots whose PRs go through the pipeline like any other PR. */
-export function dependencyBot(author: string): boolean {
-  return /^(app\/)?(dependabot|renovate)(\[bot\])?$/i.test(author.trim())
-}
+export { dependencyBot }
 
 /** The label a take-over slice issue carries (Dependabot's own label). */
 export const DEPENDENCY_LABEL = "dependencies"
@@ -441,8 +439,7 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
     queue?.observe(pr, config)
     // A slice's unanswered owner feedback holds its stage here too (ADR 0036).
     const ownerPending = record?.ownerFeedbackSince !== undefined && pendingOwnerFeedback(pr, ownerLogins(config), record.ownerFeedbackSince).length > 0
-    // A dependency bot quotes release notes, whose "fixes #N" is another repo's.
-    const tickets = record ? [record.issue] : depBot ? [] : prTickets(listed)
+    const tickets = record ? [record.issue] : prTickets(listed)
     let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue, ownerPending, deps.waitsFor && (() => waitsForAll(tickets, (n) => deps.waitsFor!(n, listed.number))))
     // claude:skip keeps a dependency PR with the owner: it is never taken over.
     if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {

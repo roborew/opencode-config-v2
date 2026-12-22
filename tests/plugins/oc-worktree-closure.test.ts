@@ -94,5 +94,7 @@ describe("mergedButOpen (ADR 0040)", () => {
   it("leaves one with another PR open, an unmerged PR, or only a similar branch", () => {
     const prs = [pr(20, "slice/10-a", "2026-12-20T10:00:00Z"), pr(21, "slice/10-b", undefined, "OPEN"), pr(22, "slice/11-b"), pr(23, "slice/123-c", "2026-12-20T10:00:00Z")]
     expect(mergedButOpen({ openSlices: [10, 11, 12], records: [], prs })).toEqual([])
+    const successor = [pr(20, "slice/10-a", "2026-12-20T10:00:00Z"), { ...pr(24, "fix/rest", undefined, "OPEN"), body: "Closes #10" }]
+    expect(mergedButOpen({ openSlices: [10], records: [], prs: successor })).toEqual([])
   })
 })

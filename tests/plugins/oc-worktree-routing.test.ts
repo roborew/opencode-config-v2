@@ -696,7 +696,7 @@ describe("slice_start uses the tick's blocker rule", () => {
       if (read) {
         const item = items[Number(read[2])]
         if (!item) throw new Error("offline")
-        if (read[1] === "pulls") return Buffer.from(`${item.head}\n`)
+        if (read[1] === "pulls") return Buffer.from(JSON.stringify({ head: item.head, base: "main", author: "roborew" }))
         return Buffer.from(JSON.stringify({ state: item.state, pr: item.pr ?? false, merged: item.merged ?? false, body: item.body ?? "" }))
       }
       return Buffer.from("")

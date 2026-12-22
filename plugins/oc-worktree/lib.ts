@@ -49,7 +49,7 @@ export const blockerDone = (state: string | undefined): boolean => state === "CL
 /** What GitHub says of a number: a ticket, or a PR with what links it to its ticket. */
 export type RepoItem =
   | { kind: "issue"; open: boolean }
-  | { kind: "pr"; open: boolean; merged: boolean; headRefName: string; body: string }
+  | { kind: "pr"; open: boolean; merged: boolean; headRefName: string; author: string; baseRefName: string; body: string }
 
 /** `tickets` is set only when the number is a PR: the tickets that own it, maybe none. */
 export type Blocker = { state: string; tickets?: number[] }
@@ -59,10 +59,20 @@ const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b/gi
 /** The issues a PR body closes by keyword. */
 export const closingRefs = (body: string): number[] => [...new Set([...(body ?? "").matchAll(CLOSING)].map((m) => Number(m[1])))].filter((n) => n > 0)
 
-/** The tickets that own a PR: its slice branch's, else the ones its body closes. */
-export function prTickets(pr: { headRefName: string; body: string }): number[] {
+/** Whether a login is a dependency bot, in either of GitHub's spellings (`app/dependabot`, `dependabot[bot]`). */
+export function dependencyBot(author: string): boolean {
+  return /^(app\/)?(dependabot|renovate)(\[bot\])?$/i.test(author.trim())
+}
+
+/**
+ * The tickets that own a PR: its slice branch's, else the ones its body
+ * closes. A dependency bot's body quotes release notes, whose "fixes #N" is
+ * another repo's, so none of those count.
+ */
+export function prTickets(pr: { headRefName: string; author: string; body: string }): number[] {
   const slice = Number(pr.headRefName.match(/^slice\/(\d+)-/)?.[1] ?? 0)
-  return slice ? [slice] : closingRefs(pr.body)
+  if (slice) return [slice]
+  return dependencyBot(pr.author) ? [] : closingRefs(pr.body)
 }
 
 /**
@@ -103,23 +113,36 @@ export function prBlockers(body: string, blockerPR: (n: number) => number[] | un
 /**
  * The tickets still blocking a slice whose PR could otherwise merge (ADR
  * 0040). `delivers` lists the issues that same PR closes, which cannot hold
- * it; it is read only when something is open.
+ * it, by its own number or by a PR it owns; it is read only when something is
+ * open. A blocker that can't be read is an error, never an open ticket.
  */
 export function openBlockers(input: {
   issue: number
   body: string
   native: NativeBlocker[] | "error"
   itemState: (n: number) => string | undefined
+  /** the tickets owning a number that is a PR; undefined for a ticket */
+  blockerPR?: (n: number) => number[] | undefined
   delivers: () => number[] | "error"
 }): string[] | "error" {
   if (input.native === "error") return "error"
   const elsewhere = input.native.filter((b) => !b.sameRepo && !b.closed).map((b) => `another repo's #${b.number}`)
-  const here = [...new Set([...input.native.filter((b) => b.sameRepo).map((b) => b.number), ...bodyBlockers(input.body)])]
-    .filter((n) => n !== input.issue && !blockerDone(input.itemState(n)))
+  const here: number[] = []
+  for (const n of new Set([...input.native.filter((b) => b.sameRepo).map((b) => b.number), ...bodyBlockers(input.body)])) {
+    if (n === input.issue) continue
+    const state = input.itemState(n)
+    if (state === undefined) return "error"
+    if (!blockerDone(state)) here.push(n)
+  }
   if (!here.length) return elsewhere
   const delivers = input.delivers()
   if (delivers === "error") return "error"
-  return [...elsewhere, ...here.filter((n) => !delivers.includes(n)).map((n) => `#${n}`)]
+  const own = new Set([input.issue, ...delivers])
+  const waiting = here.filter((n) => {
+    const tickets = input.blockerPR?.(n)
+    return !(tickets?.length ? tickets : [n]).every((t) => own.has(t))
+  })
+  return [...elsewhere, ...waiting.map((n) => `#${n}`)]
 }
 
 /** The issue numbers this issue is blocked by (a "Blocked by" heading followed by list items, or inline). */

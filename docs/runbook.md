@@ -171,7 +171,7 @@ calls:
    current head: commits after Claude's sign-off send it back to
    `status:claude-review`);
 4. starts `status:ready` issues into free slots (`maxParallel`, default 4),
-   `priority:high` first, skipping unmerged "Blocked by" dependencies;
+   `priority:high` first, skipping any with an open "Blocked by" ticket;
 5. comments on a slice that has not moved for `stuckHours` (default 3).
 
 **It is off by default.** A project's autopilot does nothing until you run
@@ -207,12 +207,20 @@ there is no scheduler, this is the only way).
 **Blocked slices unblock themselves.** Before dispatch, every tick looks at
 open `slice` issues labelled `status:blocked` (skipping `ops:manual` and any
 slice already being worked on). When every blocker, from the "Blocked by"
-section and GitHub's blocked-by relationships, is a closed issue or a merged
-PR, it swaps the label for `status:ready`, comments "Unblocked: …" once, and
+section and GitHub's blocked-by relationships, is a closed ticket, it swaps the label for `status:ready`, comments "Unblocked: …" once, and
 the same pass can start it. Free-text gates ("External: …", a date), unknown
 states, PRs closed unmerged, and issues with no recorded blocker stay blocked;
 the tick report lists them as "still blocked". So a planned chain runs to the
 end unattended; replanning the next epic stays with you in Plan.
+
+**Dependencies are between tickets, never between PRs** (ADR 0040). A blocked
+ticket does not start until its blockers are closed, and if a blocker is added
+or reopened later, its PR stays `status:in-review` ("ready, but held until its
+blocking tickets close") instead of reaching the merge gate. A PR named under
+"Blocked by" is read as the ticket that owns it, so nothing stalls; the tick
+reports it and comments once asking for the ticket. When a PR has merged but
+its ticket is still open and no slice record is left to finish it, the tick
+closes the ticket. Reopen it if you want it open: the tick leaves it then.
 
 **Decisions only you can make** (ADR 0030) never arrive as a pop-up in Build.
 A blocked slice that needs you gets its own issue labelled `question`: what is

@@ -38,11 +38,89 @@ export function slugify(title: string, max = 30): string {
 }
 
 /**
- * Whether a blocker is done, from `TickDeps.itemState`: a closed issue or a
- * merged PR. An unknown state and a PR closed unmerged are not. The one rule
- * for triage, dispatch, the unblock pass and slice_start.
+ * Whether a blocker is done, from `TickDeps.itemState`: a closed ticket. A PR
+ * named as a blocker is read as the ticket that owns it (`readBlocker`, ADR
+ * 0040), so MERGED only comes from a merged PR no ticket owns. An unknown
+ * state and a PR closed unmerged are not done. The one rule for triage,
+ * dispatch, the unblock pass, the merge hold and slice_start.
  */
 export const blockerDone = (state: string | undefined): boolean => state === "CLOSED" || state === "MERGED"
+
+/** What GitHub says of a number: a ticket, or a PR with what links it to its ticket. */
+export type RepoItem =
+  | { kind: "issue"; open: boolean }
+  | { kind: "pr"; open: boolean; merged: boolean; headRefName: string; body: string }
+
+/** `tickets` is set only when the number is a PR: the tickets that own it, maybe none. */
+export type Blocker = { state: string; tickets?: number[] }
+
+const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b/gi
+
+/** The issues a PR body closes by keyword. */
+export const closingRefs = (body: string): number[] => [...new Set([...(body ?? "").matchAll(CLOSING)].map((m) => Number(m[1])))].filter((n) => n > 0)
+
+/** The tickets that own a PR: its slice branch's, else the ones its body closes. */
+export function prTickets(pr: { headRefName: string; body: string }): number[] {
+  const slice = Number(pr.headRefName.match(/^slice\/(\d+)-/)?.[1] ?? 0)
+  return slice ? [slice] : closingRefs(pr.body)
+}
+
+/**
+ * The state of a number named as a blocker (ADR 0040). Dependencies are
+ * between tickets, so a PR stands for the tickets that own it: CLOSED once
+ * they all are, else OPEN, whatever the PR's own state. A PR no ticket owns
+ * has only its own state: OPEN, MERGED, or UNMERGED (closed without merging).
+ */
+export function readBlocker(n: number, read: (n: number) => RepoItem | undefined): Blocker | undefined {
+  const item = read(n)
+  if (!item) return undefined
+  if (item.kind === "issue") return { state: item.open ? "OPEN" : "CLOSED" }
+  const tickets: number[] = []
+  let open = false
+  for (const t of prTickets(item)) {
+    const ticket = read(t)
+    if (!ticket) return undefined
+    if (ticket.kind !== "issue") continue
+    tickets.push(t)
+    open ||= ticket.open
+  }
+  if (tickets.length) return { state: open ? "OPEN" : "CLOSED", tickets }
+  return { state: item.open ? "OPEN" : item.merged ? "MERGED" : "UNMERGED", tickets }
+}
+
+/** Every number an issue body names as a blocker. */
+export const bodyBlockers = (body: string): number[] => [...new Set([...parseBlockers(body ?? ""), ...parseBlockedBySection(body ?? "").numbers])]
+
+/** The PRs a body names as blockers. One whose ticket the body names too is only extra detail. */
+export function prBlockers(body: string, blockerPR: (n: number) => number[] | undefined): { pr: number; tickets: number[] }[] {
+  const named = bodyBlockers(body)
+  return named.flatMap((pr) => {
+    const tickets = blockerPR(pr)
+    return !tickets || tickets.some((t) => named.includes(t)) ? [] : [{ pr, tickets }]
+  })
+}
+
+/**
+ * The tickets still blocking a slice whose PR could otherwise merge (ADR
+ * 0040). `delivers` lists the issues that same PR closes, which cannot hold
+ * it; it is read only when something is open.
+ */
+export function openBlockers(input: {
+  issue: number
+  body: string
+  native: NativeBlocker[] | "error"
+  itemState: (n: number) => string | undefined
+  delivers: () => number[] | "error"
+}): string[] | "error" {
+  if (input.native === "error") return "error"
+  const elsewhere = input.native.filter((b) => !b.sameRepo && !b.closed).map((b) => `another repo's #${b.number}`)
+  const here = [...new Set([...input.native.filter((b) => b.sameRepo).map((b) => b.number), ...bodyBlockers(input.body)])]
+    .filter((n) => n !== input.issue && !blockerDone(input.itemState(n)))
+  if (!here.length) return elsewhere
+  const delivers = input.delivers()
+  if (delivers === "error") return "error"
+  return [...elsewhere, ...here.filter((n) => !delivers.includes(n)).map((n) => `#${n}`)]
+}
 
 /** The issue numbers this issue is blocked by (a "Blocked by" heading followed by list items, or inline). */
 export function parseBlockers(body: string): number[] {
@@ -610,6 +688,8 @@ export function planSliceCreate(input: {
   body: string
   labels?: string[]
   itemState: (n: number) => string | undefined
+  /** the tickets that own a number that is a PR; undefined for a ticket */
+  blockerPR?: (n: number) => number[] | undefined
 }): { ok: true; status: "status:ready" | "status:blocked"; labels: string[]; why: string; epic?: number } | { ok: false; error: string } {
   const section = parseBlockedBySection(input.body ?? "")
   if (!section.found) {
@@ -626,6 +706,12 @@ export function planSliceCreate(input: {
     if (state === undefined) waiting.push(`#${n} (unknown)`)
     else if (state === "UNMERGED") waiting.push(`#${n} (PR closed unmerged)`)
     else if (!blockerDone(state)) waiting.push(`#${n}`)
+  }
+  // Dependencies are between tickets (ADR 0040): a PR is refused by name.
+  const prs = input.blockerPR ? prBlockers(input.body, input.blockerPR) : []
+  if (prs.length) {
+    const fix = prs.map(({ pr, tickets }) => tickets.length ? `list ${tickets.map((t) => `#${t}`).join(", ")} instead of PR #${pr}` : `PR #${pr} has no ticket: remove it if it has merged, else open a ticket for it and list that`)
+    return { ok: false, error: `"Blocked by" names a pull request, and dependencies are only between tickets: ${fix.join("; ")} (ADR 0040)` }
   }
   const epic = parseParentEpic(input.body ?? "")
   if (waiting.length) return { ok: true, status: "status:blocked", labels: [...labels, "status:blocked"], why: `waiting on ${waiting.join(", ")}`, epic }

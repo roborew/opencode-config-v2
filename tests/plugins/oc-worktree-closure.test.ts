@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { closeDeliveredSlice, epicOf, type GhRun } from "../../plugins/oc-worktree/closure"
+import { closeDeliveredSlice, epicOf, mergedButOpen, type GhRun } from "../../plugins/oc-worktree/closure"
 
 type Issue = { state: string; labels: string[]; body: string }
 
@@ -82,5 +82,17 @@ describe("closeDeliveredSlice (ADR 0038)", () => {
     expect(closeDeliveredSlice(epicRead.run, SLUG, 5, 6)).toEqual({ ok: false, why: "issue #5 already closed; could not read epic #4" })
     const epicClose = fakeGh({ 5: { state: "CLOSED", labels: ["slice"], body: "Part of #4" }, 4: { state: "OPEN", labels: ["epic"], body: "" } }, { 4: [] }, new Set([4]))
     expect(closeDeliveredSlice(epicClose.run, SLUG, 5, 6)).toEqual({ ok: false, why: "issue #5 already closed; could not close epic #4" })
+  })
+})
+
+describe("mergedButOpen (ADR 0040)", () => {
+  const pr = (number: number, headRefName: string, mergedAt?: string, state = mergedAt ? "MERGED" : "CLOSED") => ({ number, headRefName, state, mergedAt })
+  it("finds an open slice whose PR merged and that no record will close", () => {
+    const prs = [pr(20, "slice/10-a", "2026-12-20T10:00:00Z"), pr(21, "slice/10-a-2", "2026-12-21T10:00:00Z"), pr(22, "slice/11-b", "2026-12-21T10:00:00Z")]
+    expect(mergedButOpen({ openSlices: [10, 11], records: [{ issue: 11 }], prs })).toEqual([{ issue: 10, pr: 21, mergedAt: "2026-12-21T10:00:00Z" }])
+  })
+  it("leaves one with another PR open, an unmerged PR, or only a similar branch", () => {
+    const prs = [pr(20, "slice/10-a", "2026-12-20T10:00:00Z"), pr(21, "slice/10-b", undefined, "OPEN"), pr(22, "slice/11-b"), pr(23, "slice/123-c", "2026-12-20T10:00:00Z")]
+    expect(mergedButOpen({ openSlices: [10, 11, 12], records: [], prs })).toEqual([])
   })
 })

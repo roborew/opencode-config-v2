@@ -683,43 +683,47 @@ describe("question deny failure handling and settle races", () => {
 })
 
 describe("slice_start uses the tick's blocker rule", () => {
-  const start = async (item: string | undefined) => {
+  const REACHED = "passed the blocker check"
+  type Item = { state: string; pr?: boolean; merged?: boolean; body?: string; head?: string }
+  const start = async (items: Record<number, Item>) => {
     mocks.execSync.mockReset()
     mocks.execSync.mockImplementation((command: string) => {
       if (command.startsWith("gh issue view 293")) {
         return Buffer.from(JSON.stringify({ number: 293, title: "Note count", labels: [], state: "OPEN", body: "## Blocked by\n\n- #283\n" }))
       }
-      // What `gh issue view` says of a merged PR: MERGED, not CLOSED.
-      if (command.startsWith("gh issue view 283")) return Buffer.from(JSON.stringify({ number: 283, state: "MERGED" }))
       if (command.startsWith("gh repo view")) return Buffer.from("https://github.com/example/app\n")
-      if (command.includes("repos/example/app/issues/283")) {
-        if (item === undefined) throw new Error("offline")
-        return Buffer.from(item)
+      const read = command.match(/repos\/example\/app\/(issues|pulls)\/(\d+) /)
+      if (read) {
+        const item = items[Number(read[2])]
+        if (!item) throw new Error("offline")
+        if (read[1] === "pulls") return Buffer.from(`${item.head}\n`)
+        return Buffer.from(JSON.stringify({ state: item.state, pr: item.pr ?? false, merged: item.merged ?? false, body: item.body ?? "" }))
       }
-      // Stop a start that passed the blocker check before it makes a worktree.
-      if (command.startsWith("git ")) throw new Error("no git here")
       return Buffer.from("")
     })
-    const { tools } = await setupWorktree(record())
-    try {
-      return String((await tools.get("start").execute({ issue: 293 }, { sessionID: "coordinator" })).content)
-    } catch (error: any) {
-      return String(error?.message ?? error)
+    const { tools, ctx } = await setupWorktree(record())
+    // The first step after the check, so a start that passed is told apart from any other failure.
+    ;(ctx.worktree as any).create = async () => {
+      throw new Error(REACHED)
     }
+    return String((await tools.get("start").execute({ issue: 293 }, { sessionID: "coordinator" })).content)
   }
+  const pr = (over: Partial<Item> = {}): Item => ({ state: "closed", pr: true, merged: true, head: "slice/267-notes", ...over })
 
-  it.each([
-    ["a merged PR", "closed\tpr\t2026-12-15T15:37:56Z"],
-    ["a closed issue", "closed\tissue\t"],
-  ])("passes %s", async (_name, item) => {
-    expect(await start(item)).not.toContain("is blocked by")
+  it.each<[string, Record<number, Item>]>([
+    ["a closed ticket", { 283: { state: "closed" } }],
+    ["a PR whose ticket is closed", { 283: pr(), 267: { state: "closed" } }],
+    ["a merged PR no ticket owns", { 283: pr({ head: "docs/notes" }) }],
+  ])("passes %s", async (_name, items) => {
+    expect(await start(items)).toContain(REACHED)
   })
 
-  it.each([
-    ["an open issue", "open\tissue\t", "OPEN"],
-    ["a PR closed unmerged", "closed\tpr\t", "UNMERGED"],
-    ["an unreadable blocker", undefined, "state could not be read"],
-  ])("refuses %s", async (_name, item, state) => {
-    expect(await start(item)).toBe(`BLOCKED: issue #293 is blocked by #283 (${state})`)
+  it.each<[string, Record<number, Item>, string]>([
+    ["an open ticket", { 283: { state: "open" } }, "#283 (OPEN)"],
+    ["a merged PR whose ticket is still open", { 283: pr(), 267: { state: "open" } }, "#267, the ticket behind PR #283 (OPEN)"],
+    ["a PR closed unmerged that no ticket owns", { 283: pr({ merged: false, head: "docs/notes" }) }, "#283 (UNMERGED)"],
+    ["an unreadable blocker", {}, "#283 (state could not be read)"],
+  ])("refuses %s", async (_name, items, why) => {
+    expect(await start(items)).toBe(`BLOCKED: issue #293 is blocked by ${why}`)
   })
 })

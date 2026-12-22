@@ -16,7 +16,7 @@ import type { PRView } from "../shared/pr-fetch"
 import { OVERLAY_LABEL_SPECS, STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
 import { NEEDS_PLANNING, triagePass } from "./triage"
 import { queueSession, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
-import { blockerDone, claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
+import { blockerDone, claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, prBlockers, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
  * The slice tick (ADR 0021): one idempotent pass over a project that keeps
@@ -119,10 +119,17 @@ export interface TickDeps {
   /** head branch names of the project's PRs in any state, or "error" */
   prBranches(): string[] | "error"
   /**
-   * State of an issue or PR named as a blocker: OPEN, CLOSED (an issue),
-   * MERGED, or UNMERGED (a PR closed without merging); undefined when unknown.
+   * State of a number named as a blocker, undefined when unknown. A PR stands
+   * for the ticket that owns it (readBlocker, ADR 0040): MERGED and UNMERGED
+   * only come from a PR no ticket owns.
    */
   itemState(number: number): string | undefined
+  /** the tickets owning a number `itemState` found to be a PR; undefined for a ticket or a number not read yet */
+  blockerPR?(number: number): number[] | undefined
+  /** the open tickets blocking `issue`, which hold its PR `pr` from merging */
+  waitsFor?(issue: number, pr: number): string[] | "error"
+  /** open slices with no record whose own PR has merged: their closure was missed */
+  leftOpen?(): { issue: number; pr: number }[] | "error"
   start(issue: number): Promise<string>
   /** issue comments and coordinator notices still owed for slices whose record is gone */
   owed(): Owed[]
@@ -287,6 +294,8 @@ export function decide(input: {
   queue?: QueueView
   /** whose PR comments are owner feedback; default: from `config` */
   owners?: string[]
+  /** the open tickets blocking this one (ADR 0040) */
+  waitsFor?: () => string[] | "error"
 }): { decisions: Decision[]; claude?: SliceRecord["claude"] } {
   const { record, pr, config, now } = input
   if (pr.state === "MERGED" || pr.state === "CLOSED") return { decisions: [{ kind: "terminal", state: pr.state }] }
@@ -301,7 +310,7 @@ export function decide(input: {
   const owner = pr.complete && record.ownerFeedbackSince !== undefined
     ? pendingOwnerFeedback(pr, input.owners ?? ownerLogins(config), record.ownerFeedbackSince)
     : []
-  const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue, owner.length > 0)
+  const stage = planPipeline(pr, input.config, now, record.claude ?? {}, input.queue, owner.length > 0, input.waitsFor)
   if (pr.complete && (stage.add.length || stage.remove.length)) decisions.push({ kind: "labels", add: stage.add, remove: stage.remove, prOnly: true })
 
   // 1. Conflicts with main. UNKNOWN means GitHub is still computing: wait.
@@ -530,7 +539,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
         await deps.sessionAlive(record.sessionID!)
       const config = deps.reviewConfig(record)
       if (pr.state === "OPEN" && pr.complete) queue?.observe(pr, config)
-      const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue, owners: deps.ownerLogins?.() })
+      const { decisions, claude } = decide({ record, pr, config, now, monitorAlive, queue, owners: deps.ownerLogins?.(), waitsFor: deps.waitsFor && (() => deps.waitsFor!(record.issue, pr.number)) })
       // Decided from the Claude memory read above; if the monitor changed it
       // during the awaits (say, it closed the stage), this decision is stale:
       // drop it and decide again next tick.
@@ -614,6 +623,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
   // Dispatch into free slots. Records may have changed above (teardown), and a
   // manual slice_start may land while this pass runs: count again before each
   // start, and count a slice without a PR read (a new one) as busy.
+  closeLeftOpen(deps, report)
   await triagePass(deps, report)
   await unblockPass(deps, report)
 
@@ -633,6 +643,7 @@ export async function runTick(deps: TickDeps): Promise<TickReport> {
       const { start, skipped } = pickIssues({ issues, records, prBranches: branches, free, itemState: (n) => deps.itemState(n), native: deps.nativeBlockers ? (n) => deps.nativeBlockers!(n) : undefined })
       for (const s of skipped) report.lines.push(`#${s.issue} waits: ${s.why}`)
       explainGates(deps, skipped)
+      flagPRBlockers(deps, report, issues)
       for (const issue of start) {
         if (deps.paused()) {
           report.lines.push("paused during the pass: no more starts")
@@ -994,6 +1005,7 @@ async function unblockPass(deps: TickDeps, report: TickReport) {
     if (!deps.comment("issue", issue, body)) deps.setOwed([...deps.owed(), { issue, comment: body }])
   }
   explainGates(deps, keep)
+  flagPRBlockers(deps, report, issues)
   if (keep.length) {
     const shown = keep.slice(0, 10).map((k) => `#${k.issue} (${k.why})`).join(", ")
     report.lines.push(`still blocked: ${shown}${keep.length > 10 ? ` and ${keep.length - 10} more` : ""}`)
@@ -1035,6 +1047,56 @@ function explainGates(deps: TickDeps, held: { issue: number; why: string }[]) {
     changed = true
   }
   if (changed) deps.setGateNotices(known)
+}
+
+/** The comment for a ticket whose "Blocked by" names PRs (ADR 0040). */
+export function prBlockerText(found: { pr: number; tickets: number[] }[]): string {
+  return [
+    "**Blocked by** names a pull request here. Dependencies are between tickets: a ticket owns its PR, and closes when that PR merges.",
+    "",
+    ...found.map(({ pr, tickets }) => tickets.length
+      ? `- #${pr} is read as its ticket, ${tickets.map((t) => `#${t}`).join(", ")}. Please list the ticket instead.`
+      : `- #${pr} has no ticket, so only its merge counts. Remove it if it has merged; otherwise open a ticket for it and list that.`),
+    "",
+    "(automated, slice tick; said once per PR)",
+  ].join("\n")
+}
+
+/** Report every PR named as a blocker, and comment once on the ticket that names it. */
+function flagPRBlockers(deps: TickDeps, report: TickReport, issues: IssueInfo[]) {
+  if (!deps.blockerPR) return
+  const known = { ...deps.gateNotices?.() }
+  let changed = false
+  for (const issue of issues) {
+    const found = prBlockers(issue.body ?? "", (n) => deps.blockerPR!(n))
+    if (!found.length) continue
+    report.lines.push(`#${issue.number} names a PR as a blocker: ${found.map(({ pr, tickets }) => `#${pr} (${tickets.length ? `read as its ticket ${tickets.map((t) => `#${t}`).join(", ")}` : "no ticket owns it"})`).join(", ")}`)
+    const key = `pr:${issue.number}`
+    const value = found.map((f) => f.pr).join(",")
+    if (!deps.setGateNotices || known[key] === value || !deps.comment("issue", issue.number, prBlockerText(found))) continue
+    known[key] = value
+    changed = true
+  }
+  if (changed) deps.setGateNotices!(known)
+}
+
+/**
+ * Close the slices whose PR merged with nothing left to close them: no record
+ * for teardown to finish, and no `Closes #N` in the PR (ADR 0040). Until they
+ * close, every ticket they block waits.
+ */
+function closeLeftOpen(deps: TickDeps, report: TickReport) {
+  if (!deps.leftOpen || !deps.closeDelivered) return
+  const found = deps.leftOpen()
+  if (found === "error") {
+    report.lines.push("merged PRs whose ticket is still open could not be checked")
+    return
+  }
+  for (const { issue, pr } of found) {
+    if (deps.paused()) return
+    const closed = deps.closeDelivered(issue, pr)
+    report.lines.push(`#${issue}: ${closed.ok ? closed.summary : `${closed.why}; retried next tick`}`)
+  }
 }
 
 /**

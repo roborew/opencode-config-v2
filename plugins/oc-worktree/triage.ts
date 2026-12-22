@@ -9,7 +9,7 @@
  * Blocked by section with no gate) or labelled `needs-planning` with one
  * comment saying what is missing. Either way it is looked at once.
  */
-import { parseBlockedBySection, parseParentEpic, type IssueInfo, type NativeBlocker } from "./lib"
+import { blockerDone, parseBlockedBySection, parseParentEpic, type IssueInfo, type NativeBlocker } from "./lib"
 import type { TickDeps, TickReport } from "./tick"
 
 export const NEEDS_PLANNING = "needs-planning"
@@ -77,10 +77,7 @@ export function triageIssue(issue: IssueInfo, itemState: (n: number) => string |
   if (!blocked.found) missing.push("a `## Blocked by` section (`- #N` lines, or `None`)")
   else if (blocked.gates.length) missing.push(`a Blocked by section the tick can check (it holds the gate "${blocked.gates[0].slice(0, 80)}")`)
   if (missing.length) return { issue: issue.number, slice: false, missing }
-  const open = blocked.numbers.filter((n) => {
-    const s = itemState(n)
-    return s === undefined || (s !== "CLOSED" && s !== "MERGED")
-  })
+  const open = blocked.numbers.filter((n) => !blockerDone(itemState(n)))
   // The same sources as dispatch: GitHub's native blocked-by too. Unreadable
   // means not ready; the unblock pass releases it once they can be read.
   if (native === "error") return { issue: issue.number, slice: true, ready: false, blockers: open }

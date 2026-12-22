@@ -37,6 +37,13 @@ export function slugify(title: string, max = 30): string {
   return slug || "slice"
 }
 
+/**
+ * Whether a blocker is done, from `TickDeps.itemState`: a closed issue or a
+ * merged PR. An unknown state and a PR closed unmerged are not. The one rule
+ * for triage, dispatch, the unblock pass and slice_start.
+ */
+export const blockerDone = (state: string | undefined): boolean => state === "CLOSED" || state === "MERGED"
+
 /** The issue numbers this issue is blocked by (a "Blocked by" heading followed by list items, or inline). */
 export function parseBlockers(body: string): number[] {
   const numbers: number[] = []
@@ -572,7 +579,7 @@ export function planUnblocks(input: {
       const state = input.itemState(n)
       if (state === undefined) open.push(`#${n} (unknown)`)
       else if (state === "UNMERGED") open.push(`#${n} (PR closed unmerged)`)
-      else if (state !== "CLOSED" && state !== "MERGED") open.push(`#${n}`)
+      else if (!blockerDone(state)) open.push(`#${n}`)
     }
     if (open.length) keep.push({ issue: issue.number, why: `blocked by ${open.join(", ")}` })
     else flip.push({ issue: issue.number, blockers })
@@ -618,7 +625,7 @@ export function planSliceCreate(input: {
     const state = input.itemState(n)
     if (state === undefined) waiting.push(`#${n} (unknown)`)
     else if (state === "UNMERGED") waiting.push(`#${n} (PR closed unmerged)`)
-    else if (state !== "CLOSED" && state !== "MERGED") waiting.push(`#${n}`)
+    else if (!blockerDone(state)) waiting.push(`#${n}`)
   }
   const epic = parseParentEpic(input.body ?? "")
   if (waiting.length) return { ok: true, status: "status:blocked", labels: [...labels, "status:blocked"], why: `waiting on ${waiting.join(", ")}`, epic }

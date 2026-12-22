@@ -61,14 +61,14 @@ export const STAGE_LABEL_SPECS: Record<string, { color: string; description: str
   [PIPELINE.inReview]: { color: "c5def5", description: "Stage 1: CI, bot reviews and review threads are running or being fixed." },
   [PIPELINE.conflict]: { color: "b60205", description: "Conflicts with main: main is being merged in." },
   [PIPELINE.claudeReview]: { color: "5319e7", description: "Stage 2: waiting for the Claude review, or Claude's check of new commits." },
-  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback, or fixing a dependency update in a slice." },
-  [PIPELINE.mergeGate]: { color: "0e8a16", description: "Stage 4: Claude signed off this version; the merge gate (hourly at :34) merges it or hands it to the owner." },
-  [PIPELINE.needsHuman]: { color: "fbca04", description: "Waiting on the owner: the merge gate handed it over, Claude left items open, or there is no Claude stage." },
+  [PIPELINE.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering review or owner feedback, or fixing a dependency update in a slice." },
+  [PIPELINE.mergeGate]: { color: "0e8a16", description: "Stage 4: Claude signed off; the merge gate (hourly at :34) merges it or hands it to the owner." },
+  [PIPELINE.needsHuman]: { color: "fbca04", description: "Waiting on the owner: handed over by the merge gate, open Claude items, or no Claude stage." },
 }
 
 /** Overlays beside the stage label (like status:conflict on an issue): never a stage of their own. */
 export const OVERLAY_LABEL_SPECS: Record<string, { color: string; description: string }> = {
-  [QUEUED_LABEL]: { color: "bfd4f2", description: "Waiting in the shared CodeRabbit queue; the merge gate holds this PR until CodeRabbit has reviewed it." },
+  [QUEUED_LABEL]: { color: "bfd4f2", description: "In the shared CodeRabbit queue; the merge gate holds this PR until CodeRabbit has reviewed it." },
 }
 
 /** How many open PRs `openPRs` lists at most (`gh pr list --limit`). */

@@ -7,6 +7,7 @@ import { join } from "node:path"
 import {
   type IssueInfo,
   type SliceRecord,
+  blockerDone,
   classifyWorktreeError,
   envFilesToCopy,
   listWorktrees,
@@ -964,11 +965,16 @@ export default Plugin.define({
           if (String(info.state).toUpperCase() === "CLOSED") {
             return { content: `BLOCKED: issue #${input.issue} is closed` }
           }
-          for (const blocker of parseBlockers(info.body)) {
-            const b = issueInfo(canonical, blocker)
-            if ("error" in b) continue
-            if (String(b.state).toUpperCase() !== "CLOSED") {
-              return { content: `BLOCKED: issue #${input.issue} is blocked by #${blocker} (${b.state})` }
+          // The tick's own rule, so a slice it picks is never refused here: a
+          // merged PR is done; an unreadable blocker or a PR closed unmerged is not.
+          const blockers = parseBlockers(info.body)
+          if (blockers.length) {
+            const slug = repoSlug()
+            if (!slug) return { content: "BLOCKED: could not read this checkout's GitHub repository" }
+            const deps = tickDeps(slug)
+            for (const blocker of blockers) {
+              const state = deps.itemState(blocker)
+              if (!blockerDone(state)) return { content: `BLOCKED: issue #${input.issue} is blocked by #${blocker} (${state ?? "state could not be read"})` }
             }
           }
           // The slice tick counts slots from the PR itself (ADR 0021), counts
@@ -1783,7 +1789,9 @@ export default Plugin.define({
       // A stage label is created, or brought up to date, with its colour and
       // plain-English description (--force updates an existing one). Other
       // labels: fails harmlessly when the label already exists.
-      gh(canonical, `label create ${shellQuote(label)}${spec ? ` --color ${spec.color} --description ${shellQuote(spec.description)} --force` : ""}`)
+      const res = gh(canonical, `label create ${shellQuote(label)}${spec ? ` --color ${spec.color} --description ${shellQuote(spec.description)} --force` : ""}`)
+      // With --force an existing label is no error, so any failure is a real one.
+      if (spec && res.code !== 0) console.error(`[oc-worktree] could not create or update label ${label}: ${res.out.trim().slice(0, 200)}`)
     }
 
     const sessionAlive = async (sessionID: string): Promise<boolean> => {

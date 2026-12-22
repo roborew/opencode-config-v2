@@ -681,3 +681,45 @@ describe("question deny failure handling and settle races", () => {
     expect(prompt.mock.calls[0]![0].sessionID).toBe("worker-7")
   })
 })
+
+describe("slice_start uses the tick's blocker rule", () => {
+  const start = async (item: string | undefined) => {
+    mocks.execSync.mockReset()
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.startsWith("gh issue view 293")) {
+        return Buffer.from(JSON.stringify({ number: 293, title: "Note count", labels: [], state: "OPEN", body: "## Blocked by\n\n- #283\n" }))
+      }
+      // What `gh issue view` says of a merged PR: MERGED, not CLOSED.
+      if (command.startsWith("gh issue view 283")) return Buffer.from(JSON.stringify({ number: 283, state: "MERGED" }))
+      if (command.startsWith("gh repo view")) return Buffer.from("https://github.com/example/app\n")
+      if (command.includes("repos/example/app/issues/283")) {
+        if (item === undefined) throw new Error("offline")
+        return Buffer.from(item)
+      }
+      // Stop a start that passed the blocker check before it makes a worktree.
+      if (command.startsWith("git ")) throw new Error("no git here")
+      return Buffer.from("")
+    })
+    const { tools } = await setupWorktree(record())
+    try {
+      return String((await tools.get("start").execute({ issue: 293 }, { sessionID: "coordinator" })).content)
+    } catch (error: any) {
+      return String(error?.message ?? error)
+    }
+  }
+
+  it.each([
+    ["a merged PR", "closed\tpr\t2026-12-15T15:37:56Z"],
+    ["a closed issue", "closed\tissue\t"],
+  ])("passes %s", async (_name, item) => {
+    expect(await start(item)).not.toContain("is blocked by")
+  })
+
+  it.each([
+    ["an open issue", "open\tissue\t", "OPEN"],
+    ["a PR closed unmerged", "closed\tpr\t", "UNMERGED"],
+    ["an unreadable blocker", undefined, "state could not be read"],
+  ])("refuses %s", async (_name, item, state) => {
+    expect(await start(item)).toBe(`BLOCKED: issue #293 is blocked by #283 (${state})`)
+  })
+})

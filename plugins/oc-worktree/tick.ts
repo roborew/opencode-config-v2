@@ -16,7 +16,7 @@ import type { PRView } from "../shared/pr-fetch"
 import { OVERLAY_LABEL_SPECS, STAGE_LABEL_SPECS, planPipeline, pipelinePass, waitingText, type PipelineDeps } from "./pipeline"
 import { NEEDS_PLANNING, triagePass } from "./triage"
 import { queueSession, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
-import { claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
+import { blockerDone, claimNotice, settleNotice, isClaimed, parseBlockedBySection, parseBlockers, planUnblocks, sameClaudeMemory, type FollowUp, type IssueInfo, type NativeBlocker, type SliceRecord } from "./lib"
 
 /**
  * The slice tick (ADR 0021): one idempotent pass over a project that keeps
@@ -47,7 +47,7 @@ export const LABEL_SPECS: Record<string, { color: string; description: string }>
   ...STAGE_LABEL_SPECS,
   ...OVERLAY_LABEL_SPECS,
   [LABELS.changesRequested]: { color: "d93f0b", description: "Stage 3: opencode is answering the Claude review or the owner's feedback." },
-  [NEEDS_PLANNING]: { color: "fbca04", description: "Made outside planning and not buildable yet: plan it, or add what the tick's comment lists (ADR 0039)." },
+  [NEEDS_PLANNING]: { color: "fbca04", description: "Made outside planning, not buildable yet: plan it, or add what the tick's comment lists." },
 }
 
 export type TickOptions = {
@@ -242,7 +242,7 @@ export function pickIssues(input: {
       const state = input.itemState(n)
       // Unknown counts as unmerged: never start on a dependency we can't see.
       // A closed issue or a merged PR is done; a PR closed unmerged is not.
-      return state === undefined || (state !== "CLOSED" && state !== "MERGED")
+      return !blockerDone(state)
     }
     const section = parseBlockedBySection(issue.body ?? "")
     if (section.gates.length) {

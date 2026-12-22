@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import type { IssueInfo } from "../../plugins/oc-worktree/lib"
-import type { TickDeps, TickReport } from "../../plugins/oc-worktree/tick"
+import { LABEL_SPECS, type TickDeps, type TickReport } from "../../plugins/oc-worktree/tick"
+import { STAGE_LABEL_SPECS } from "../../plugins/oc-worktree/pipeline"
 import { hasAcceptanceCriteria, needsTriage, NEEDS_PLANNING, parentOf, triageIssue, triagePass } from "../../plugins/oc-worktree/triage"
 
 const issue = (number: number, body: string, labels: string[] = ["enhancement"], author = "roborew"): IssueInfo => ({ number, title: `issue ${number}`, labels, state: "OPEN", body, author })
@@ -111,5 +113,17 @@ describe("triage (ADR 0039)", () => {
     } as unknown as TickDeps
     await triagePass(deps, { lines: [], started: [], freed: [] })
     expect(labels).toEqual([295])
+  })
+})
+
+describe("label descriptions", () => {
+  // GitHub refuses to create a label whose description is over 100 characters.
+  const template = JSON.parse(readFileSync("skills/oc/oc-github/templates/labels.json", "utf8")) as Record<string, string>
+  const all = [
+    ...[...Object.entries(LABEL_SPECS), ...Object.entries(STAGE_LABEL_SPECS)].map(([name, spec]) => [name, spec.description] as const),
+    ...Object.entries(template).filter(([name]) => !name.startsWith("_")),
+  ]
+  it.each(all)("%s fits GitHub's limit", (_name, description) => {
+    expect(description.length).toBeLessThanOrEqual(100)
   })
 })

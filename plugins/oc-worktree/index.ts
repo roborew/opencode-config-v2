@@ -7,7 +7,11 @@ import { join } from "node:path"
 import {
   type IssueInfo,
   type SliceRecord,
+  type RepoItem,
   blockerDone,
+  closingRefs,
+  openBlockers,
+  readBlocker,
   classifyWorktreeError,
   envFilesToCopy,
   listWorktrees,
@@ -49,7 +53,7 @@ import { fetchPRView } from "../shared/pr-fetch"
 import { queuePath, readQueue, updateQueue } from "../shared/coderabbit-queue"
 import { DEPENDENCY_LABEL, OPEN_PR_LIMIT, adoptedPR, pipelinePass, type PipelineDeps } from "./pipeline"
 import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, QUESTION_LABEL, STATUS_ONLY, validateRequest, type DecisionApi, type DecisionOption } from "./owner-decision"
-import { closeDeliveredSlice } from "./closure"
+import { closeDeliveredSlice, mergedButOpen } from "./closure"
 import { LABEL_SPECS, TICK_DEFAULTS, parseRunJobs, parseWorkflowRuns, runTick, workerPauseText, type TickDeps, type TickOptions } from "./tick"
 import { publishDocPR, type DocPRInput } from "./doc-pr"
 import { guardMessage, inMainCheckout, mainCheckoutViolation } from "./main-guard"
@@ -966,7 +970,7 @@ export default Plugin.define({
             return { content: `BLOCKED: issue #${input.issue} is closed` }
           }
           // The tick's own rule, so a slice it picks is never refused here: a
-          // merged PR is done; an unreadable blocker or a PR closed unmerged is not.
+          // PR named here is read as the ticket that owns it (ADR 0040).
           const blockers = parseBlockers(info.body)
           if (blockers.length) {
             const slug = repoSlug()
@@ -974,7 +978,9 @@ export default Plugin.define({
             const deps = tickDeps(slug)
             for (const blocker of blockers) {
               const state = deps.itemState(blocker)
-              if (!blockerDone(state)) return { content: `BLOCKED: issue #${input.issue} is blocked by #${blocker} (${state ?? "state could not be read"})` }
+              const tickets = deps.blockerPR?.(blocker)
+              const name = tickets?.length ? `${tickets.map((t) => `#${t}`).join(", ")}, the ticket behind PR #${blocker}` : `#${blocker}`
+              if (!blockerDone(state)) return { content: `BLOCKED: issue #${input.issue} is blocked by ${name} (${state ?? "state could not be read"})` }
             }
           }
           // The slice tick counts slots from the PR itself (ADR 0021), counts
@@ -1139,7 +1145,7 @@ export default Plugin.define({
           const slug = repoSlug()
           if (!slug) return { content: "BLOCKED: could not read this checkout's GitHub repository" }
           const deps = tickDeps(slug)
-          const plan = planSliceCreate({ body: input.body, labels: input.labels, itemState: (n) => deps.itemState(n) })
+          const plan = planSliceCreate({ body: input.body, labels: input.labels, itemState: (n) => deps.itemState(n), blockerPR: (n) => deps.blockerPR?.(n) })
           if (!plan.ok) return { content: `BLOCKED: ${plan.error}` }
           // ADR 0027: a slice carries its epic's milestone (the roadmap item),
           // or its maintenance label when the epic serves no roadmap item.
@@ -1866,6 +1872,103 @@ export default Plugin.define({
       if (decision && !decision.settled) decisions.close(decision.number, `No longer needed: slice #${issue} was finished or abandoned.`)
     }
 
+    /** Reads of the tickets and PRs named as blockers (ADR 0040), and what they say of a PR about to merge. */
+    const blockerReads = (slug: { owner: string; name: string }) => {
+      const prs = new Map<number, number[]>()
+      const known = new Set<number>()
+      const repo = `repos/${slug.owner}/${slug.name}`
+      const read = (n: number): RepoItem | undefined => {
+        const res = gh(canonical, `api ${repo}/issues/${n} -q '{state, pr: (.pull_request != null), merged: (.pull_request.merged_at != null), body}'`)
+        if (res.code !== 0) return undefined
+        try {
+          const raw = JSON.parse(res.out)
+          if (!raw.state) return undefined
+          const open = String(raw.state).toLowerCase() === "open"
+          if (!raw.pr) return { kind: "issue", open }
+          const pull = gh(canonical, `api ${repo}/pulls/${n} -q '{head: .head.ref, base: .base.ref, author: .user.login}'`)
+          if (pull.code !== 0) return undefined
+          const { head, base, author } = JSON.parse(pull.out)
+          return { kind: "pr", open, merged: raw.merged === true, headRefName: String(head ?? ""), baseRefName: String(base ?? ""), author: String(author ?? ""), body: String(raw.body ?? "") }
+        } catch {
+          return undefined
+        }
+      }
+      const itemState = (n: number): string | undefined => {
+        const blocker = readBlocker(n, read)
+        if (blocker) known.add(n)
+        if (blocker?.tickets) prs.set(n, blocker.tickets)
+        return blocker?.state
+      }
+      // Reads the number itself when no state check has: a gated ticket is
+      // held before its blockers are looked at.
+      const blockerPR = (n: number): number[] | undefined => {
+        if (!known.has(n)) itemState(n)
+        return prs.get(n)
+      }
+      const nativeBlockers = (issue: number) =>
+        // Page by page, so a failure on any later page is an error, never a
+        // shorter list (a blocker past page one must still hold the issue).
+        readNativeBlockers(
+          (page) => gh(canonical, `api '${repo}/issues/${issue}/dependencies/blocked_by?per_page=${NATIVE_PAGE_SIZE}&page=${page}'`),
+          `/${repo}`,
+        )
+      return {
+        itemState,
+        blockerPR,
+        nativeBlockers,
+        waitsFor: (issue: number, pr: number): string[] | "error" => {
+          const info = issueInfo(canonical, issue)
+          if ("error" in info) return "error"
+          return openBlockers({
+            issue,
+            body: info.body,
+            native: nativeBlockers(issue),
+            itemState,
+            blockerPR,
+            delivers: () => {
+              const own = read(pr)
+              if (own?.kind !== "pr") return "error"
+              // GitHub closes issues only for a merge into the default branch.
+              return own.baseRefName === "main" ? closingRefs(own.body) : []
+            },
+          })
+        },
+      }
+    }
+
+    /** Open slices whose PR merged with no record left to close them (ADR 0040). */
+    const leftOpen = (slug: { owner: string; name: string }): { issue: number; pr: number }[] | "error" => {
+      const issues = gh(canonical, "issue list --state open --label slice --limit 500 --json number")
+      if (issues.code !== 0) return "error"
+      try {
+        const records = listSlices<SliceRecord>(canonical)
+        const openSlices = (JSON.parse(issues.out || "[]") as any[]).map((i) => Number(i.number)).filter((n) => !records.some((r) => r.issue === n))
+        if (!openSlices.length) return []
+        const fields = "--json number,headRefName,state,mergedAt,body,isCrossRepository"
+        // Two lists, so a long history never pushes an open PR out of view.
+        const lists = [gh(canonical, `pr list --state open --limit 500 ${fields}`), gh(canonical, `pr list --state merged --base main --limit 1000 ${fields}`)]
+        if (lists.some((l) => l.code !== 0)) return "error"
+        const found = mergedButOpen({
+          openSlices,
+          records,
+          prs: lists.flatMap((l) => JSON.parse(l.out || "[]") as any[]).filter((p) => !p.isCrossRepository || p.state === "OPEN").map((p) => ({
+            number: Number(p.number),
+            headRefName: String(p.headRefName ?? ""),
+            state: String(p.state ?? ""),
+            mergedAt: p.mergedAt || undefined,
+            body: String(p.body ?? ""),
+          })),
+        })
+        // Someone who reopened it after the merge wants it open.
+        return found.filter(({ issue, mergedAt }) => {
+          const events = gh(canonical, `api --paginate 'repos/${slug.owner}/${slug.name}/issues/${issue}/events?per_page=100' -q '.[] | select(.event == "reopened") | .created_at'`)
+          return events.code === 0 && !events.out.split("\n").some((at) => at.trim() > mergedAt)
+        })
+      } catch {
+        return "error"
+      }
+    }
+
     const tickDeps = (slug: { owner: string; name: string }): TickDeps => ({
       now: () => Date.now(),
       options: tickOptions,
@@ -2004,13 +2107,6 @@ export default Plugin.define({
           return "error"
         }
       },
-      nativeBlockers: (issue) =>
-        // Page by page, so a failure on any later page is an error, never a
-        // shorter list (a blocker past page one must still hold the issue).
-        readNativeBlockers(
-          (page) => gh(canonical, `api 'repos/${slug.owner}/${slug.name}/issues/${issue}/dependencies/blocked_by?per_page=${NATIVE_PAGE_SIZE}&page=${page}'`),
-          `/repos/${slug.owner}/${slug.name}`,
-        ),
       workflowRuns: (query) => {
         const filter = "head" in query ? `head_sha=${query.head}&` : ""
         const res = gh(canonical, `api 'repos/${slug.owner}/${slug.name}/actions/runs?${filter}per_page=10'`)
@@ -2054,15 +2150,8 @@ export default Plugin.define({
           return "error"
         }
       },
-      itemState: (number) => {
-        const res = gh(canonical, `api repos/${slug.owner}/${slug.name}/issues/${number} -q '[.state, (if .pull_request then "pr" else "issue" end), (.pull_request.merged_at // "")] | @tsv'`)
-        if (res.code !== 0) return undefined
-        const [state, kind, mergedAt] = res.out.trim().split("\t")
-        if (mergedAt) return "MERGED"
-        // A PR closed without merging did not deliver what it blocked.
-        if (kind === "pr" && state?.toLowerCase() === "closed") return "UNMERGED"
-        return state ? state.toUpperCase() : undefined
-      },
+      ...blockerReads(slug),
+      leftOpen: () => leftOpen(slug),
       start: async (issue) => (await startSlice!({ issue }, { fromTick: true })).content,
       owed: () => readAutopilot(canonical).owed ?? [],
       setOwed: (list) => {
@@ -2111,6 +2200,7 @@ export default Plugin.define({
           return "error"
         }
       },
+      waitsFor: blockerReads(slug).waitsFor,
       prView: (number) => fetchPRView(slug.owner, slug.name, number, canonical),
       projectReviewConfig: () => parseReviewConfig(readFrontMatter(canonical), REVIEW_DEFAULTS),
       issue: (number) => {
@@ -2337,7 +2427,11 @@ export default Plugin.define({
           return outcome
         }
         const owners = ownerLogins(parseReviewConfig(readFrontMatter(canonical), REVIEW_DEFAULTS))
-        if (!/^[1-9]/.test(blocked.out.trim()) && !open.some((i) => needsTriage(i, owners))) {
+        const idle = !/^[1-9]/.test(blocked.out.trim()) && !open.some((i) => needsTriage(i, owners))
+        const slug = idle ? repoSlug() : undefined
+        // A ticket its merged PR left open is work too (ADR 0040); so is
+        // failing to check, which the pass reports.
+        if (idle && !(slug && leftOpen(slug).length)) {
           const labels = await pipelineOnly()
           const outcome = `idle: no slices, nothing ready or blocked, nothing to triage${labels ? `; ${labels}` : ""}`
           updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now(), outcome: outcome.slice(0, 2000) } }))

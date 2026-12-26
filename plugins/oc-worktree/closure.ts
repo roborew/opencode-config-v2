@@ -7,7 +7,7 @@
  *
  * Pure apart from `run`, which runs one `gh` command in the canonical checkout.
  */
-import { parseParentEpic } from "./lib"
+import { closingRefs, parseParentEpic } from "./lib"
 import type { CloseResult } from "./tick"
 
 export type GhRun = (args: string) => { code: number; out: string }
@@ -25,6 +25,25 @@ export function closedSliceComment(pr: number): string {
 
 export function closedEpicComment(slice: number): string {
   return `Every slice under this epic is closed (the last was #${slice}), so the slice tick closed it (ADR 0038).`
+}
+
+/**
+ * Open slices whose own PR merged (by its `slice/<n>-` branch) and that no
+ * record will tear down and close. One with another PR open is still being
+ * worked on.
+ */
+export function mergedButOpen(input: {
+  openSlices: number[]
+  records: { issue: number }[]
+  prs: { number: number; headRefName: string; state: string; mergedAt?: string; body?: string }[]
+}): { issue: number; pr: number; mergedAt: string }[] {
+  const known = new Set(input.records.map((r) => r.issue))
+  return input.openSlices.filter((n) => !known.has(n)).flatMap((issue) => {
+    const own = input.prs.filter((p) => p.headRefName.startsWith(`slice/${issue}-`))
+    if (input.prs.some((p) => p.state.toUpperCase() === "OPEN" && (own.includes(p) || closingRefs(p.body ?? "").includes(issue)))) return []
+    const merged = own.filter((p) => p.mergedAt).sort((a, b) => a.mergedAt!.localeCompare(b.mergedAt!)).at(-1)
+    return merged ? [{ issue, pr: merged.number, mergedAt: merged.mergedAt! }] : []
+  })
 }
 
 type IssueView = { state: string; labels: string[]; body: string }

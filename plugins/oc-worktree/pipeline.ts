@@ -16,7 +16,7 @@ import {
 } from "../oc-pr-monitor/lib"
 import type { PRView } from "../shared/pr-fetch"
 import { QUEUED_LABEL, placeText, queueSession, type QueueDeps, type QueueSession, type QueueView } from "../shared/coderabbit-queue"
-import type { SliceRecord } from "./lib"
+import { closingRefs, dependencyBot, prTickets, type SliceRecord } from "./lib"
 
 /**
  * The stage label pass (ADR 0022, ADR 0023): every tick, every open non-draft
@@ -97,6 +97,8 @@ export interface PipelineDeps {
   /** the project's review block (AGENTS.md front matter in the main checkout) */
   projectReviewConfig(): ReviewConfig
   issue(number: number): IssueState | undefined
+  /** the open tickets blocking `issue`, which hold its PR `pr` from merging (ADR 0040) */
+  waitsFor?(issue: number, pr: number): string[] | "error"
   label(target: "issue" | "pr", number: number, add: string[], remove: string[]): boolean
   /** post a PR comment (the take-over note on a dependency PR) */
   comment?(number: number, body: string): boolean
@@ -118,6 +120,7 @@ export type PipelineStage =
   | "review" // waiting for Claude's review
   | "verify" // waiting for Claude's verification (also: new commits after sign-off)
   | "changes" // Claude asked for changes and the worker is answering
+  | "blocked" // could merge, but a ticket blocking its ticket is still open (ADR 0040)
   | "merge-gate" // Claude's sign-off covers the head: the merge gate decides
   | "owner" // the owner acts: merge gate handed it over, items open, timeout, no Claude stage, or an owner hold
 
@@ -145,11 +148,9 @@ export function waitingText(gate: ThreadGate, queue?: { place: QueueView["place"
     .join(", ")
 }
 
-const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b/gi
-
 /** The issues a PR closes: closing keywords in its body, and a slice/<n>- branch. */
 export function closedIssues(pr: Pick<OpenPR, "body" | "headRefName">): number[] {
-  const found = [...(pr.body ?? "").matchAll(CLOSING)].map((m) => Number(m[1]))
+  const found = closingRefs(pr.body)
   const slice = pr.headRefName.match(/^slice\/(\d+)-/)
   if (slice) found.push(Number(slice[1]))
   return [...new Set(found)].filter((n) => n > 0)
@@ -160,7 +161,7 @@ export function closedIssues(pr: Pick<OpenPR, "body" | "headRefName">): number[]
  * `memory` is the slice's shared Claude memory when there is one (timeouts,
  * a closed stage); an orphaned PR has none, so it never times out.
  */
-export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}, queue?: QueueView, ownerPending = false): PipelinePlan {
+export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memory: ClaudeMemory = {}, queue?: QueueView, ownerPending = false, waitsFor?: () => string[] | "error"): PipelinePlan {
   const labels = new Set(pr.labels ?? [])
   const target = (stage: PipelineStage, label: string, why: string): PipelinePlan => {
     const hold = labels.has(PIPELINE.needsHuman) && label !== PIPELINE.needsHuman && !staleHandoff(pr, config, memory)
@@ -177,15 +178,22 @@ export function planPipeline(pr: PRView, config: ReviewConfig, now: number, memo
     const text = waitingText(reviewers, queue && { place: (n) => queue.place(n), pr: pr.number, now })
     return target("ci", PIPELINE.inReview, reviewers.waiting.length ? `waiting for a review from ${text}` : "waiting for CI and review threads")
   }
-  if (!config.claude) return target("owner", PIPELINE.needsHuman, "this repo has no Claude stage, so the owner merges")
-  if (labels.has("claude:skip")) return target("owner", PIPELINE.needsHuman, "claude:skip: no Claude sign-off, so the owner merges")
+  // A ticket's PR goes in only once the tickets blocking it are closed (ADR
+  // 0040). Read last, so only a PR that could merge now costs the reads.
+  const last = (stage: PipelineStage, label: string, why: string): PipelinePlan => {
+    const open = waitsFor?.() ?? []
+    if (open === "error") return { stage: "unknown", add: [], remove: [], why: "the tickets blocking this one could not be read" }
+    return open.length ? target("blocked", PIPELINE.inReview, `ready, but held until its blocking tickets close: ${open.join(", ")}`) : target(stage, label, why)
+  }
+  if (!config.claude) return last("owner", PIPELINE.needsHuman, "this repo has no Claude stage, so the owner merges")
+  if (labels.has("claude:skip")) return last("owner", PIPELINE.needsHuman, "claude:skip: no Claude sign-off, so the owner merges")
   const gate = claudeGate({ snapshot: pr, reviewer: config.claude, pr: pr.number, now, memory })
   if (gate.action === "wait") {
     return target(gate.phase === "review" ? "review" : "verify", PIPELINE.claudeReview, gate.phase === "review" ? "waiting for the Claude review" : "waiting for Claude's check of the head")
   }
   if (gate.action === "wake" || gate.action === "hold") return target("changes", PIPELINE.changesRequested, "opencode is answering the Claude review")
   const handoff = afterClaude(pr, config, gate)
-  return target(handoff.stage, handoff.label, handoff.why)
+  return last(handoff.stage, handoff.label, handoff.why)
 }
 
 /**
@@ -290,9 +298,7 @@ export function issueMoves(pr: Pick<OpenPR, "body" | "headRefName">, read: (n: n
 // ------------------------------------------------ dependency bots (ADR 0024) --
 
 /** Dependency bots whose PRs go through the pipeline like any other PR. */
-export function dependencyBot(author: string): boolean {
-  return /^(app\/)?(dependabot|renovate)(\[bot\])?$/i.test(author.trim())
-}
+export { dependencyBot }
 
 /** The label a take-over slice issue carries (Dependabot's own label). */
 export const DEPENDENCY_LABEL = "dependencies"
@@ -366,6 +372,16 @@ export function adoptionIssue(pr: Pick<OpenPR, "number" | "headRefName" | "autho
   }
 }
 
+function waitsForAll(tickets: number[], read: (n: number) => string[] | "error"): string[] | "error" {
+  const open = new Set<string>()
+  for (const t of tickets) {
+    const found = read(t)
+    if (found === "error") return "error"
+    for (const n of found) open.add(n)
+  }
+  return [...open]
+}
+
 /** The stage label for a dependency-bot PR opencode took over: its fix is under way in a slice. */
 function adoptedPlan(pr: PRView, issue: number): PipelinePlan {
   const labels = new Set(pr.labels ?? [])
@@ -423,7 +439,8 @@ export async function pipelinePass(deps: PipelineDeps, options: { includeOwned?:
     queue?.observe(pr, config)
     // A slice's unanswered owner feedback holds its stage here too (ADR 0036).
     const ownerPending = record?.ownerFeedbackSince !== undefined && pendingOwnerFeedback(pr, ownerLogins(config), record.ownerFeedbackSince).length > 0
-    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue, ownerPending)
+    const tickets = record ? [record.issue] : prTickets(listed)
+    let plan = planPipeline(pr, config, now, record?.claude ?? {}, queue, ownerPending, deps.waitsFor && (() => waitsForAll(tickets, (n) => deps.waitsFor!(n, listed.number))))
     // claude:skip keeps a dependency PR with the owner: it is never taken over.
     if (depBot && !record && deps.adoptions && plan.stage !== "unknown" && !pr.labels?.includes("claude:skip") && !listed.labels.includes("claude:skip")) {
       adoptions ??= deps.adoptions()

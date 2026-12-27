@@ -72,7 +72,8 @@
      A blocker can also be in-flight work from another epic that changes the
      same files (ADR 0029), or a `question` issue for a decision the owner still
      has to make (ADR 0030). Never launch, go-live or roadmap order (ADR 0041):
-     only a slice that switches something on for real customers waits for launch.
+     only a slice that switches something on for real customers waits for launch,
+     written `- External: launch`. The tick holds it until the owner deletes that line.
      One plain `- #N` per line; notes go elsewhere.
      A slice with any open blocker is labelled status:blocked (the slice tick flips it
      to status:ready once every blocker is closed); never leave it with no status label. -->

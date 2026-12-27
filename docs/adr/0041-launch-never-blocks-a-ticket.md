@@ -25,7 +25,9 @@ launch blocks none of it. Switching on live payments is the exception.
 2. **A blocker is something the slice needs:** another ticket's code, an owner
    decision (ADR 0030), or in-flight work on the same files (ADR 0029).
 3. **The exception is the switch itself.** A slice that turns something on for
-   real customers (live payments, production activation) waits for launch.
+   real customers (live payments, production activation) waits for launch. It
+   says so with `- External: launch` under "Blocked by", a gate the tick never
+   clears itself (ADR 0037); the owner deletes the line at launch.
 4. **Plan corrects old lines.** When it meets a **Depends on** that is only
    timing, it ignores that part, says so, and fixes it on the next doc PR.
 

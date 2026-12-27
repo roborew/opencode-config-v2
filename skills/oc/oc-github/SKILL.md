@@ -71,7 +71,9 @@ breakdown approval but still need their complete issue.
 3. Record dependencies as GitHub blocking relationships where available;
    otherwise as the "Blocked by" section of the body. A blocker is always a
    ticket, never a PR: name the ticket the PR closes (ADR 0040). Launch,
-   go-live and roadmap order are never blockers (ADR 0041).
+   go-live and roadmap order are never blockers (ADR 0041), except on a slice
+   that itself switches something on for real customers (live payments,
+   production activation): write `- External: launch` there.
 4. Append `- #<n> — <title>` to the epic issue's Slices section (`gh issue edit
    <epic> --body-file`) as each slice is created. Before closing a source slice,
    verify every deferred requirement now exists in its named target's

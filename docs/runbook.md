@@ -222,6 +222,11 @@ reports it and comments once asking for the ticket. When a PR has merged but
 its ticket is still open and no slice record is left to finish it, the tick
 closes the ticket. Reopen it if you want it open: the tick leaves it then.
 
+**Launch never blocks a ticket** (ADR 0041). Launch and go-live are your own
+marker for having enough features. Plan never records them, or the roadmap's
+order, as a blocker; features are built behind a flag or against test payments.
+Only the step that switches something on for real customers waits for launch.
+
 **Decisions only you can make** (ADR 0030) never arrive as a pop-up in Build.
 A blocked slice that needs you gets its own issue labelled `question`: what is
 being built, what happened, the options with their consequences, and a

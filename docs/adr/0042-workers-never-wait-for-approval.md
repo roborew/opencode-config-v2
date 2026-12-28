@@ -7,8 +7,9 @@ Status: proposed (2026-12-28). Amends the Build permissions in
 
 Build's shell rule was `*` ask with a short allow list. `grep`, `sed`, `cat`
 and `git branch` were not on it, so a worker stopped at one of its first
-commands until an OpenCode app approved it. While an app was connected that
-took seconds. From 26 to 28 December 2026 nobody was: 29 commands were held
+commands until an OpenCode app approved it. The desktop app did that by itself
+("Auto-accept permissions"), so nobody saw a prompt, and it stopped whenever
+the Mac slept. From 26 to 28 December 2026 that was most of the time: 29 commands were held
 for more than 15 minutes, some for a day, across 15 slices in three projects.
 The stall checker then reported working slices as stuck.
 
@@ -23,6 +24,8 @@ The stall checker then reported working slices as stuck.
    - merging or approving a PR, and changing GitHub credentials, secrets,
      releases, workflows or repository settings;
    - reading `.env` files or printing the environment;
+   - running tests or type checks outside the sandbox, where project code would
+     run next to the server's secrets;
    - deleting the checkout, the worktree, the home directory or `.git`.
 3. **The refusal reads the whole command.** `command-guard.ts` runs in the
    `execute.before` hook that already guards the main checkout, so
@@ -41,5 +44,4 @@ The stall checker then reported working slices as stuck.
   the container can. The Docker socket and the secrets in the container's
   environment are the real exposure, and only the server setup can remove them.
   GitHub's rules on `main` protect that branch.
-- Tests on the host stay an instruction, not a refusal.
 - Rejected: a longer allow list. One missed command stalls a slice again.

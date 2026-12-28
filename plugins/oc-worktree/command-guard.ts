@@ -17,6 +17,21 @@ const SHELLS = new Set(["sh", "bash", "zsh", "dash"])
 const READERS = new Set(["cat", "head", "tail", "less", "more", "sed", "awk", "grep", "egrep", "rg", "cut", "sort", "strings", "xxd", "base64", "cp", "source", ".", "tee", "bat", "nl", "tac"])
 const HOST_ADMIN = new Set(["sudo", "su", "doas", "ssh", "scp", "sftp", "nsenter", "chroot"])
 
+const RUNNERS = new Set(["pytest", "vitest", "jest", "rspec", "playwright", "mypy", "tox", "nox"])
+/** `uv run pytest`, `pnpm exec vitest`, `bundle exec rspec`, `python -m pytest`, `npm test`: the tool that really runs. */
+function runsTests(cmd: string, rest: string[]): boolean {
+  if (RUNNERS.has(cmd)) return !rest.some((a) => a === "--version" || a === "--help")
+  const words = rest.filter((a) => !a.startsWith("-"))
+  if (/^python[\d.]*$/.test(cmd)) return rest[0] === "-m" && (RUNNERS.has(rest[1] ?? "") || rest[1] === "unittest")
+  if (["npm", "pnpm", "yarn", "bun"].includes(cmd) && (/^(test|t)(:|$)/.test(words[0] ?? "") || (words[0] === "run" && /^test(:|$)/.test(words[1] ?? "")))) return true
+  if (["rails", "rake", "vp"].includes(cmd) && /^test(:|$)/.test(words[0] ?? "")) return true
+  if (["uv", "uvx", "npx", "bunx", "npm", "pnpm", "yarn", "bun", "bundle", "poetry"].includes(cmd)) {
+    const [next, ...more] = ["run", "exec", "x", "dlx"].includes(words[0] ?? "") ? words.slice(1) : words
+    return next !== undefined && next !== cmd && runsTests(basename(next), [...more, ...rest.filter((a) => a === "--version" || a === "--help")])
+  }
+  return false
+}
+
 const mainRef = (ref: string) => /^(refs\/heads\/)?(main|master)$/.test(ref)
 const short = (arg: string, letter: string) => new RegExp(`^-[A-Za-z]*${letter}[A-Za-z]*$`).test(arg)
 const envFile = (word: string) => /^\.env(\..+)?$/.test(basename(word)) && !/\.(example|sample|template|dist)$/.test(word)
@@ -89,6 +104,7 @@ function segmentProblem(words: string[], cwd: string, opts: GuardOptions, depth:
   if (cmd === "deploy" || cmd.startsWith("deploy.") || cmd.startsWith("deploy-")) return "deploys; the owner does that"
   if (cmd === "just" && rest.some((a) => /^(deploy|import-env)/.test(a))) return "deploys or imports secrets; the owner does that"
   if (["npm", "pnpm", "yarn", "bun"].includes(cmd) && rest.find((a) => !a.startsWith("-")) === "publish") return "publishes a package"
+  if (runsTests(cmd, rest)) return "runs tests or checks outside the sandbox, next to the server's own secrets; use sandbox_test, sandbox_check or sandbox_gate"
   if (cmd === "infisical") return "reads secrets"
   if (cmd === "printenv" || (cmd === "export" && rest.every((a) => a === "-p"))) return "prints every secret in the environment"
   // The first word after grep, sed or awk is a pattern, not a file.

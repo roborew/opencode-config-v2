@@ -9,6 +9,8 @@ describe("code-index agent guidance", () => {
   it("is conditional on the tools being present and names the right tools", () => {
     expect(section).not.toBe("")
     expect(section).toMatch(/If `code-index_\*` tools are present/)
+    // Workers only see them through `execute`; the prefix alone was never used.
+    expect(section).toContain('tools["code-index"].search_graph(')
     for (const tool of ["index_status", "index_repository", "search_graph", "trace_path", "grep"]) {
       expect(section).toContain(tool)
     }

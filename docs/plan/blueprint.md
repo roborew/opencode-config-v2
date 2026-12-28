@@ -207,8 +207,8 @@ build spend no longer draws on the Go Plus allowance. On 2026-12-17
 - **Job:** Build → Verify → Review → Ship for one slice (`/build #N` in a slice worktree), or coordinate slices (`/build` in the main checkout).
 - **Permissions:**
   - edit `*` allow (within the session directory)
-  - shell `*` ask; shell allow for `git add*|git commit*|git status*|git diff*|git log*|git push -u origin slice/*`, `gh pr *`, `gh issue list*|view|edit|comment|close*`. Tests run only through `oc-sandbox`.
-  - shell deny for `docker*`, `sandbox*`, `git push --force*`, `git push * main`, `git reset --hard*`, `rm -rf /*`
+  - shell `*` allow, never "ask": workers run unattended (ADR 0042). Tests run only through `oc-sandbox`.
+  - shell deny for the plain spellings of docker, sandbox, deploys, force-pushes, pushes to `main`, hard resets, `sudo` and `ssh`; `oc-worktree`'s command guard refuses the rest (ADR 0042)
   - skill `*` deny; then skill allow for: using-agent-skills, oc-build-gateway, incremental-implementation, test-driven-development, context-engineering, source-driven-development, doubt-driven-development, frontend-ui-engineering, api-and-interface-design, browser-testing-with-devtools, debugging-and-error-recovery, code-review-and-quality, code-simplification, security-and-hardening, performance-optimization, git-workflow-and-versioning, ci-cd-and-automation, deprecation-and-migration, documentation-and-adrs, observability-and-instrumentation, constraint-driven-development, shipping-and-launch, oc-worktree, oc-sandbox, oc-github, oc-pr-monitor
   - subagent allow `code-reviewer`, `security-auditor`, `explore`
 - **System prompt outline:**

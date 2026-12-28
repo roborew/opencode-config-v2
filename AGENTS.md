@@ -45,17 +45,22 @@ Core rules in every mode:
 ## Code index (when available)
 
 On the server, a local `code-index` MCP (codebase-memory-mcp) is attached; on the
-Mac it is absent. If `code-index_*` tools are present:
+Mac it is absent. When it is attached, use it before searching by hand. Its tools
+appear either as `code-index_<tool>` or, inside the `execute` tool, as
+`tools["code-index"].<tool>(…)`, for example
+`tools["code-index"].search_graph({ project, query: "where invites are sent" })`.
 
-- Once per repo or slice worktree, call `index_status`; if the project is
-  missing, call `index_repository` with the repo's absolute path. A refresh loop
+- At the start of work in a repo or slice worktree, call `index_status`; if the
+  project is missing, call `index_repository` with the worktree's absolute path
+  (it takes about a second). Every later call needs that project's name. A refresh loop
   keeps indexed projects current and drops removed worktrees, so don't re-index
   by hand.
 - For "where is…" and "how does… work" questions, use `search_graph` with `query`
   first. For structure (callers, callees, call paths), use `search_graph` with
   `name_pattern`, then `trace_path`. Read the files these point to first. The
   index has its own ignore rules, so if results look incomplete or a
-  `code-index_*` call fails, fall back to `glob`, `grep` and file reads.
+  call fails, fall back to the built-in `glob`, `grep` and `read` tools.
+- Explore with those built-in tools, not with `grep`, `sed` or `cat` in the shell.
 - Use `grep` for literal text (strings, config keys, error messages).
 
 If the tools are absent, carry on with `grep` and file reads as usual. The index

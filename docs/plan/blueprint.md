@@ -208,7 +208,7 @@ build spend no longer draws on the Go Plus allowance. On 2026-12-17
 - **Permissions:**
   - edit `*` allow (within the session directory)
   - shell `*` allow, never "ask": workers run unattended (ADR 0042). Tests run only through `oc-sandbox`.
-  - shell deny for `docker*`, `sandbox*`, `just import-env*`, `just deploy*`, `deploy*`, force-pushes, pushes to `main`, `git reset --hard*`, `rm -rf /*`, `sudo`, `ssh`, and `gh auth|secret|repo|release|workflow run`
+  - shell deny for the plain spellings of docker, sandbox, deploys, force-pushes, pushes to `main`, hard resets, `sudo` and `ssh`; `oc-worktree`'s command guard refuses the rest (ADR 0042)
   - skill `*` deny; then skill allow for: using-agent-skills, oc-build-gateway, incremental-implementation, test-driven-development, context-engineering, source-driven-development, doubt-driven-development, frontend-ui-engineering, api-and-interface-design, browser-testing-with-devtools, debugging-and-error-recovery, code-review-and-quality, code-simplification, security-and-hardening, performance-optimization, git-workflow-and-versioning, ci-cd-and-automation, deprecation-and-migration, documentation-and-adrs, observability-and-instrumentation, constraint-driven-development, shipping-and-launch, oc-worktree, oc-sandbox, oc-github, oc-pr-monitor
   - subagent allow `code-reviewer`, `security-auditor`, `explore`
 - **System prompt outline:**

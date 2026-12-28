@@ -210,6 +210,7 @@ describe("main-checkout guard", () => {
     await expect(call("plan", "git checkout -b spec/app-layout")).rejects.toThrow(/refused this command.*creates a branch.*docpr_publish/s)
     await expect(call("plan", "gh pr diff 194 > PR194.diff")).rejects.toThrow(/temp directory outside the repo/)
     await expect(call("worker", "git commit -m 'feat: x'")).resolves.toBeUndefined()
+    await expect(call("worker", "git -C . push -uf origin slice/7-demo")).rejects.toThrow(/force-pushes.*slice_block/s)
     await expect(call("plan", "git status")).resolves.toBeUndefined()
     await expect(call("plan", "git checkout -b x", "read")).resolves.toBeUndefined()
   })

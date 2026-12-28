@@ -14,20 +14,32 @@ The stall checker then reported working slices as stuck.
 
 ## Decision
 
-1. **Build allows every shell command it does not refuse.** `*` is allow and no
-   Build shell rule is "ask".
-2. **The refusals stay, and cover more spellings:** docker, the sandbox,
-   deploys, secret import, hard resets, force-pushes in any position, and
-   pushes to main (`HEAD:main` too).
-3. **New refusals:** `sudo`, `ssh`, and `gh auth`, `secret`, `repo`, `release`
-   and `workflow run`. No worker needs them. A refused command fails at once,
-   so the worker can carry on.
-4. **Plan keeps "ask".** The owner is in that chat.
+1. **A command runs or is refused; it is never held.** Build's shell `*` is
+   allow and no Build shell rule is "ask".
+2. **What is refused:**
+   - Docker and the sandbox by hand, `sudo`, `ssh` and the like;
+   - deploys, secret imports and publishing a package;
+   - force-pushes, pushes to main, deleting remote branches, hard resets;
+   - merging or approving a PR, and changing GitHub credentials, secrets,
+     releases, workflows or repository settings;
+   - reading `.env` files or printing the environment;
+   - deleting the checkout, the worktree, the home directory or `.git`.
+3. **The refusal reads the whole command.** `command-guard.ts` runs in the
+   `execute.before` hook that already guards the main checkout, so
+   `git -C dir push -uf` and `bash -c "docker …"` are caught too. The config
+   keeps the plain spellings as a second layer. The guard covers every session
+   in the project, Plan included.
+4. **A person is asked through the board, not a pop-up.** The refusal tells the
+   worker to find another way, or to call `slice_block` with the reason; the
+   coordinator then asks the owner (ADR 0030). The other slices carry on.
+5. **Plan keeps "ask"** for the rest. The owner is in that chat.
 
 ## Consequences
 
 - Workers keep going with no app connected.
-- A refusal matches text, so it guards against mistakes, not a determined
-  bypass. GitHub's rules on `main` (required checks, no force-push, no
-  deletion) are the real protection there.
+- This catches mistakes, not a determined bypass: a script can still do what
+  the container can. The Docker socket and the secrets in the container's
+  environment are the real exposure, and only the server setup can remove them.
+  GitHub's rules on `main` protect that branch.
+- Tests on the host stay an instruction, not a refusal.
 - Rejected: a longer allow list. One missed command stalls a slice again.

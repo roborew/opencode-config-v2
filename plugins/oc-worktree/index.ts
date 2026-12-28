@@ -56,6 +56,7 @@ import { blockKey, decisionBody, decisionGuide, decisionMarker, decisionTitle, Q
 import { closeDeliveredSlice, mergedButOpen } from "./closure"
 import { LABEL_SPECS, TICK_DEFAULTS, parseRunJobs, parseWorkflowRuns, runTick, workerPauseText, type TickDeps, type TickOptions } from "./tick"
 import { publishDocPR, type DocPRInput } from "./doc-pr"
+import { riskyCommand, riskyMessage } from "./command-guard"
 import { guardMessage, inMainCheckout, mainCheckoutViolation } from "./main-guard"
 import { mainSyncNote, syncMainCheckout } from "./main-sync"
 import { autopilotOff, listSlices, readAutopilot, readSlice, removeSlice, tryTickLock, updateAutopilot, updateSlice } from "../shared/slice-store"
@@ -190,6 +191,12 @@ export default Plugin.define({
         if (problem) {
           console.log(`[oc-worktree] guard refused in ${cwd}: ${problem}`)
           throw new Error(guardMessage(problem, canonical))
+        }
+        // Never held for approval: refused with a reason, or run (ADR 0042).
+        const risky = riskyCommand(command, { cwd, canonical, worktreeRoot })
+        if (risky) {
+          console.log(`[oc-worktree] refused a risky command in ${cwd}: ${risky}`)
+          throw new Error(riskyMessage(risky))
         }
       })
     } catch (error: any) {

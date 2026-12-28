@@ -66,3 +66,25 @@ DeepSeek on Zen, checked 2026-12-09:
   session's logs after deploying.
 - If Go's DeepSeek route proves stable again, moving back is a decision on cost,
   not on a config limitation.
+
+## Amendment (2026-12-28, proposed): limit the whole request
+
+From about 13:00 on 26 Dec workers in all three projects went quiet for hours
+without an error, and again on 27 Dec after a rebuild and restart. The cause is
+not proven: the model settings had not changed since this ADR. DeepSeek
+requests that never finish are one suspect, and `chunkTimeout` alone does not
+cover them. It says nothing about a request still waiting for its headers (10
+minutes for DeepSeek, then retries) and OpenCode has no limit on the whole
+request unless one is set
+([provider docs](https://opencode.ai/docs/providers/),
+[anomalyco/opencode#70482](https://github.com/anomalyco/opencode/issues/70482),
+a 62-minute hang).
+
+So the Zen provider also gets `headerTimeout: 180000` and `timeout: 1200000`.
+With up to three retries, a request that never answers fails in about 12
+minutes instead of 40. One that keeps its stream open is cut at 20 minutes per
+attempt. The limits apply to every Zen model, and a real turn longer than 20
+minutes would be cut and retried; raise `timeout` if that is ever seen.
+
+This makes a stalled request fail; it does not make a failing provider work. If
+DeepSeek on Zen is what stalls, the fix is another model for `build`.

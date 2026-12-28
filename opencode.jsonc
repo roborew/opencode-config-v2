@@ -58,11 +58,16 @@
   // between streamed chunks, then retries up to three times, so a stalled
   // DeepSeek stream can hang a build for most of an hour. DeepSeek streams its
   // reasoning, so a 3-minute silent gap means the stream is dead: fail it and
-  // let the built-in retry start a fresh request. Header wait keeps its default.
+  // let the built-in retry start a fresh request. The other two limits close the
+  // gaps that one leaves: `headerTimeout` a request that never starts answering
+  // (default 10 minutes for DeepSeek), `timeout` a stream that stays open without
+  // finishing (no default at all). 20 minutes is far above a normal turn.
   "providers": {
     "opencode": {
       "settings": {
-        "chunkTimeout": 180000
+        "headerTimeout": 180000,
+        "chunkTimeout": 180000,
+        "timeout": 1200000
       }
     }
   },

@@ -25,7 +25,7 @@ Never write app code or require a switch to Build for PRD or spec files, decisio
 When the user names a roadmap item (`/plan 2.3`), asks for the next one (`/plan roadmap`, "build the next roadmap stage"), or Define needs a roadmap:
 
 1. Read `docs/roadmap/README.md`. If it is missing, say so; offer to write one from this skill's `templates/roadmap.md` (on a doc PR, approved like a spec) or to continue from a named PRD. Never invent the order.
-2. Pick the item: the one named, or the first `planned` or `in-progress` item whose **Depends on** items are all `shipped`. Say which item and why.
+2. Pick the item: the one named, or the first `planned` or `in-progress` item whose **Depends on** items are all `shipped`. Say which item and why. Launch, go-live and roadmap order are not dependencies (ADR 0041): when a **Depends on** line names one only as timing ("after go-live", or an item whose code this item does not use), ignore that part, say so, and correct the line on the item's next doc PR.
 3. Resolve its trail and show it before acting: item → each PRD in `docs/prd/` → each spec the PRD lists → the ADRs each spec names → existing epics for each module. A pre-ADR-0026 combined spec counts as PRD and spec.
 4. **Stop on a gap, and name it.** A link that points to a file or issue that does not exist, an approved spec with no Modules table, or an epic that names no spec is reported with the file and the missing link; never search `docs/` and guess. Offer the step that closes the gap. Work that simply hasn't been written yet (an item with no PRD, a PRD whose specs are still to come) is not a gap: it is the next step below.
 5. Continue at the first unfinished step: no PRD → Define the PRD; PRD without spec → Define the spec; approved spec without epics → create the epics; epics without an approved breakdown → **Plan slices**, one epic at a time.
@@ -88,7 +88,7 @@ For every slice provide:
 
 - title, implementation scope, and testable acceptance criteria;
 - the workflow's **Files likely touched** (regenerated files included) and **Estimated scope**; a slice over 15 files is split where a vertical split exists, and one over 20 is always broken down before the breakdown is shown;
-- blockers and dependency order;
+- blockers and dependency order. A blocker is only a ticket whose **code or decision this slice needs** (or in-flight work on the same files, below). Launch, go-live, a release date, the roadmap's order or phase, and an epic that is merely planned first are never blockers (ADR 0041): build the slice now, behind its flag or against test-mode services such as Stripe test payments. Only a slice that itself switches something on for real customers (live payments, production activation) waits for launch: give it a `- External: launch` line, which holds it until the owner deletes the line;
 - `area:<app>` for every logical component touched, plus applicable `area:db` / `area:infra`;
 - contract-change status, `risk:security` where applicable, and the flag plan;
 - a compact **Lifecycle workflows** declaration: additional contextual Addy workflows and reasons, with declared judgment triggers explicitly considered. Do not list the standard core or add a 25-item checklist;

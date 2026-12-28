@@ -29,7 +29,9 @@
 - **PRD:** {{prd_links}}
   <!-- docs/prd/<slug>.md, one per line; "none yet" until Define writes it -->
 - **Depends on:** {{depends_on}}
-  <!-- other item ids, or "none" -->
+  <!-- other item ids whose code this item needs, or "none". Never launch,
+       go-live or an item that is only planned first (ADR 0041): the order of
+       the items already says that, and a line here holds the work back. -->
 - **Target:** {{target_date}}
   <!-- YYYY-MM-DD, or "none yet". Becomes the item's GitHub milestone due
        date (ADR 0027). Only a date the owner has given; never invent one. -->

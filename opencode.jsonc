@@ -250,74 +250,12 @@
           "resource": "*",
           "effect": "allow"
         },
+        // Workers run with nobody watching, so a command is allowed or refused,
+        // never held for approval: an "ask" stops the slice until an app
+        // connects (ADR 0042). The refusals below win: the last match counts.
         {
           "action": "shell",
           "resource": "*",
-          "effect": "ask"
-        },
-        {
-          "action": "shell",
-          "resource": "git add*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "git commit*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "git status*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "git diff*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "git log*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "git fetch*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "git push -u origin slice/*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "gh pr *",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "gh issue comment*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "gh issue list*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "gh issue view*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "gh issue edit*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "gh issue close*",
           "effect": "allow"
         },
         {
@@ -347,7 +285,27 @@
         },
         {
           "action": "shell",
-          "resource": "git push --force*",
+          "resource": "git push *--force*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push -f*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * -f*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * +*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push *:main*",
           "effect": "deny"
         },
         {
@@ -363,6 +321,41 @@
         {
           "action": "shell",
           "resource": "rm -rf /*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "sudo *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "ssh *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "gh auth *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "gh secret *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "gh repo *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "gh workflow run*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "gh release *",
           "effect": "deny"
         },
         {

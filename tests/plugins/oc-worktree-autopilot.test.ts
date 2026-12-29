@@ -41,16 +41,20 @@ describe("autopilotOff", () => {
     const old = { paused: false, resumedAt: now - 5 * H, resumedBoot: now - 6 * H, lastTick: { at: now - H, outcome: "off since the server restarted; pipeline labels: x" } }
     expect(autopilotOff(old, now)).toBe("off since the server restarted")
     expect(noteBoot(old, now)).toBe(old)
-    expect(autopilotOff({ ...old, resumedAt: now }, now)).toBeUndefined()
+    expect(autopilotOff({ ...old, keepsOn: true }, now)).toBeUndefined()
   })
 
   it("holds after three restarts within two hours, until two hours after the last", () => {
-    const held = { paused: false, restarts: [now - 1.5 * H, now - H, now] }
-    expect(autopilotOff(held, now)).toMatch(/^holding until .*restarted 3 times/)
+    const held = noteBoot({ paused: false, resumedBoot: now - H, restarts: [now - 1.5 * H, now - H] }, now)
+    expect(autopilotOff(held, now)).toMatch(/^holding until .*restarted 3 or more times/)
     expect(autopilotOff(held, now + 2 * H - 1)).toMatch(/^holding/)
     expect(autopilotOff(held, now + 2 * H)).toBeUndefined()
-    expect(autopilotOff({ paused: false, restarts: [now - H, now] }, now)).toBeUndefined()
-    expect(autopilotOff({ paused: false, restarts: [now - 2 * H, now - H, now] }, now)).toBeUndefined()
+    expect(autopilotOff(noteBoot({ paused: false, restarts: [now - H] }, now), now)).toBeUndefined()
+    expect(autopilotOff(noteBoot({ paused: false, restarts: [now - 2 * H, now - H] }, now), now)).toBeUndefined()
+    // A later restart during the hold extends it, though the last three now span more than two hours.
+    const again = noteBoot(held, now + 1.6 * H)
+    expect(again.heldUntil).toBe(now + 3.6 * H)
+    expect(autopilotOff(again, now + 3 * H)).toMatch(/^holding/)
   })
 })
 
@@ -211,8 +215,34 @@ describe("after a server restart (ADR 0043)", () => {
     const { canonical, tick, ctx } = await withWorker()
     await tick("on")
     const now = Date.now()
-    updateAutopilot(canonical, (s) => ({ ...s, restarts: [now - 4 * H, now - 3.5 * H, now - 3 * H], workersOwedResume: true }))
+    updateAutopilot(canonical, (s) => ({ ...s, heldUntil: now - H, workersOwedResume: true }))
     await tick("run")
     expect(sent(ctx, "worker-5", /^RESUME \(OpenCode restarted/)).toBe(1)
+  })
+
+  it("tries again next tick when a worker or the coordinator could not be told", async () => {
+    const { canonical, tick, ctx } = await withWorker()
+    writeSlice(canonical, { issue: 6, title: "y", labels: [], branch: "slice/6-y", directory: canonical, sessionID: "worker-6", state: "building", createdAt: 1 } as any)
+    await tick("on")
+    restart(canonical)
+    const failing = new Set(["worker-5", "build-1"])
+    ;(ctx.session.prompt as any).mockImplementation(async (p: any) => {
+      if (failing.delete(p.sessionID)) throw new Error("busy")
+      return undefined
+    })
+    await tick("run")
+    await tick("run")
+    await tick("run")
+    // One failed try and one that arrived; the worker that was reached is told once.
+    expect(sent(ctx, "worker-5", /^RESUME \(OpenCode restarted/)).toBe(2)
+    expect(sent(ctx, "worker-6", /^RESUME \(OpenCode restarted/)).toBe(1)
+    expect(sent(ctx, "build-1", /^OpenCode restarted/)).toBe(2)
+  })
+
+  it("a tick from before /autopilot on cannot switch it off again by finishing late", async () => {
+    const { canonical, tick } = await withWorker()
+    await tick("on")
+    updateAutopilot(canonical, (s) => ({ ...s, lastTick: { at: Date.now() + 1000, outcome: "off since the server restarted" } }))
+    expect((await tick("status")).content).toMatch(/^autopilot: ON \(/)
   })
 })

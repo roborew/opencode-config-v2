@@ -2350,35 +2350,44 @@ export default Plugin.define({
     /** This server process's start time: a new one is a restart (ADR 0043). */
     const serverStart = () => Date.now() - process.uptime() * 1000
 
-    /** Prompt the live worker of every slice still being built or reviewed; returns how many were told. */
-    const tellWorkers = async (text: string, startedBefore = Infinity): Promise<number> => {
+    /** Prompt the live worker of every slice still being built or reviewed (of `only`, when given). */
+    const tellWorkers = async (text: string, only: (record: SliceRecord) => boolean = () => true): Promise<{ told: number; failed: number[] }> => {
       let told = 0
+      const failed: number[] = []
       for (const record of listSlices<SliceRecord>(canonical)) {
         if (record.state === "blocked" || record.state === "ready" || record.terminal || !record.sessionID) continue
-        if (record.createdAt >= startedBefore) continue
+        if (!only(record)) continue
         try {
           if (!(await sessionAlive(record.sessionID))) continue
           await ctx.session.prompt({ sessionID: record.sessionID as any, text, delivery: "queue" } as any)
           told++
         } catch (error: any) {
+          failed.push(record.issue)
           console.error(`[oc-worktree] could not tell the worker of #${record.issue}: ${error?.message ?? error}`)
         }
       }
-      return told
+      return { told, failed }
     }
 
     /** Tell the coordinator that a restart happened and what the autopilot does about it (ADR 0043). */
-    const tellRestart = async (state: ReturnType<typeof readAutopilot>) => {
+    const tellRestart = async () => {
+      let claimed = false
+      const state = updateAutopilot(canonical, (s) => {
+        claimed = s.coordinatorOwedNotice === true
+        return { ...s, coordinatorOwedNotice: undefined }
+      })
+      if (!claimed) return
       const until = autopilotHeldUntil(state, Date.now())
       const text = until
         ? `Autopilot is HOLDING in this project: ${autopilotOff(state, Date.now())}. It carries on by itself then if OpenCode stays up; /autopilot on starts it now. Tell the user to check why OpenCode keeps restarting.`
         : "OpenCode restarted. Autopilot was on in this project, so it carries on; running workers are told to continue."
       console.log(`[oc-worktree] tick ${canonical}: ${text}`)
-      if (!state.coordinatorSessionID) return
+      if (!state.coordinatorSessionID || !(await sessionAlive(state.coordinatorSessionID))) return
       try {
         await ctx.session.prompt({ sessionID: state.coordinatorSessionID as any, text: `${text}\n\n${STATUS_ONLY}`, delivery: "queue" } as any)
       } catch (error: any) {
-        console.error(`[oc-worktree] tick: restart notice failed: ${error?.message ?? error}`)
+        console.error(`[oc-worktree] tick: restart notice failed, tried again next tick: ${error?.message ?? error}`)
+        updateAutopilot(canonical, (s) => (s.paused === false ? { ...s, coordinatorOwedNotice: true } : s))
       }
     }
 
@@ -2399,12 +2408,12 @@ export default Plugin.define({
       if (action === "pause" || action === "resume") {
         updateAutopilot(canonical, (state) =>
           action === "pause"
-            ? { ...state, paused: true, pausedAt: Date.now(), resumedAt: undefined, resumedBoot: undefined, restarts: undefined, workersOwedResume: undefined }
-            : { ...state, paused: false, pausedAt: undefined, resumedAt: Date.now(), resumedBoot: serverStart(), restarts: undefined, workersOwedResume: undefined },
+            ? { ...state, paused: true, pausedAt: Date.now(), resumedAt: undefined, resumedBoot: undefined, restarts: undefined, heldUntil: undefined, workersOwedResume: undefined, coordinatorOwedNotice: undefined }
+            : { ...state, paused: false, pausedAt: undefined, resumedAt: Date.now(), resumedBoot: serverStart(), keepsOn: true, restarts: undefined, heldUntil: undefined, workersOwedResume: undefined, coordinatorOwedNotice: undefined },
         )
         // Workers are paused and resumed here, with the time in each message,
         // so a late PAUSE never outlives the RESUME after it (ADR 0037).
-        const told = await tellWorkers(workerPauseText(action, Date.now()))
+        const { told } = await tellWorkers(workerPauseText(action, Date.now()))
         if (action === "pause") {
           return `autopilot OFF for this project: no new tick starts until /autopilot on, and a pass already running stops before its next slice or start (it finishes the one step it is on). ${told} worker(s) told to pause after the step they are on; /autopilot on resumes them.`
         }
@@ -2417,14 +2426,9 @@ export default Plugin.define({
         state = readAutopilot(canonical)
         const boot = serverStart()
         if (noteBoot(state, boot) !== state) {
-          let first = false
-          state = updateAutopilot(canonical, (current) => {
-            const next = noteBoot(current, boot)
-            first = next !== current
-            return next
-          })
-          if (first) await tellRestart(state)
+          state = updateAutopilot(canonical, (current) => noteBoot(current, boot))
         }
+        if (state.coordinatorOwedNotice) await tellRestart()
       } catch (error: any) {
         // Never take an unreadable pause flag for "running".
         return `failed: the autopilot state could not be read (${error?.message ?? error}); nothing done`
@@ -2481,18 +2485,20 @@ export default Plugin.define({
         // tick took over), it stops before its next slice or start.
         const paused = deps.paused
         deps.paused = () => !release.holds() || paused()
-        // Claimed before it is sent, so a worker is told once per restart; one
-        // that is missed is nudged by the heartbeat (ADR 0037).
-        let owed = false
+        // Claimed before it is sent, so a worker is told once per restart. One
+        // whose prompt fails is tried again next tick.
+        let owed: true | number[] | undefined
         if (state.workersOwedResume) {
           updateAutopilot(canonical, (s) => {
-            owed = s.workersOwedResume === true
+            owed = s.workersOwedResume
             return { ...s, workersOwedResume: undefined }
           })
         }
         if (owed) {
           const boot = state.resumedBoot ?? serverStart()
-          const told = await tellWorkers(workerRestartText(boot), boot)
+          const list = owed as true | number[]
+          const { told, failed } = await tellWorkers(workerRestartText(boot), (r) => r.createdAt < boot && (list === true || list.includes(r.issue)))
+          if (failed.length) updateAutopilot(canonical, (s) => (s.paused === false && !s.workersOwedResume ? { ...s, workersOwedResume: failed } : s))
           console.log(`[oc-worktree] tick ${canonical}: restarted; ${told} worker(s) told to carry on`)
         }
         const report = await runTick(deps)

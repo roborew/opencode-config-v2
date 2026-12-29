@@ -23,11 +23,11 @@ because something restarted.
    turned on stays that way after a restart.
 2. **The first tick after a restart picks the work up.** It tells the
    coordinator, and tells each worker that was running to check its worktree
-   and carry on. Each worker is told once per restart; one that is missed is
-   nudged by the heartbeat (ADR 0037).
+   and carry on. Each worker is told once per restart; a message that fails is
+   sent again on the next tick.
 3. **Repeated restarts hold it.** If three restarts, each seen by a tick, fall
    within two hours, the autopilot does no slice work until two hours after the
-   last one, in case the work is what brings the server down. The labels pass
+   last one (another restart during the hold extends it), in case the work is what brings the server down. The labels pass
    still runs. The setting stays on: the hold ends by itself, or at once with
    `/autopilot on`. The coordinator session is told and `/autopilot` shows it.
 4. **Projects already switched off by the old rule stay off.** Their last tick

@@ -241,10 +241,16 @@ export interface AutopilotState {
   resumedAt?: number
   /** start time of the last server process the autopilot was on in */
   resumedBoot?: number
+  /** turned on, or seen on, under ADR 0043: a "server restarted" outcome no longer means off */
+  keepsOn?: boolean
   /** start times of the last restarts since /autopilot on, oldest first (ADR 0043) */
   restarts?: number[]
-  /** a restart cut the workers off and they have not been told to carry on yet */
-  workersOwedResume?: boolean
+  /** no slice work until then: too many restarts (ADR 0043) */
+  heldUntil?: number
+  /** a restart cut the workers off and these have not been told to carry on yet (true: all of them) */
+  workersOwedResume?: true | number[]
+  /** the coordinator has not been told about the last restart yet */
+  coordinatorOwedNotice?: boolean
   coordinatorSessionID?: string
   lastTick?: { at: number; outcome: string }
   /** merge summaries still owed for slices whose record teardown removed */
@@ -267,16 +273,11 @@ const SAME_BOOT_MS = 10_000
  */
 const LAPSED = "off since the server restarted"
 const lapsed = (state: AutopilotState): boolean =>
-  Boolean(state.lastTick?.outcome.startsWith(LAPSED)) && state.lastTick!.at >= (state.resumedAt ?? 0)
+  state.keepsOn !== true && Boolean(state.lastTick?.outcome.startsWith(LAPSED))
 
 /** When a hold for repeated restarts ends, or undefined when there is none. */
 export function autopilotHeldUntil(state: AutopilotState, now: number): number | undefined {
-  const recent = (state.restarts ?? []).slice(-RESTART_LIMIT)
-  if (recent.length < RESTART_LIMIT) return undefined
-  const last = recent[recent.length - 1]
-  if (last - recent[0] >= RESTART_WINDOW_MS) return undefined
-  const until = last + RESTART_WINDOW_MS
-  return now < until ? until : undefined
+  return state.heldUntil !== undefined && now < state.heldUntil ? state.heldUntil : undefined
 }
 
 /**
@@ -290,19 +291,32 @@ export function autopilotOff(state: AutopilotState, now: number): string | undef
   if (state.paused !== false) return "off (never turned on in this project)"
   if (lapsed(state)) return LAPSED
   const until = autopilotHeldUntil(state, now)
-  if (until !== undefined) return `holding until ${new Date(until).toISOString()}: OpenCode restarted ${RESTART_LIMIT} times within ${RESTART_WINDOW_MS / 3_600_000} h`
+  if (until !== undefined) return `holding until ${new Date(until).toISOString()}: OpenCode restarted ${RESTART_LIMIT} or more times in a short while`
   return undefined
 }
 
 /**
  * The state after a tick saw the server process that started at `bootStart`:
  * for a project that is on, a start it has not seen is recorded as a restart,
- * and its workers are owed a message to carry on. Otherwise unchanged.
+ * and its workers and coordinator are owed a message. The third restart in the
+ * window starts a hold, and any restart during a hold extends it. Otherwise
+ * unchanged.
  */
 export function noteBoot(state: AutopilotState, bootStart: number): AutopilotState {
   if (state.paused !== false || lapsed(state)) return state
   if (state.resumedBoot !== undefined && Math.abs(state.resumedBoot - bootStart) <= SAME_BOOT_MS) return state
-  return { ...state, resumedBoot: bootStart, restarts: [...(state.restarts ?? []), bootStart].slice(-RESTART_LIMIT), workersOwedResume: true }
+  const restarts = [...(state.restarts ?? []), bootStart].slice(-RESTART_LIMIT)
+  const hold = autopilotHeldUntil(state, bootStart) !== undefined ||
+    (restarts.length === RESTART_LIMIT && bootStart - restarts[0] < RESTART_WINDOW_MS)
+  return {
+    ...state,
+    keepsOn: true,
+    resumedBoot: bootStart,
+    restarts,
+    heldUntil: hold ? bootStart + RESTART_WINDOW_MS : undefined,
+    workersOwedResume: true,
+    coordinatorOwedNotice: true,
+  }
 }
 
 const autopilotPath = (canonical: string) => join(storeDir(canonical), "..", "autopilot.json")

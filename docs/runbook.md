@@ -175,11 +175,19 @@ calls:
 5. comments on a slice that has not moved for `stuckHours` (default 3).
 
 **It is off by default.** A project's autopilot does nothing until you run
-`/autopilot on` from Build in its main checkout, and it switches itself off
-again whenever the OpenCode server restarts or is rebuilt, so a restart never
-starts work on its own. Turning it on records that Build session as the
+`/autopilot on` from Build in its main checkout. From then on only
+`/autopilot off` turns it off (ADR 0043; `/abandon` runs that for you). After a
+restart or rebuild the next tick carries on by itself: it tells the running
+workers to pick up where they were cut off, and tells the coordinator. A
+project that was off stays off. Turning it on records that Build session as the
 coordinator the tick reports to; with no coordinator recorded (or its session
 deleted) the tick reconciles but starts nothing.
+
+**Repeated restarts hold it.** After 3 restarts within 2 hours the autopilot
+stops doing slice work until 2 hours after the last one, in case the work
+itself brings the server down. `/autopilot` then says "ON, but holding until
+…", and the coordinator session is told. Check why OpenCode keeps restarting;
+`/autopilot on` ends the hold at once.
 
 **Every open PR always has one stage label** (ADR 0023): `status:in-review`
 (CI and bot reviews), `status:conflict`, `status:claude-review`,

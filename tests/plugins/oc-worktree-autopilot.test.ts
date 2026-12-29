@@ -10,7 +10,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 })
 
 import worktreePlugin from "../../plugins/oc-worktree/index"
-import { autopilotOff, readAutopilot, updateAutopilot, writeSlice } from "../../plugins/shared/slice-store"
+import { autopilotOff, noteBoot, readAutopilot, updateAutopilot, writeSlice } from "../../plugins/shared/slice-store"
 
 const tmpDirs: string[] = []
 afterAll(() => {
@@ -27,14 +27,41 @@ beforeEach(() => {
   mocks.execSync.mockImplementation(() => Buffer.from(""))
 })
 
+const H = 3_600_000
+
 describe("autopilotOff", () => {
-  const boot = 1_000_000
-  it("is off until turned on, and off again after a restart", () => {
-    expect(autopilotOff({}, boot)).toMatch(/never turned on/)
-    expect(autopilotOff({ paused: true }, boot)).toBe("paused")
-    expect(autopilotOff({ paused: false }, boot)).toMatch(/restarted/)
-    expect(autopilotOff({ paused: false, resumedBoot: boot - 60_000 }, boot)).toMatch(/restarted/)
-    expect(autopilotOff({ paused: false, resumedBoot: boot + 2 }, boot)).toBeUndefined()
+  const now = 100 * H
+  it("is off until turned on, and stays on whatever the server start time", () => {
+    expect(autopilotOff({}, now)).toMatch(/never turned on/)
+    expect(autopilotOff({ paused: true }, now)).toBe("paused")
+    expect(autopilotOff({ paused: false, resumedBoot: now - 50 * H }, now)).toBeUndefined()
+  })
+
+  it("keeps a project the old restart rule had switched off, until it is turned on again", () => {
+    const old = { paused: false, resumedAt: now - 5 * H, resumedBoot: now - 6 * H, lastTick: { at: now - H, outcome: "off since the server restarted; pipeline labels: x" } }
+    expect(autopilotOff(old, now)).toBe("off since the server restarted")
+    expect(noteBoot(old, now)).toBe(old)
+    expect(autopilotOff({ ...old, resumedAt: now }, now)).toBeUndefined()
+  })
+
+  it("holds after three restarts within two hours, until two hours after the last", () => {
+    const held = { paused: false, restarts: [now - 1.5 * H, now - H, now] }
+    expect(autopilotOff(held, now)).toMatch(/^holding until .*restarted 3 times/)
+    expect(autopilotOff(held, now + 2 * H - 1)).toMatch(/^holding/)
+    expect(autopilotOff(held, now + 2 * H)).toBeUndefined()
+    expect(autopilotOff({ paused: false, restarts: [now - H, now] }, now)).toBeUndefined()
+    expect(autopilotOff({ paused: false, restarts: [now - 2 * H, now - H, now] }, now)).toBeUndefined()
+  })
+})
+
+describe("noteBoot", () => {
+  it("records a new server start once, and only for a project that is on", () => {
+    const on = { paused: false, resumedBoot: 1_000_000 }
+    expect(noteBoot(on, 1_000_002)).toBe(on)
+    const next = noteBoot(on, 2_000_000)
+    expect(next).toMatchObject({ paused: false, resumedBoot: 2_000_000, restarts: [2_000_000], workersOwedResume: true })
+    expect(noteBoot(next, 2_000_001)).toBe(next)
+    for (const off of [{}, { paused: true }]) expect(noteBoot(off, 2_000_000)).toBe(off)
   })
 })
 
@@ -115,7 +142,7 @@ describe("/autopilot on and off", () => {
     expect(ctx.session.prompt).not.toHaveBeenCalled()
   })
 
-  it("turns on from Build, records that session as the coordinator, and is off again after a restart", async () => {
+  it("turns on from Build, records that session as the coordinator, and turns off by command", async () => {
     const { canonical, tick } = await setup()
     const on = await tick("on", "build-7")
     expect(on.content).toContain("autopilot ON")
@@ -123,12 +150,69 @@ describe("/autopilot on and off", () => {
     expect(readAutopilot(canonical).coordinatorSessionID).toBe("build-7")
     expect((await tick("status")).content).toMatch(/^autopilot: ON/)
 
-    // A server started after it was turned on: off again.
-    updateAutopilot(canonical, (s) => ({ ...s, resumedBoot: (s.resumedBoot ?? 0) - 3_600_000 }))
-    expect((await tick("status")).content).toMatch(/^autopilot: OFF — off since the server restarted/)
-
     const off = await tick("off")
     expect(off.content).toContain("autopilot OFF")
     expect(readAutopilot(canonical).paused).toBe(true)
+  })
+})
+
+describe("after a server restart (ADR 0043)", () => {
+  /** A worker that was building, and enough of GitHub for a tick to take the lock and run. */
+  const withWorker = async () => {
+    const env = await setup()
+    mocks.execSync.mockImplementation((command: string) => {
+      if (command.startsWith("gh repo view")) return Buffer.from("https://github.com/o/fatebox\n")
+      if (/^gh (issue|pr) list/.test(command)) return Buffer.from("[]")
+      return Buffer.from("")
+    })
+    writeSlice(env.canonical, { issue: 5, title: "x", labels: [], branch: "slice/5-x", directory: env.canonical, sessionID: "worker-5", state: "building", createdAt: 1 } as any)
+    return env
+  }
+  const restart = (canonical: string) =>
+    updateAutopilot(canonical, (s) => ({ ...s, resumedBoot: (s.resumedBoot ?? 0) - 10 * H }))
+  const sent = (ctx: any, sessionID: string, text: RegExp) =>
+    ctx.session.prompt.mock.calls.filter(([p]: any) => p.sessionID === sessionID && text.test(p.text)).length
+
+  it("carries on, and tells the worker and the coordinator once", async () => {
+    const { canonical, tick, ctx } = await withWorker()
+    await tick("on")
+    restart(canonical)
+    expect((await tick("run")).content).not.toMatch(/^off|no slice work done/)
+    await tick("run")
+    expect((await tick("status")).content).toMatch(/^autopilot: ON \(/)
+    expect(sent(ctx, "worker-5", /^RESUME \(OpenCode restarted/)).toBe(1)
+    expect(sent(ctx, "build-1", /^OpenCode restarted/)).toBe(1)
+  })
+
+  it("stays off when it was off", async () => {
+    const { canonical, tick, ctx } = await withWorker()
+    await tick("on")
+    await tick("off")
+    restart(canonical)
+    expect((await tick("run")).content).toMatch(/^paused: no slice work done/)
+    expect(sent(ctx, "worker-5", /OpenCode restarted/)).toBe(0)
+  })
+
+  it("holds after the third restart in two hours, and /autopilot on ends the hold", async () => {
+    const { canonical, tick, ctx } = await withWorker()
+    await tick("on")
+    const now = Date.now()
+    updateAutopilot(canonical, (s) => ({ ...s, resumedBoot: now - H / 2, restarts: [now - H, now - H / 2] }))
+    expect((await tick("run")).content).toMatch(/^holding until .*no slice work done/)
+    expect((await tick("status")).content).toMatch(/^autopilot: ON, but holding until/)
+    expect(sent(ctx, "worker-5", /OpenCode restarted/)).toBe(0)
+    expect(sent(ctx, "build-1", /HOLDING/)).toBe(1)
+    await tick("on")
+    expect((await tick("run")).content).not.toMatch(/holding/)
+    expect((await tick("status")).content).toMatch(/^autopilot: ON \(/)
+  })
+
+  it("tells the workers when a hold ends by itself", async () => {
+    const { canonical, tick, ctx } = await withWorker()
+    await tick("on")
+    const now = Date.now()
+    updateAutopilot(canonical, (s) => ({ ...s, restarts: [now - 4 * H, now - 3.5 * H, now - 3 * H], workersOwedResume: true }))
+    await tick("run")
+    expect(sent(ctx, "worker-5", /^RESUME \(OpenCode restarted/)).toBe(1)
   })
 })

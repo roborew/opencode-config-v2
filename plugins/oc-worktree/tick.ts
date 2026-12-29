@@ -1277,6 +1277,11 @@ export function workerPauseText(action: "pause" | "resume", at: number): string 
     : `RESUME (autopilot on at ${stamp}): the pause is over; carry on with your slice from where the worktree is. Any PAUSE with an earlier time is void. If you were not paused, ignore this.`
 }
 
+/** The message each worker a restart cut off gets, once per restart (ADR 0043). */
+export function workerRestartText(at: number): string {
+  return `RESUME (OpenCode restarted at ${new Date(at).toISOString()}): the restart may have cut you off mid-step. Check the worktree (git status, the last commit) and carry on with your slice from there, rerunning whatever was cut off. A PAUSE with a later time still holds. If you are already working or waiting for a review, ignore this.`
+}
+
 /** How many times a quiet worker is told to carry on between pushes before the slice is blocked. */
 export const MAX_NUDGES = 2
 

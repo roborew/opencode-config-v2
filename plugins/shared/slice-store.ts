@@ -237,9 +237,20 @@ export interface AutopilotState {
   /** Off unless this is exactly false (ADR 0021 amendment: autopilot is opt-in). */
   paused?: boolean
   pausedAt?: number
-  /** when /autopilot on ran, and the start time of the server process it ran in */
+  /** when /autopilot on ran */
   resumedAt?: number
+  /** start time of the last server process the autopilot was on in */
   resumedBoot?: number
+  /** turned on, or seen on, under ADR 0043: a "server restarted" outcome no longer means off */
+  keepsOn?: boolean
+  /** start times of the last restarts since /autopilot on, oldest first (ADR 0043) */
+  restarts?: number[]
+  /** no slice work until then: too many restarts (ADR 0043) */
+  heldUntil?: number
+  /** a restart cut the workers off and these have not been told to carry on yet (true: all of them) */
+  workersOwedResume?: true | number[]
+  /** the coordinator has not been told about the last restart yet */
+  coordinatorOwedNotice?: boolean
   coordinatorSessionID?: string
   lastTick?: { at: number; outcome: string }
   /** merge summaries still owed for slices whose record teardown removed */
@@ -248,17 +259,64 @@ export interface AutopilotState {
   gateNotices?: Record<string, string>
 }
 
+/** This many restarts, each seen by a tick, within RESTART_WINDOW_MS make the autopilot hold (ADR 0043). */
+export const RESTART_LIMIT = 3
+export const RESTART_WINDOW_MS = 2 * 60 * 60_000
+
+/** Two readings of one process's start time differ by less than this. */
+const SAME_BOOT_MS = 10_000
+
 /**
- * Why the autopilot is off, or undefined when it is on. It is opt-in: a
- * project that never ran /autopilot on is off, and so is one turned on before
- * the server last started (bootStart is this server process's start time), so
- * a restart or rebuild never starts work on its own.
+ * Before ADR 0043 a restart turned the autopilot off without clearing the
+ * flag; the only trace is the outcome of the ticks since. Such a project was
+ * off when the new rule arrived, so it stays off until /autopilot on.
  */
-export function autopilotOff(state: AutopilotState, bootStart: number): string | undefined {
+const LAPSED = "off since the server restarted"
+const lapsed = (state: AutopilotState): boolean =>
+  state.keepsOn !== true && Boolean(state.lastTick?.outcome.startsWith(LAPSED))
+
+/** When a hold for repeated restarts ends, or undefined when there is none. */
+export function autopilotHeldUntil(state: AutopilotState, now: number): number | undefined {
+  return state.heldUntil !== undefined && now < state.heldUntil ? state.heldUntil : undefined
+}
+
+/**
+ * Why the autopilot does no work now, or undefined when it does. It is opt-in:
+ * a project that never ran /autopilot on is off. Once on it stays on across
+ * restarts until /autopilot off (ADR 0043); only repeated restarts hold it,
+ * for a while.
+ */
+export function autopilotOff(state: AutopilotState, now: number): string | undefined {
   if (state.paused === true) return "paused"
   if (state.paused !== false) return "off (never turned on in this project)"
-  if (state.resumedBoot === undefined || Math.abs(state.resumedBoot - bootStart) > 10_000) return "off since the server restarted"
+  if (lapsed(state)) return LAPSED
+  const until = autopilotHeldUntil(state, now)
+  if (until !== undefined) return `holding until ${new Date(until).toISOString()}: OpenCode restarted ${RESTART_LIMIT} or more times in a short while`
   return undefined
+}
+
+/**
+ * The state after a tick saw the server process that started at `bootStart`:
+ * for a project that is on, a start it has not seen is recorded as a restart,
+ * and its workers and coordinator are owed a message. The third restart in the
+ * window starts a hold, and any restart during a hold extends it. Otherwise
+ * unchanged.
+ */
+export function noteBoot(state: AutopilotState, bootStart: number): AutopilotState {
+  if (state.paused !== false || lapsed(state)) return state
+  if (state.resumedBoot !== undefined && Math.abs(state.resumedBoot - bootStart) <= SAME_BOOT_MS) return state
+  const restarts = [...(state.restarts ?? []), bootStart].slice(-RESTART_LIMIT)
+  const hold = autopilotHeldUntil(state, bootStart) !== undefined ||
+    (restarts.length === RESTART_LIMIT && bootStart - restarts[0] < RESTART_WINDOW_MS)
+  return {
+    ...state,
+    keepsOn: true,
+    resumedBoot: bootStart,
+    restarts,
+    heldUntil: hold ? bootStart + RESTART_WINDOW_MS : undefined,
+    workersOwedResume: true,
+    coordinatorOwedNotice: true,
+  }
 }
 
 const autopilotPath = (canonical: string) => join(storeDir(canonical), "..", "autopilot.json")

@@ -125,7 +125,8 @@ It skips `ops:manual`, issues with a slice record or slice PR (a worker's own
 block), free-text gates, unknown states, PRs closed unmerged and issues with
 no recorded blocker. Deterministic, no model call.
 
-**Opt-in (amended 2026-12-10).** The first rebuild started every
+**Opt-in (amended 2026-12-10; the restart rule below is replaced by
+[ADR 0043](0043-autopilot-stays-on-across-restarts.md)).** The first rebuild started every
 `status:ready` issue in every project before the user had reviewed them. The
 autopilot is therefore OFF unless turned on: a project that never ran
 `/autopilot on` is off, and turning it on stores the server process's start
